@@ -1,3 +1,6 @@
+mod query;
+pub use query::*;
+
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,6 +68,14 @@ pub enum Error {
 pub trait LogStore: Send + Sync {
     /// Resolves only after the records are committed.
     fn append(&self, records: Vec<LogRecord>) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Matching records newest first, at most `limit`, resuming strictly after `after`.
+    fn scan(
+        &self,
+        query: Query,
+        limit: usize,
+        after: Option<Cursor>,
+    ) -> impl Future<Output = Result<Page, QueryError>> + Send;
 }
 
 pub struct Ingest<S> {
@@ -105,8 +116,11 @@ mod tests {
 
     use super::*;
 
+    type Scan = (Query, usize, Option<Cursor>);
+    type Scans = Arc<Mutex<Vec<Scan>>>;
+
     #[derive(Default)]
-    struct Fake(Mutex<Vec<LogRecord>>);
+    struct Fake(Mutex<Vec<LogRecord>>, Scans);
 
     impl LogStore for Fake {
         fn append(
@@ -116,6 +130,102 @@ mod tests {
             self.0.lock().unwrap().extend(records);
             std::future::ready(Ok(()))
         }
+
+        fn scan(
+            &self,
+            query: Query,
+            limit: usize,
+            after: Option<Cursor>,
+        ) -> impl Future<Output = Result<Page, QueryError>> + Send {
+            self.1.lock().unwrap().push((query, limit, after));
+            std::future::ready(Ok(Page {
+                records: Vec::new(),
+                next: None,
+            }))
+        }
+    }
+
+    const DAY: u64 = 86_400_000_000_000;
+
+    fn query(start: u64, end: u64) -> Query {
+        Query {
+            start_unix_nano: start,
+            end_unix_nano: end,
+            service: None,
+            min_severity_number: None,
+            attributes: Vec::new(),
+            text: None,
+        }
+    }
+
+    fn search(
+        query: Query,
+        limit: Option<usize>,
+        after: Option<Cursor>,
+    ) -> (Result<Page, QueryError>, Vec<Scan>) {
+        let scans = Scans::default();
+        let search = Search::new(Fake(Mutex::default(), Arc::clone(&scans)));
+        let mut future = std::pin::pin!(search.logs(query, limit, after));
+        let Poll::Ready(result) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("search did not finish in one poll");
+        };
+        let seen = scans.lock().unwrap().clone();
+        (result, seen)
+    }
+
+    #[test]
+    fn default_limit_reaches_the_store() {
+        let (result, seen) = search(query(0, 10), None, None);
+        result.unwrap();
+        assert_eq!(seen[0].1, DEFAULT_LIMIT);
+    }
+
+    #[test]
+    fn limit_is_clamped() {
+        let (_, seen) = search(query(0, 10), Some(5000), None);
+        assert_eq!(seen[0].1, MAX_LIMIT);
+    }
+
+    #[test]
+    fn invalid_queries_never_reach_the_store() {
+        let cases = [
+            (query(0, 10), Some(0)),
+            (query(5, 5), None),
+            (query(6, 5), None),
+            (query(0, MAX_RANGE_NANOS + 1), None),
+        ];
+        for (q, limit) in cases {
+            let (result, seen) = search(q, limit, None);
+            assert!(matches!(result, Err(QueryError::InvalidQuery(_))));
+            assert!(seen.is_empty());
+        }
+    }
+
+    #[test]
+    fn range_of_31_days_is_accepted() {
+        let (result, _) = search(query(0, MAX_RANGE_NANOS), None, None);
+        result.unwrap();
+    }
+
+    #[test]
+    fn end_is_clamped_to_i64_max() {
+        let start = i64::MAX as u64 - DAY;
+        let (result, seen) = search(query(start, u64::MAX), None, None);
+        result.unwrap();
+        assert_eq!(seen[0].0.end_unix_nano, i64::MAX as u64 + 1);
+    }
+
+    #[test]
+    fn cursor_passes_through() {
+        let cursor = Cursor {
+            time_unix_nano: 3,
+            sequence: 4,
+        };
+        let (_, seen) = search(query(0, 10), None, Some(cursor));
+        assert_eq!(seen[0].2, Some(cursor));
     }
 
     fn log(time: u64, observed: u64) -> LogRecord {

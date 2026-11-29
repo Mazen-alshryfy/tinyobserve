@@ -1,0 +1,406 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tinyobserve_telemetry::{
+    AnyValue, Cursor, Error, KeyValue, LogRecord, LogStore, Page, Query, QueryError, Search,
+};
+use tinyobserve_telemetry_api::{Config, MAX_BODY_BYTES, run};
+
+const AUTH: (&str, &str) = ("authorization", "Bearer secret");
+const JSON: (&str, &str) = ("content-type", "application/json");
+const VALID: &str = r#"{"start_unix_nano":1,"end_unix_nano":1000}"#;
+const LONG_TIMEOUT_SECS: u64 = 60;
+
+struct Fake;
+
+fn page() -> Page {
+    Page {
+        records: vec![LogRecord {
+            time_unix_nano: 9007199254740993,
+            observed_time_unix_nano: 0,
+            severity_number: 9,
+            severity_text: "INFO".into(),
+            body: Some(AnyValue::String("hello".into())),
+            attributes: Vec::new(),
+            resource_attributes: Arc::from(vec![KeyValue {
+                key: "service.name".into(),
+                value: Some(AnyValue::String("svc".into())),
+            }]),
+            scope_name: "".into(),
+            scope_version: "".into(),
+            trace_id: Vec::new(),
+            span_id: Vec::new(),
+            flags: 0,
+        }],
+        next: Some(Cursor {
+            time_unix_nano: 5,
+            sequence: 7,
+        }),
+    }
+}
+
+impl LogStore for Fake {
+    fn append(&self, _: Vec<LogRecord>) -> impl Future<Output = Result<(), Error>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    async fn scan(&self, query: Query, _: usize, _: Option<Cursor>) -> Result<Page, QueryError> {
+        match query.service.as_deref() {
+            Some("slow") => {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            Some("down") => Err(QueryError::StorageUnavailable),
+            Some("broken") => Err(QueryError::ReadFailed("boom".into())),
+            _ => Ok(page()),
+        }
+    }
+}
+
+fn start(read_timeout_secs: u64, search_timeout_secs: u64) -> SocketAddr {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                sender.send(listener.local_addr().unwrap()).unwrap();
+                let config = Config {
+                    listen: listener.local_addr().unwrap(),
+                    tokens: vec!["secret".into(), "other".into()],
+                    read_timeout_secs,
+                    search_timeout_secs,
+                };
+                let _ = run(listener, config, Search::new(Fake)).await;
+            });
+    });
+    receiver.recv().unwrap()
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+
+    fn error(&self) -> String {
+        self.json()["error"].as_str().unwrap().to_owned()
+    }
+}
+
+fn head(method: &str, path: &str, headers: &[(&str, &str)]) -> String {
+    let mut head =
+        format!("{method} {path} HTTP/1.1\r\nhost: tinyobserve\r\nconnection: close\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
+}
+
+fn exchange(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Response {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let _ = stream
+        .write_all(head(method, path, headers).as_bytes())
+        .and_then(|_| stream.write_all(body));
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    parse(&raw)
+}
+
+fn parse(raw: &[u8]) -> Response {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("response has no header block");
+    let text = std::str::from_utf8(&raw[..split]).unwrap();
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .map(|line| {
+            let (name, value) = line.split_once(':').unwrap();
+            (name.to_ascii_lowercase(), value.trim().to_owned())
+        })
+        .collect();
+    Response {
+        status,
+        headers,
+        body: raw[split + 4..].to_vec(),
+    }
+}
+
+fn post(addr: SocketAddr, headers: &[(&str, &str)], body: &str) -> Response {
+    let mut headers = headers.to_vec();
+    let length = body.len().to_string();
+    headers.push(("content-length", &length));
+    exchange(addr, "POST", "/api/logs/search", &headers, body.as_bytes())
+}
+
+fn search(addr: SocketAddr, body: &str) -> Response {
+    post(addr, &[AUTH, JSON], body)
+}
+
+fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "condition not reached in time");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn stall_mid_body(addr: SocketAddr, count: usize) -> Vec<TcpStream> {
+    let stalled_head = head(
+        "POST",
+        "/api/logs/search",
+        &[AUTH, JSON, ("content-length", "1000")],
+    );
+    (0..count)
+        .map(|_| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(stalled_head.as_bytes()).unwrap();
+            stream.write_all(&[b' '; 10]).unwrap();
+            stream.flush().unwrap();
+            stream
+        })
+        .collect()
+}
+
+#[test]
+fn unknown_path_wins_over_a_missing_token() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = exchange(addr, "POST", "/api/other", &[], b"");
+    assert_eq!(response.status, 404);
+    assert_eq!(response.error(), "unknown path");
+}
+
+#[test]
+fn method_wins_over_a_missing_token() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = exchange(addr, "GET", "/api/logs/search", &[], b"");
+    assert_eq!(response.status, 405);
+}
+
+#[test]
+fn token_wins_over_the_content_type() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = post(addr, &[("content-type", "text/plain")], VALID);
+    assert_eq!(response.status, 401);
+}
+
+#[test]
+fn missing_or_wrong_token_is_refused() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for headers in [
+        vec![JSON],
+        vec![("authorization", "Bearer wrong"), JSON],
+        vec![("authorization", "Basic secret"), JSON],
+    ] {
+        let response = post(addr, &headers, VALID);
+        assert_eq!(response.status, 401);
+        assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+    }
+}
+
+#[test]
+fn api_token_is_accepted() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for token in ["Bearer secret", "Bearer other"] {
+        let response = post(addr, &[("authorization", token), JSON], VALID);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("content-type"), Some("application/json"));
+        let json = response.json();
+        assert_eq!(json["logs"][0]["time_unix_nano"], "9007199254740993");
+        assert_eq!(json["next_cursor"], "5.7");
+    }
+}
+
+#[test]
+fn content_type_wins_over_the_declared_length() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let too_long = (MAX_BODY_BYTES + 1).to_string();
+    let response = exchange(
+        addr,
+        "POST",
+        "/api/logs/search",
+        &[
+            AUTH,
+            ("content-type", "text/plain"),
+            ("content-length", &too_long),
+        ],
+        b"",
+    );
+    assert_eq!(response.status, 415);
+}
+
+#[test]
+fn declared_length_over_the_limit_is_413() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let too_long = (MAX_BODY_BYTES + 1).to_string();
+    let response = exchange(
+        addr,
+        "POST",
+        "/api/logs/search",
+        &[AUTH, JSON, ("content-length", &too_long)],
+        b"{}",
+    );
+    assert_eq!(response.status, 413);
+}
+
+#[test]
+fn streamed_body_over_the_limit_is_413() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let chunk = vec![b' '; MAX_BODY_BYTES + 1];
+    let mut body = format!("{:x}\r\n", chunk.len()).into_bytes();
+    body.extend_from_slice(&chunk);
+    body.extend_from_slice(b"\r\n0\r\n\r\n");
+    let response = exchange(
+        addr,
+        "POST",
+        "/api/logs/search",
+        &[AUTH, JSON, ("transfer-encoding", "chunked")],
+        &body,
+    );
+    assert_eq!(response.status, 413);
+}
+
+#[test]
+fn stalled_body_times_out() {
+    let addr = start(1, LONG_TIMEOUT_SECS);
+    let mut stalled = stall_mid_body(addr, 1).remove(0);
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut raw = Vec::new();
+    let _ = stalled.read_to_end(&mut raw);
+    assert_eq!(parse(&raw).status, 408);
+}
+
+#[test]
+fn stalled_headers_are_closed() {
+    let addr = start(1, LONG_TIMEOUT_SECS);
+    let mut stalled = TcpStream::connect(addr).unwrap();
+    stalled
+        .write_all(b"POST /api/logs/search HTTP/1.1\r\nhost: tinyobserve\r\n")
+        .unwrap();
+    assert_eq!(search(addr, VALID).status, 200);
+
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut raw = Vec::new();
+    if let Err(err) = stalled.read_to_end(&mut raw) {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        assert!(
+            matches!(err.kind(), ConnectionReset | ConnectionAborted | BrokenPipe),
+            "connection still open: {err}"
+        );
+    }
+}
+
+#[test]
+fn requests_beyond_the_in_flight_limit_get_503_then_recover() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let mut stalled = stall_mid_body(addr, 4);
+
+    let refused = eventually(|| {
+        let response = search(addr, VALID);
+        (response.status == 503).then_some(response)
+    });
+    assert_eq!(refused.header("retry-after"), Some("1"));
+
+    stalled.clear();
+    eventually(|| (search(addr, VALID).status == 200).then_some(()));
+}
+
+#[test]
+fn slow_searches_time_out_and_free_their_permits() {
+    let addr = start(LONG_TIMEOUT_SECS, 1);
+    let slow = r#"{"start_unix_nano":1,"end_unix_nano":1000,"service":"slow"}"#;
+    let workers: Vec<_> = (0..4)
+        .map(|_| thread::spawn(move || search(addr, slow)))
+        .collect();
+    for worker in workers {
+        let response = worker.join().unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(response.error(), "search timed out");
+        assert_eq!(response.header("retry-after"), Some("1"));
+    }
+    assert_eq!(search(addr, slow).error(), "search timed out");
+    assert_eq!(search(addr, VALID).status, 200);
+}
+
+#[test]
+fn malformed_requests_get_400() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let bodies = [
+        "not json",
+        r#"{"start_unix_nano":1,"end_unix_nano":1000,"nope":1}"#,
+        r#"{"start_unix_nano":1,"end_unix_nano":1000,"cursor":"x"}"#,
+        r#"{"start_unix_nano":5,"end_unix_nano":5}"#,
+        r#"{"start_unix_nano":0,"end_unix_nano":2678400000000001}"#,
+        r#"{"start_unix_nano":"abc","end_unix_nano":1000}"#,
+        r#"{"start_unix_nano":1.5,"end_unix_nano":1000}"#,
+        r#"{"start_unix_nano":1,"end_unix_nano":1000,"attributes":{"a":null}}"#,
+        r#"{"start_unix_nano":1,"end_unix_nano":1000,"limit":0}"#,
+    ];
+    for body in bodies {
+        let response = search(addr, body);
+        assert_eq!(response.status, 400, "{body}");
+        assert!(!response.error().is_empty());
+    }
+}
+
+#[test]
+fn storage_errors_map_to_503_and_500() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let down = search(
+        addr,
+        r#"{"start_unix_nano":1,"end_unix_nano":1000,"service":"down"}"#,
+    );
+    assert_eq!(down.status, 503);
+    assert_eq!(down.header("retry-after"), Some("1"));
+    let broken = search(
+        addr,
+        r#"{"start_unix_nano":1,"end_unix_nano":1000,"service":"broken"}"#,
+    );
+    assert_eq!(broken.status, 500);
+    assert_eq!(broken.error(), "search failed");
+}

@@ -4,13 +4,16 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use prost::Message;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
-use tinyobserve_telemetry::{self as telemetry, AnyValue, KeyValue, LogRecord, Signal};
+use tinyobserve_telemetry::{
+    self as telemetry, AnyValue, Cursor, KeyValue, LogRecord, Page, Query, QueryError, Signal,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +37,26 @@ const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 const MAX_CACHED_FILES: usize = 4;
 // Must stay at least the ingest in-flight limit, or accepted requests could be refused here.
 const QUEUE_DEPTH: usize = 4;
+// Bounds how long an abandoned search can hold the reader thread, so it must stay
+// at or below the API search timeout minimum of 1s.
+const SEARCH_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
+// Must stay at least the API in-flight limit, or accepted searches could be refused here.
+const READ_QUEUE_DEPTH: usize = 4;
+
+/// Limits per `search` call, counted in stored bytes. JSON output can be larger than
+/// stored bytes (hex doubles `Bytes`, escaping up to 6x), so responses stay within that factor.
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    pub rows: usize,
+    pub examined_bytes: usize,
+    pub kept_bytes: usize,
+}
+
+pub const DEFAULT_BUDGET: Budget = Budget {
+    rows: 50_000,
+    examined_bytes: 32 << 20,
+    kept_bytes: 2 << 20,
+};
 
 // Stored blobs use the OTLP wire layout, so the tags here must never change.
 mod wire {
@@ -88,6 +111,8 @@ mod wire {
     }
 }
 
+// Rows are only appended and files never vacuumed, so rowids stay stable
+// and search cursors rely on it.
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS logs(
     time INTEGER NOT NULL,
     observed INTEGER NOT NULL,
@@ -101,17 +126,37 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS logs(
     trace_id BLOB NOT NULL,
     span_id BLOB NOT NULL,
     flags INTEGER NOT NULL
-) STRICT";
+) STRICT;
+CREATE INDEX IF NOT EXISTS logs_time ON logs(time);";
 
 type Job = (Vec<LogRecord>, oneshot::Sender<Result<(), String>>);
 
+type ReadJob = (
+    Query,
+    usize,
+    Option<Cursor>,
+    oneshot::Sender<Result<Page, String>>,
+);
+
+#[derive(Clone)]
 pub struct SqliteLogStore {
     jobs: mpsc::Sender<Job>,
+    reads: mpsc::Sender<ReadJob>,
 }
 
 impl SqliteLogStore {
     pub fn start(data_dir: &Path) -> Result<Self, Error> {
         let mut store = SqliteStore::open(data_dir)?;
+        let reader = SqliteStore::open(data_dir)?;
+        let (reads, mut read_queue) = mpsc::channel::<ReadJob>(READ_QUEUE_DEPTH);
+        thread::spawn(move || {
+            while let Some((query, limit, after, reply)) = read_queue.blocking_recv() {
+                let result = reader
+                    .search(&query, limit, after, DEFAULT_BUDGET, || reply.is_closed())
+                    .map_err(|err| err.to_string());
+                let _ = reply.send(result);
+            }
+        });
         let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
         thread::spawn(move || {
             while let Some((records, reply)) = queue.blocking_recv() {
@@ -122,7 +167,7 @@ impl SqliteLogStore {
                 let _ = reply.send(result);
             }
         });
-        Ok(Self { jobs })
+        Ok(Self { jobs, reads })
     }
 }
 
@@ -136,6 +181,23 @@ impl telemetry::LogStore for SqliteLogStore {
             Ok(Ok(())) => Ok(()),
             Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
+        }
+    }
+
+    async fn scan(
+        &self,
+        query: Query,
+        limit: usize,
+        after: Option<Cursor>,
+    ) -> Result<Page, QueryError> {
+        let (reply, page) = oneshot::channel();
+        self.reads
+            .try_send((query, limit, after, reply))
+            .map_err(|_| QueryError::StorageUnavailable)?;
+        match page.await {
+            Ok(Ok(page)) => Ok(page),
+            Ok(Err(message)) => Err(QueryError::ReadFailed(message)),
+            Err(_) => Err(QueryError::ReadFailed("reader stopped".into())),
         }
     }
 }
@@ -261,6 +323,107 @@ impl SqliteStore {
             }
         }
         Ok(out)
+    }
+
+    /// Matching records newest first, at most `limit`, resuming strictly after `after`.
+    pub fn search(
+        &self,
+        query: &Query,
+        limit: usize,
+        after: Option<Cursor>,
+        budget: Budget,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Page, Error> {
+        let empty = Page {
+            records: Vec::new(),
+            next: None,
+        };
+        if query.start_unix_nano >= query.end_unix_nano {
+            return Ok(empty);
+        }
+        let last = (query.end_unix_nano - 1).min(i64::MAX as u64);
+        let top = after.map_or(last, |cursor| last.min(cursor.time_unix_nano));
+        let start = i64::try_from(query.start_unix_nano).unwrap_or(i64::MAX);
+        let min_severity = query.min_severity_number.unwrap_or(i32::MIN);
+        let (cursor_time, cursor_rowid) = after.map_or((i64::MAX, i64::MAX), |cursor| {
+            (
+                i64::try_from(cursor.time_unix_nano).unwrap_or(i64::MAX),
+                i64::try_from(cursor.sequence).unwrap_or(i64::MAX),
+            )
+        });
+
+        let mut records = Vec::new();
+        let mut last_returned = None;
+        let (mut examined_rows, mut examined_bytes, mut kept_bytes) = (0, 0, 0);
+        // ponytail: one exists() per day in range; the domain caps the range at 31 days
+        for day_index in (query.start_unix_nano / NANOS_PER_DAY..=top / NANOS_PER_DAY).rev() {
+            if cancelled() {
+                return Ok(empty);
+            }
+            let path = self.path(&day_name(day_index));
+            if !path.exists() {
+                continue;
+            }
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(SEARCH_BUSY_TIMEOUT)?;
+            let mut select = conn.prepare(
+                "SELECT time, observed, severity_number, severity_text, scope_name, scope_version,
+                    body, attributes, resource_attributes, trace_id, span_id, flags, rowid,
+                    length(CAST(severity_text AS BLOB)) + length(CAST(scope_name AS BLOB))
+                    + length(CAST(scope_version AS BLOB)) + ifnull(length(body), 0)
+                    + length(attributes) + length(resource_attributes)
+                    + length(trace_id) + length(span_id)
+                 FROM logs
+                 WHERE time >= ?1 AND time <= ?2 AND severity_number >= ?3
+                   AND (time < ?4 OR (time = ?4 AND rowid < ?5))
+                 ORDER BY time DESC, rowid DESC",
+            )?;
+            let mut rows = select.query(params![
+                start,
+                i64::try_from(last)?,
+                min_severity,
+                cursor_time,
+                cursor_rowid
+            ])?;
+            while let Some(row) = rows.next()? {
+                if cancelled() {
+                    return Ok(empty);
+                }
+                let record = read_record(row)?;
+                let keep = query.matches(&record);
+                if keep && records.len() == limit {
+                    return Ok(Page {
+                        records,
+                        next: last_returned,
+                    });
+                }
+                let size = usize::try_from(row.get::<_, i64>(13)?)?;
+                let here = Cursor {
+                    time_unix_nano: record.time_unix_nano,
+                    sequence: u64::try_from(row.get::<_, i64>(12)?)?,
+                };
+                examined_rows += 1;
+                examined_bytes += size;
+                if keep {
+                    kept_bytes += size;
+                    last_returned = Some(here);
+                    records.push(record);
+                }
+                if examined_rows >= budget.rows
+                    || examined_bytes >= budget.examined_bytes
+                    || kept_bytes >= budget.kept_bytes
+                {
+                    return Ok(Page {
+                        records,
+                        next: Some(here),
+                    });
+                }
+            }
+        }
+        Ok(Page {
+            records,
+            next: None,
+        })
     }
 }
 
@@ -653,13 +816,97 @@ mod tests {
     fn dead_writer_is_unavailable() {
         let (jobs, queue) = mpsc::channel(1);
         drop(queue);
-        let store = SqliteLogStore { jobs };
+        let (reads, _) = mpsc::channel(1);
+        let store = SqliteLogStore { jobs, reads };
         let resource = attrs("svc");
         let result = block_on(telemetry::LogStore::append(
             &store,
             vec![record(1, &resource)],
         ));
         assert!(matches!(result, Err(telemetry::Error::StorageUnavailable)));
+    }
+
+    fn scan_all(store: &SqliteLogStore) -> Result<Page, QueryError> {
+        block_on(telemetry::LogStore::scan(store, query(0, 100), 10, None))
+    }
+
+    #[test]
+    fn dead_reader_is_unavailable() {
+        let (jobs, _) = mpsc::channel(1);
+        let (reads, queue) = mpsc::channel(1);
+        drop(queue);
+        let store = SqliteLogStore { jobs, reads };
+        assert!(matches!(
+            scan_all(&store),
+            Err(QueryError::StorageUnavailable)
+        ));
+    }
+
+    #[test]
+    fn full_reader_queue_is_unavailable() {
+        let (jobs, _) = mpsc::channel(1);
+        let (reads, _queue) = mpsc::channel(1);
+        let (reply, _) = oneshot::channel();
+        reads.try_send((query(0, 100), 1, None, reply)).unwrap();
+        let store = SqliteLogStore { jobs, reads };
+        assert!(matches!(
+            scan_all(&store),
+            Err(QueryError::StorageUnavailable)
+        ));
+    }
+
+    #[test]
+    fn scan_round_trips_through_the_reader_thread() {
+        let dir = temp_dir("scan_round_trip");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let records: Vec<_> = [10, 20, 30].map(|t| record(t, &attrs("svc"))).to_vec();
+        block_on(telemetry::LogStore::append(&store, records.clone())).unwrap();
+
+        let page = scan_all(&store).unwrap();
+        let mut expected = records;
+        expected.reverse();
+        assert_eq!(page.records, expected);
+        assert!(page.next.is_none());
+    }
+
+    #[test]
+    fn scan_returns_a_record_stamped_i64_max() {
+        let dir = temp_dir("scan_i64_max");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let max = i64::MAX as u64;
+        let stamped = LogRecord {
+            observed_time_unix_nano: 0,
+            ..record(max, &attrs("svc"))
+        };
+        block_on(telemetry::LogStore::append(&store, vec![stamped])).unwrap();
+
+        let page = block_on(telemetry::LogStore::scan(
+            &store,
+            query(max - DAY, max + 1),
+            10,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(page.records.len(), 1);
+    }
+
+    #[test]
+    fn abandoned_scan_does_not_block_a_later_one() {
+        let dir = temp_dir("scan_abandoned");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(10, &attrs("svc"))],
+        ))
+        .unwrap();
+
+        let mut abandoned = Box::pin(telemetry::LogStore::scan(&store, query(0, 100), 10, None));
+        let _ = abandoned
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        drop(abandoned);
+
+        assert_eq!(scan_all(&store).unwrap().records.len(), 1);
     }
 
     #[test]
@@ -673,5 +920,355 @@ mod tests {
             vec![record(1, &resource)],
         ));
         assert!(matches!(result, Err(telemetry::Error::WriteFailed(_))));
+    }
+
+    fn tagged(time: u64, tag: &str) -> LogRecord {
+        LogRecord {
+            severity_text: tag.into(),
+            ..record(time, &attrs("svc"))
+        }
+    }
+
+    fn query(start: u64, end: u64) -> Query {
+        Query {
+            start_unix_nano: start,
+            end_unix_nano: end,
+            service: None,
+            min_severity_number: None,
+            attributes: Vec::new(),
+            text: None,
+        }
+    }
+
+    fn pages(store: &SqliteStore, query: &Query, limit: usize) -> Vec<Page> {
+        pages_with(store, query, limit, DEFAULT_BUDGET)
+    }
+
+    fn pages_with(store: &SqliteStore, query: &Query, limit: usize, budget: Budget) -> Vec<Page> {
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = store.search(query, limit, after, budget, || false).unwrap();
+            after = page.next;
+            out.push(page);
+            if after.is_none() {
+                return out;
+            }
+            assert!(out.len() < 100, "paging did not end");
+        }
+    }
+
+    fn tags(pages: &[Page]) -> Vec<String> {
+        pages
+            .iter()
+            .flat_map(|page| &page.records)
+            .map(|record| record.severity_text.clone())
+            .collect()
+    }
+
+    fn times(pages: &[Page]) -> Vec<u64> {
+        pages
+            .iter()
+            .flat_map(|page| &page.records)
+            .map(|record| record.time_unix_nano)
+            .collect()
+    }
+
+    #[test]
+    fn search_pages_newest_first() {
+        let dir = temp_dir("search_pages");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let records: Vec<_> = [10, 20, 30, 40, 50]
+            .map(|t| record(t, &attrs("svc")))
+            .to_vec();
+        store.append(&records).unwrap();
+
+        let found = pages(&store, &query(0, 100), 2);
+        let sizes: Vec<_> = found.iter().map(|page| page.records.len()).collect();
+        assert_eq!(sizes, [2, 2, 1]);
+        assert!(found[2].next.is_none());
+        let all: Vec<_> = found.into_iter().flat_map(|page| page.records).collect();
+        let mut expected = records;
+        expected.reverse();
+        assert_eq!(all, expected);
+    }
+
+    #[test]
+    fn equal_times_page_without_gaps_or_duplicates() {
+        let dir = temp_dir("search_equal");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let records: Vec<_> = ["a", "b", "c", "d", "e"]
+            .map(|tag| tagged(10, tag))
+            .to_vec();
+        store.append(&records).unwrap();
+
+        let found = pages(&store, &query(0, 100), 2);
+        assert_eq!(tags(&found), ["e", "d", "c", "b", "a"]);
+    }
+
+    #[test]
+    fn paging_across_a_day_boundary_has_no_gaps() {
+        let dir = temp_dir("search_boundary");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let records: Vec<_> = [DAY - 2, DAY - 1, DAY, DAY + 1, DAY + 2]
+            .map(|t| record(t, &attrs("svc")))
+            .to_vec();
+        store.append(&records).unwrap();
+
+        for limit in [2, 3] {
+            let found = pages(&store, &query(0, 2 * DAY), limit);
+            assert_eq!(times(&found), [DAY + 2, DAY + 1, DAY, DAY - 1, DAY - 2]);
+        }
+    }
+
+    #[test]
+    fn search_covers_every_day_in_range() {
+        let dir = temp_dir("search_days");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        store
+            .append(&[record(5, &attrs("svc")), record(2 * DAY + 5, &attrs("svc"))])
+            .unwrap();
+
+        let found = pages(&store, &query(0, 3 * DAY), 10);
+        assert_eq!(times(&found), [2 * DAY + 5, 5]);
+        assert!(!dir.join("logs/1970-01-02.sqlite").exists());
+    }
+
+    #[test]
+    fn search_filters() {
+        let dir = temp_dir("search_filters");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let mut records: Vec<_> = [1, 2, 3, 4].map(|t| tagged(t, "x")).to_vec();
+        records[0].severity_number = 5;
+        records[1].severity_number = 9;
+        records[2].severity_number = 13;
+        records[3].severity_number = 13;
+        records[3].attributes = vec![kv("k", Some(AnyValue::Int(8)))];
+        store.append(&records).unwrap();
+
+        let severe = Query {
+            min_severity_number: Some(9),
+            ..query(0, 100)
+        };
+        assert_eq!(times(&pages(&store, &severe, 10)), [4, 3, 2]);
+
+        let both = Query {
+            attributes: vec![("k".into(), AnyValue::Int(8))],
+            ..severe
+        };
+        assert_eq!(times(&pages(&store, &both, 10)), [4]);
+    }
+
+    #[test]
+    fn filter_rejecting_rows_between_pages_has_no_gaps() {
+        let dir = temp_dir("search_gaps");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let records: Vec<_> = (1..=6)
+            .map(|t| LogRecord {
+                attributes: vec![kv("even", Some(AnyValue::Bool(t % 2 == 0)))],
+                ..tagged(t, "x")
+            })
+            .collect();
+        store.append(&records).unwrap();
+
+        let even = Query {
+            attributes: vec![("even".into(), AnyValue::Bool(true))],
+            ..query(0, 100)
+        };
+        let found = pages(&store, &even, 1);
+        assert_eq!(times(&found), [6, 4, 2]);
+        assert!(found.last().unwrap().next.is_none());
+    }
+
+    const UNLIMITED: Budget = Budget {
+        rows: usize::MAX,
+        examined_bytes: usize::MAX,
+        kept_bytes: usize::MAX,
+    };
+
+    fn store_with(name: &str, times: impl IntoIterator<Item = u64>) -> SqliteStore {
+        let mut store = SqliteStore::open(&temp_dir(name)).unwrap();
+        let records: Vec<_> = times.into_iter().map(|t| tagged(t, "x")).collect();
+        store.append(&records).unwrap();
+        store
+    }
+
+    #[test]
+    fn rows_budget_returns_a_cursor_with_an_empty_page() {
+        let store = store_with("budget_rows", 1..=6);
+        let only_one = Query {
+            text: Some("msg 1".into()),
+            ..query(0, 100)
+        };
+        let budget = Budget {
+            rows: 2,
+            ..UNLIMITED
+        };
+
+        let found = pages_with(&store, &only_one, 10, budget);
+        assert!(found[0].records.is_empty());
+        assert!(found[0].next.is_some());
+        assert_eq!(times(&found), [1]);
+    }
+
+    #[test]
+    fn filter_rejecting_rows_between_pages_has_no_gaps_under_a_row_budget() {
+        let dir = temp_dir("budget_gaps");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let records: Vec<_> = (1..=7)
+            .map(|t| LogRecord {
+                attributes: vec![kv("even", Some(AnyValue::Bool(t % 2 == 0)))],
+                ..tagged(t, "x")
+            })
+            .collect();
+        store.append(&records).unwrap();
+        let even = Query {
+            attributes: vec![("even".into(), AnyValue::Bool(true))],
+            ..query(0, 100)
+        };
+        let budget = Budget {
+            rows: 2,
+            ..UNLIMITED
+        };
+
+        for limit in [1, 2, 10] {
+            let found = pages_with(&store, &even, limit, budget);
+            assert_eq!(times(&found), [6, 4, 2]);
+        }
+    }
+
+    #[test]
+    fn examined_bytes_budget_ends_the_page() {
+        let store = store_with("budget_examined", 1..=3);
+        let budget = Budget {
+            examined_bytes: 1,
+            ..UNLIMITED
+        };
+
+        let found = pages_with(&store, &query(0, 100), 10, budget);
+        assert_eq!(found[0].records.len(), 1);
+        assert!(found[0].next.is_some());
+        assert_eq!(times(&found), [3, 2, 1]);
+    }
+
+    #[test]
+    fn kept_bytes_budget_ends_the_page_early() {
+        let store = store_with("budget_kept", 1..=3);
+        let budget = Budget {
+            kept_bytes: 1,
+            ..UNLIMITED
+        };
+
+        let found = pages_with(&store, &query(0, 100), 10, budget);
+        assert!(found.iter().take(3).all(|page| page.records.len() == 1));
+        assert!(found[0].next.is_some());
+        assert_eq!(times(&found), [3, 2, 1]);
+    }
+
+    #[test]
+    fn oversized_record_still_progresses() {
+        let dir = temp_dir("budget_oversized");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let big = LogRecord {
+            body: Some(AnyValue::String("x".repeat(1000))),
+            ..tagged(2, "x")
+        };
+        store.append(&[tagged(1, "x"), big]).unwrap();
+        let budget = Budget {
+            kept_bytes: 10,
+            ..UNLIMITED
+        };
+
+        let found = pages_with(&store, &query(0, 100), 10, budget);
+        assert_eq!(found[0].records.len(), 1);
+        assert_eq!(times(&found), [2, 1]);
+    }
+
+    #[test]
+    fn default_budget_returns_a_small_range_in_one_page() {
+        let store = store_with("budget_default", 1..=5);
+        let found = pages(&store, &query(0, 100), 10);
+        assert_eq!(found.len(), 1);
+        assert_eq!(times(&found), [5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn search_reads_the_closed_fixture_read_only() {
+        let dir = temp_dir("search_fixture");
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        fs::copy(FIXTURE, dir.join("logs/1970-01-01.sqlite")).unwrap();
+        assert!(!dir.join("logs/1970-01-01.sqlite-wal").exists());
+
+        let store = SqliteStore::open(&dir).unwrap();
+        let found = pages(&store, &query(0, DAY), 100);
+        assert_eq!(times(&found), (1..=12).rev().collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn search_reads_while_the_writer_holds_the_file() {
+        let dir = temp_dir("search_concurrent");
+        let mut writer = SqliteStore::open(&dir).unwrap();
+        writer
+            .append(&[record(1, &attrs("svc")), record(2, &attrs("svc"))])
+            .unwrap();
+
+        let reader = SqliteStore::open(&dir).unwrap();
+        assert_eq!(times(&pages(&reader, &query(0, 100), 10)), [2, 1]);
+        writer.append(&[record(3, &attrs("svc"))]).unwrap();
+        assert_eq!(times(&pages(&reader, &query(0, 100), 10)), [3, 2, 1]);
+    }
+
+    #[test]
+    fn search_never_writes() {
+        let dir = temp_dir("search_readonly");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        store.append(&[record(1, &attrs("svc"))]).unwrap();
+        drop(store);
+        let path = dir.join("logs/1970-01-01.sqlite");
+        let before = fs::metadata(&path).unwrap();
+
+        let store = SqliteStore::open(&dir).unwrap();
+        assert_eq!(pages(&store, &query(0, 100), 10)[0].records.len(), 1);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    }
+
+    #[test]
+    fn search_finds_a_record_stamped_i64_max() {
+        let dir = temp_dir("search_max");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let max = i64::MAX as u64;
+        store
+            .append(&[
+                LogRecord {
+                    observed_time_unix_nano: 0,
+                    ..record(max, &attrs("svc"))
+                },
+                record(1, &attrs("svc")),
+            ])
+            .unwrap();
+
+        let found = pages(&store, &query(0, u64::MAX), 1);
+        assert_eq!(times(&found), [max, 1]);
+    }
+
+    #[test]
+    fn cancelled_search_returns_early() {
+        let dir = temp_dir("search_cancel");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let records: Vec<_> = (1..=10).map(|t| record(t, &attrs("svc"))).collect();
+        store.append(&records).unwrap();
+
+        let calls = std::cell::Cell::new(0);
+        let page = store
+            .search(&query(0, 100), 100, None, DEFAULT_BUDGET, || {
+                calls.set(calls.get() + 1);
+                calls.get() > 3
+            })
+            .unwrap();
+        assert!(page.records.is_empty());
+        assert!(page.next.is_none());
+        assert_eq!(calls.get(), 4);
     }
 }
