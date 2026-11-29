@@ -1,0 +1,63 @@
+# tinyobserve
+
+A low-footprint observability backend that receives logs, metrics and traces from an OpenTelemetry Collector, stores them, and lets people query them. Later versions add monitors, alerts and dashboards.
+
+## Language
+
+**Signal**:
+One of the three kinds of telemetry: logs, metrics or traces.
+_Avoid_: data type, telemetry type
+
+**Batch**:
+One OTLP export request for one Signal, accepted or rejected as a whole. A Batch is acknowledged only after it is durably stored.
+_Avoid_: payload, chunk
+
+**Query**:
+A structured description of what to read from one Signal: a time range, filters and, for metrics, an aggregation. Monitors and dashboards store Queries as they are.
+_Avoid_: search, request, expression
+
+**Retention**:
+How long data of one Signal is kept before it is deleted. A global disk cap can delete data sooner, oldest first, whatever its Signal.
+_Avoid_: TTL, expiry
+
+### Alerting
+
+**Monitor**:
+A Query, a condition and an evaluation interval, defined by a person. One Monitor can produce several Alerts.
+_Avoid_: rule, check, alert rule
+
+**Alert**:
+The state of one group of a Monitor's Query: `ok`, `firing` or `no_data`. A Monitor without `by` labels has exactly one Alert.
+_Avoid_: incident, event, alarm
+
+**Notification**:
+A message sent through a Connector when an Alert changes state, or as a reminder while it stays `firing`.
+_Avoid_: alert (for the message itself), page
+
+**Connector**:
+A named destination that Notifications are delivered to, such as one ntfy topic on one server.
+_Avoid_: channel, integration, notifier, sink
+
+### Dashboards
+
+**Dashboard**:
+A titled, ordered list of Panels with a default time range and at most one Variable.
+_Avoid_: board, screen, view
+
+**Panel**:
+One Query shown with one visualization: `timeseries`, `value`, `logs` or `table`. A Panel never sends Notifications.
+_Avoid_: widget, tile, chart
+
+**Variable**:
+A Dashboard-wide filter, chosen from a dropdown, that applies to every Panel's Query.
+_Avoid_: template variable, parameter
+
+### Metrics
+
+**Series**:
+One metric name together with one exact set of resource and data-point attributes. Every metric point belongs to exactly one Series.
+_Avoid_: time series, stream, metric (when the labelled instance is meant)
+
+**Point**:
+One timestamped value of a Series: a number for Gauges and Sums, a count, sum and bucket counts for Histograms.
+_Avoid_: sample, datapoint, measurement
