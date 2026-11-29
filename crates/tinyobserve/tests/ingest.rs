@@ -19,6 +19,7 @@ use tinyobserve::storage::{self, LogStore};
 
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
+const LONG_TIMEOUT_SECS: u64 = 60;
 
 struct Server {
     child: Child,
@@ -28,17 +29,21 @@ struct Server {
 
 impl Server {
     fn start(test: &str) -> Server {
+        Server::start_with_timeout(test, LONG_TIMEOUT_SECS)
+    }
+
+    fn start_with_timeout(test: &str, read_timeout_secs: u64) -> Server {
         let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
-        Server::launch(test)
+        Server::launch(test, read_timeout_secs)
     }
 
     fn restart(mut self, test: &str) -> Server {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        Server::launch(test)
+        Server::launch(test, LONG_TIMEOUT_SECS)
     }
 
-    fn launch(test: &str) -> Server {
+    fn launch(test: &str, read_timeout_secs: u64) -> Server {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
         fs::create_dir_all(&dir).unwrap();
         let data_dir = dir.join("data");
@@ -46,7 +51,7 @@ impl Server {
         fs::write(
             &config,
             format!(
-                "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\ningest_tokens = [\"secret\", \"other\"]\n",
+                "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\ningest_tokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n",
                 data_dir.display().to_string()
             ),
         )
@@ -471,15 +476,13 @@ fn gzip_bomb_is_refused() {
     server.expect_ok();
 }
 
-#[test]
-fn requests_beyond_the_in_flight_limit_get_service_unavailable() {
-    let server = Server::start("no_permit");
+fn stall_mid_body(server: &Server, count: usize) -> Vec<TcpStream> {
     let stalled_head = head(
         "POST",
         "/v1/logs",
         &[AUTH, PROTO, ("content-length", "1000")],
     );
-    let mut stalled: Vec<TcpStream> = (0..4)
+    (0..count)
         .map(|_| {
             let mut stream = TcpStream::connect(server.addr).unwrap();
             stream.write_all(stalled_head.as_bytes()).unwrap();
@@ -487,7 +490,53 @@ fn requests_beyond_the_in_flight_limit_get_service_unavailable() {
             stream.flush().unwrap();
             stream
         })
-        .collect();
+        .collect()
+}
+
+// The server must close the connection, optionally after answering 408.
+fn assert_closed_by_server(mut stream: TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut raw = Vec::new();
+    if let Err(err) = stream.read_to_end(&mut raw) {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        assert!(
+            matches!(err.kind(), ConnectionReset | ConnectionAborted | BrokenPipe),
+            "connection still open: {err}"
+        );
+    }
+    if !raw.is_empty() {
+        assert_eq!(parse(&raw).status, 408);
+    }
+}
+
+#[test]
+fn stalled_bodies_release_their_permits_after_the_read_timeout() {
+    let server = Server::start_with_timeout("stalled_bodies", 1);
+    let mut stalled = stall_mid_body(&server, 4);
+
+    let body = timonier_batch(&[&unique_id()]);
+    eventually(|| (server.post_valid(&body).status == 200).then_some(()));
+    assert_closed_by_server(stalled.remove(0));
+}
+
+#[test]
+fn stalled_headers_are_closed_after_the_read_timeout() {
+    let server = Server::start_with_timeout("stalled_headers", 1);
+    let mut stalled = TcpStream::connect(server.addr).unwrap();
+    stalled
+        .write_all(b"POST /v1/logs HTTP/1.1\r\nhost: tinyobserve\r\n")
+        .unwrap();
+
+    server.expect_ok();
+    assert_closed_by_server(stalled);
+}
+
+#[test]
+fn requests_beyond_the_in_flight_limit_get_service_unavailable() {
+    let server = Server::start("no_permit");
+    let mut stalled = stall_mid_body(&server, 4);
 
     let body = timonier_batch(&[&unique_id()]);
     let refused = eventually(|| {

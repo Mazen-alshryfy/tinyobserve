@@ -14,10 +14,16 @@ pub struct Config {
     pub listen: SocketAddr,
     pub data_dir: PathBuf,
     pub ingest_tokens: Vec<String>,
+    #[serde(default = "default_read_timeout_secs")]
+    pub read_timeout_secs: u64,
 }
 
 fn default_listen() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 4318))
+}
+
+fn default_read_timeout_secs() -> u64 {
+    10
 }
 
 impl Config {
@@ -34,6 +40,9 @@ impl Config {
         }
         if config.ingest_tokens.iter().any(String::is_empty) {
             return Err("ingest_tokens must not contain an empty token".into());
+        }
+        if config.read_timeout_secs == 0 {
+            return Err("read_timeout_secs must be at least 1".into());
         }
         Ok(config)
     }
@@ -70,6 +79,14 @@ mod tests {
         let config = config("[\"a\"]");
         assert_eq!(config.listen, "127.0.0.1:4318".parse().unwrap());
         assert_eq!(config.data_dir, PathBuf::from("/data"));
+        assert_eq!(config.read_timeout_secs, 10);
+    }
+
+    #[test]
+    fn zero_read_timeout_is_refused() {
+        let text = "data_dir = \"/d\"\ningest_tokens = [\"a\"]\nread_timeout_secs = 0";
+        let err = Config::parse(text).unwrap_err();
+        assert!(err.to_string().contains("at least 1"));
     }
 
     #[test]

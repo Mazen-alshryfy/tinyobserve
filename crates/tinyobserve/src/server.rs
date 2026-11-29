@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -12,11 +12,12 @@ use hyper::header::{
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use prost::Message;
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::time::timeout;
 
 use crate::config::{Config, Error};
 use crate::otlp::{self, DecodeError, MAX_BODY_BYTES, Status};
@@ -35,6 +36,10 @@ struct State {
     permits: Arc<Semaphore>,
 }
 
+fn read_timeout(state: &State) -> Duration {
+    Duration::from_secs(state.config.read_timeout_secs)
+}
+
 pub fn run(config: Config) -> Result<(), Error> {
     let mut store = SqliteStore::open(&config.data_dir)?;
     let (writer, mut jobs) = mpsc::channel::<Job>(MAX_IN_FLIGHT);
@@ -48,7 +53,10 @@ pub fn run(config: Config) -> Result<(), Error> {
         }
     });
 
-    let runtime = Builder::new_current_thread().enable_io().build()?;
+    let runtime = Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
     runtime.block_on(serve(config, writer))
 }
 
@@ -69,12 +77,15 @@ async fn serve(config: Config, writer: mpsc::Sender<Job>) -> Result<(), Error> {
             }
         };
         let state = Arc::clone(&state);
+        let read_timeout = read_timeout(&state);
         tokio::spawn(async move {
             let service = service_fn(move |request| {
                 let state = Arc::clone(&state);
                 async move { Ok::<_, Infallible>(handle(&state, request).await) }
             });
             if let Err(err) = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(read_timeout)
                 .serve_connection(TokioIo::new(stream), service)
                 .await
             {
@@ -128,13 +139,12 @@ async fn handle(state: &State, request: Request<Incoming>) -> Reply {
     };
 
     let records = {
-        let body = match Limited::new(request.into_body(), MAX_BODY_BYTES)
-            .collect()
-            .await
-        {
-            Ok(collected) => collected.to_bytes(),
-            Err(err) if err.is::<LengthLimitError>() => return too_large(),
-            Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
+        let collecting = Limited::new(request.into_body(), MAX_BODY_BYTES).collect();
+        let body = match timeout(read_timeout(state), collecting).await {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(err)) if err.is::<LengthLimitError>() => return too_large(),
+            Ok(Err(err)) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
+            Err(_) => return refusal(StatusCode::REQUEST_TIMEOUT, 4, "request body timed out"),
         };
         let decoded = match otlp::decode(&body, gzip) {
             Ok(decoded) => decoded,
