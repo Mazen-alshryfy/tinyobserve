@@ -1,0 +1,312 @@
+use std::fmt;
+use std::io::Read;
+
+use flate2::read::GzDecoder;
+use prost::Message;
+
+pub const MAX_BODY_BYTES: usize = 4 << 20;
+pub const MAX_DECODED_BYTES: usize = 8 << 20;
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExportLogsServiceRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub resource_logs: Vec<ResourceLogs>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ResourceLogs {
+    #[prost(message, optional, tag = "1")]
+    pub resource: Option<Resource>,
+    #[prost(message, repeated, tag = "2")]
+    pub scope_logs: Vec<ScopeLogs>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Resource {
+    #[prost(message, repeated, tag = "1")]
+    pub attributes: Vec<KeyValue>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ScopeLogs {
+    #[prost(message, optional, tag = "1")]
+    pub scope: Option<InstrumentationScope>,
+    #[prost(message, repeated, tag = "2")]
+    pub log_records: Vec<LogRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct InstrumentationScope {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub version: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LogRecord {
+    #[prost(fixed64, tag = "1")]
+    pub time_unix_nano: u64,
+    #[prost(int32, tag = "2")]
+    pub severity_number: i32,
+    #[prost(string, tag = "3")]
+    pub severity_text: String,
+    #[prost(message, optional, tag = "5")]
+    pub body: Option<AnyValue>,
+    #[prost(message, repeated, tag = "6")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(fixed32, tag = "8")]
+    pub flags: u32,
+    #[prost(bytes = "vec", tag = "9")]
+    pub trace_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "10")]
+    pub span_id: Vec<u8>,
+    #[prost(fixed64, tag = "11")]
+    pub observed_time_unix_nano: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct KeyValue {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(message, optional, tag = "2")]
+    pub value: Option<AnyValue>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AnyValue {
+    #[prost(oneof = "any_value::Value", tags = "1, 2, 3, 4, 5, 6, 7")]
+    pub value: Option<any_value::Value>,
+}
+
+pub mod any_value {
+    use prost::Oneof;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Value {
+        #[prost(string, tag = "1")]
+        StringValue(String),
+        #[prost(bool, tag = "2")]
+        BoolValue(bool),
+        #[prost(int64, tag = "3")]
+        IntValue(i64),
+        #[prost(double, tag = "4")]
+        DoubleValue(f64),
+        #[prost(message, tag = "5")]
+        ArrayValue(super::ArrayValue),
+        #[prost(message, tag = "6")]
+        KvlistValue(super::KeyValueList),
+        #[prost(bytes = "vec", tag = "7")]
+        BytesValue(Vec<u8>),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ArrayValue {
+    #[prost(message, repeated, tag = "1")]
+    pub values: Vec<AnyValue>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct KeyValueList {
+    #[prost(message, repeated, tag = "1")]
+    pub values: Vec<KeyValue>,
+}
+
+#[derive(Debug)]
+pub enum DecodeError {
+    TooLarge,
+    Malformed(String),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::TooLarge => write!(f, "payload too large"),
+            DecodeError::Malformed(reason) => write!(f, "malformed payload: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+pub fn decode(body: &[u8], gzip: bool) -> Result<ExportLogsServiceRequest, DecodeError> {
+    let inflated;
+    let raw = if gzip {
+        let mut buf = Vec::new();
+        GzDecoder::new(body)
+            .take(MAX_DECODED_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| DecodeError::Malformed(err.to_string()))?;
+        inflated = buf;
+        &inflated[..]
+    } else {
+        body
+    };
+    if raw.len() > MAX_DECODED_BYTES {
+        return Err(DecodeError::TooLarge);
+    }
+    ExportLogsServiceRequest::decode(raw).map_err(|err| DecodeError::Malformed(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use super::any_value::Value;
+    use super::*;
+
+    fn ld(tag: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 128);
+        let mut out = vec![tag, payload.len() as u8];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn av(value: Value) -> AnyValue {
+        AnyValue { value: Some(value) }
+    }
+
+    fn kv(key: &str, value: Value) -> KeyValue {
+        KeyValue {
+            key: key.into(),
+            value: Some(av(value)),
+        }
+    }
+
+    #[test]
+    fn decodes_every_log_record_field() {
+        let attr = [ld(0x0A, b"k"), ld(0x12, &ld(0x0A, b"v"))].concat();
+        let record = [
+            vec![0x09],
+            1u64.to_le_bytes().to_vec(),
+            vec![0x10, 9],
+            ld(0x1A, b"INFO"),
+            ld(0x2A, &ld(0x0A, b"hi")),
+            ld(0x32, &attr),
+            vec![0x45],
+            7u32.to_le_bytes().to_vec(),
+            ld(0x4A, &[0xAA; 16]),
+            ld(0x52, &[0xBB; 8]),
+            vec![0x59],
+            2u64.to_le_bytes().to_vec(),
+        ]
+        .concat();
+        let scope = [
+            ld(0x0A, &[ld(0x0A, b"lib"), ld(0x12, b"1.0")].concat()),
+            ld(0x12, &record),
+        ]
+        .concat();
+        let res_attr = [ld(0x0A, b"service.name"), ld(0x12, &ld(0x0A, b"svc"))].concat();
+        let resource_logs = [ld(0x0A, &ld(0x0A, &res_attr)), ld(0x12, &scope)].concat();
+        let wire = ld(0x0A, &resource_logs);
+
+        let req = decode(&wire, false).unwrap();
+        let rl = &req.resource_logs[0];
+        assert_eq!(
+            rl.resource.as_ref().unwrap().attributes,
+            vec![kv("service.name", Value::StringValue("svc".into()))]
+        );
+        let scope = rl.scope_logs[0].scope.as_ref().unwrap();
+        assert_eq!(
+            (scope.name.as_str(), scope.version.as_str()),
+            ("lib", "1.0")
+        );
+        let rec = &rl.scope_logs[0].log_records[0];
+        assert_eq!(rec.time_unix_nano, 1);
+        assert_eq!(rec.severity_number, 9);
+        assert_eq!(rec.severity_text, "INFO");
+        assert_eq!(rec.body, Some(av(Value::StringValue("hi".into()))));
+        assert_eq!(
+            rec.attributes,
+            vec![kv("k", Value::StringValue("v".into()))]
+        );
+        assert_eq!(rec.flags, 7);
+        assert_eq!(rec.trace_id, vec![0xAA; 16]);
+        assert_eq!(rec.span_id, vec![0xBB; 8]);
+        assert_eq!(rec.observed_time_unix_nano, 2);
+    }
+
+    #[test]
+    fn any_value_variants_round_trip() {
+        let kvlist = KeyValueList {
+            values: vec![kv("a", Value::IntValue(-1))],
+        };
+        let array_with_kvlist = ArrayValue {
+            values: vec![av(Value::KvlistValue(kvlist))],
+        };
+        let kvlist_with_array = KeyValueList {
+            values: vec![kv(
+                "arr",
+                Value::ArrayValue(ArrayValue {
+                    values: vec![av(Value::BoolValue(true))],
+                }),
+            )],
+        };
+        let values = [
+            Value::StringValue("s".into()),
+            Value::BoolValue(true),
+            Value::IntValue(i64::MIN),
+            Value::DoubleValue(1.5),
+            Value::ArrayValue(array_with_kvlist),
+            Value::KvlistValue(kvlist_with_array),
+            Value::BytesValue(vec![0, 1, 255]),
+        ];
+        for value in values {
+            let original = av(value);
+            let wire = original.encode_to_vec();
+            assert_eq!(AnyValue::decode(wire.as_slice()).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn gzip_round_trip() {
+        let req = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: None,
+                scope_logs: vec![],
+            }],
+        };
+        assert_eq!(decode(&gz(&req.encode_to_vec()), true).unwrap(), req);
+    }
+
+    #[test]
+    fn garbage_is_malformed() {
+        let err = decode(&[0xFF, 0xFF, 0xFF], false).unwrap_err();
+        assert!(matches!(err, DecodeError::Malformed(_)));
+    }
+
+    #[test]
+    fn invalid_gzip_is_malformed() {
+        let err = decode(b"not gzip", true).unwrap_err();
+        assert!(matches!(err, DecodeError::Malformed(_)));
+    }
+
+    #[test]
+    fn gzip_inflating_past_the_limit_is_too_large() {
+        let over = gz(&vec![0u8; MAX_DECODED_BYTES + 1]);
+        assert!(matches!(decode(&over, true), Err(DecodeError::TooLarge)));
+        let exact = gz(&vec![0u8; MAX_DECODED_BYTES]);
+        assert!(!matches!(decode(&exact, true), Err(DecodeError::TooLarge)));
+    }
+
+    #[test]
+    fn plain_body_past_the_limit_is_too_large() {
+        let over = vec![0u8; MAX_DECODED_BYTES + 1];
+        assert!(matches!(decode(&over, false), Err(DecodeError::TooLarge)));
+    }
+
+    #[test]
+    fn empty_input_is_an_empty_request() {
+        assert!(decode(&[], false).unwrap().resource_logs.is_empty());
+    }
+}

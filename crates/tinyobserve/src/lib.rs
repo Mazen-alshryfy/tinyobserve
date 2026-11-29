@@ -1,3 +1,5 @@
+pub mod otlp;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Signal {
     Logs,
