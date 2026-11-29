@@ -28,8 +28,18 @@ struct Server {
 
 impl Server {
     fn start(test: &str) -> Server {
+        let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
+        Server::launch(test)
+    }
+
+    fn restart(mut self, test: &str) -> Server {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        Server::launch(test)
+    }
+
+    fn launch(test: &str) -> Server {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
-        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let data_dir = dir.join("data");
         let config = dir.join("config.toml");
@@ -193,33 +203,46 @@ fn string(value: &str) -> Option<AnyValue> {
     })
 }
 
-fn timonier_batch(correlation_ids: &[&str]) -> Vec<u8> {
-    let now = SystemTime::now()
+fn now_nanos() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_nanos() as u64;
+        .as_nanos() as u64
+}
+
+fn timonier_record(index: usize, id: &str, time: u64, observed: u64) -> LogRecord {
+    LogRecord {
+        time_unix_nano: time,
+        observed_time_unix_nano: observed,
+        severity_number: if index.is_multiple_of(2) { 9 } else { 13 },
+        body: string(&format!("GET /health {id}")),
+        attributes: vec![
+            KeyValue {
+                key: "correlation_id".into(),
+                value: string(id),
+            },
+            KeyValue {
+                key: "http.status_code".into(),
+                value: Some(AnyValue {
+                    value: Some(Value::IntValue(200)),
+                }),
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn timonier_batch(correlation_ids: &[&str]) -> Vec<u8> {
+    let now = now_nanos();
     let records = correlation_ids
         .iter()
         .enumerate()
-        .map(|(index, id)| LogRecord {
-            time_unix_nano: now,
-            severity_number: if index % 2 == 0 { 9 } else { 13 },
-            body: string(&format!("GET /health {id}")),
-            attributes: vec![
-                KeyValue {
-                    key: "correlation_id".into(),
-                    value: string(id),
-                },
-                KeyValue {
-                    key: "http.status_code".into(),
-                    value: Some(AnyValue {
-                        value: Some(Value::IntValue(200)),
-                    }),
-                },
-            ],
-            ..Default::default()
-        })
+        .map(|(index, id)| timonier_record(index, id, now, 0))
         .collect();
+    export(records)
+}
+
+fn export(records: Vec<LogRecord>) -> Vec<u8> {
     ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
             resource: Some(Resource {
@@ -471,6 +494,56 @@ fn requests_beyond_the_in_flight_limit_get_service_unavailable() {
         (response.status == 200).then_some(response)
     });
     assert_eq!(accepted.status, 200);
+}
+
+#[test]
+fn confirmed_logs_survive_kill_and_restart() {
+    const TEST: &str = "survive_kill";
+    const OBSERVED: u64 = 1_700_000_000_000_000_000;
+    let server = Server::start(TEST);
+    let mut confirmed = Vec::new();
+
+    let ids = [unique_id(), unique_id()];
+    let plain = timonier_batch(&[&ids[0], &ids[1]]);
+    assert_eq!(server.post_valid(&plain).status, 200);
+    confirmed.extend(ids.clone());
+
+    let observed_only = [unique_id(), unique_id()];
+    let records = observed_only
+        .iter()
+        .enumerate()
+        .map(|(index, id)| timonier_record(index, id, 0, OBSERVED))
+        .collect();
+    assert_eq!(server.post_valid(&export(records)).status, 200);
+    confirmed.extend(observed_only.clone());
+
+    let both_zero = unique_id();
+    let before = now_nanos();
+    let records = vec![timonier_record(0, &both_zero, 0, 0)];
+    assert_eq!(server.post_valid(&export(records)).status, 200);
+    let after = now_nanos();
+    confirmed.push(both_zero.clone());
+
+    let server = server.restart(TEST);
+    let last = unique_id();
+    assert_eq!(server.post_valid(&timonier_batch(&[&last])).status, 200);
+    confirmed.push(last);
+
+    let records = server.stored();
+    let mut found = correlation_ids(&records);
+    found.sort();
+    confirmed.sort();
+    assert_eq!(found, confirmed);
+
+    for (id, record) in correlation_ids(&records).iter().zip(&records) {
+        if observed_only.contains(id) {
+            assert_eq!(record.time_unix_nano, OBSERVED);
+            assert_eq!(record.observed_time_unix_nano, OBSERVED);
+        } else if *id == both_zero {
+            assert!((before..=after).contains(&record.time_unix_nano));
+            assert_eq!(record.observed_time_unix_nano, 0);
+        }
+    }
 }
 
 fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
