@@ -9,6 +9,8 @@ use crate::storage;
 
 pub const MAX_BODY_BYTES: usize = 4 << 20;
 pub const MAX_DECODED_BYTES: usize = 8 << 20;
+pub const MAX_ITEMS: usize = 200_000;
+const MAX_DEPTH: usize = 100;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct ExportLogsServiceRequest {
@@ -157,7 +159,87 @@ pub fn decode(body: &[u8], gzip: bool) -> Result<ExportLogsServiceRequest, Decod
     if raw.len() > MAX_DECODED_BYTES {
         return Err(DecodeError::TooLarge);
     }
+    count_items(raw, Kind::Request, 0, &mut 0)?;
     ExportLogsServiceRequest::decode(raw).map_err(|err| DecodeError::Malformed(err.to_string()))
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Request,
+    ResourceLogs,
+    Resource,
+    ScopeLogs,
+    LogRecord,
+    KeyValue,
+    AnyValue,
+    ArrayValue,
+    KeyValueList,
+}
+
+fn child(parent: Kind, field: u64) -> Option<Kind> {
+    use Kind::*;
+    Some(match (parent, field) {
+        (Request, 1) => ResourceLogs,
+        (ResourceLogs, 1) => Resource,
+        (ResourceLogs, 2) => ScopeLogs,
+        (ScopeLogs, 2) => LogRecord,
+        (Resource, 1) | (LogRecord, 6) | (KeyValueList, 1) => KeyValue,
+        (LogRecord, 5) | (KeyValue, 2) | (ArrayValue, 1) => AnyValue,
+        (AnyValue, 5) => ArrayValue,
+        (AnyValue, 6) => KeyValueList,
+        _ => return None,
+    })
+}
+
+fn varint(buf: &mut &[u8]) -> Result<u64, DecodeError> {
+    prost::encoding::decode_varint(buf).map_err(|err| DecodeError::Malformed(err.to_string()))
+}
+
+// Walks the wire format without allocating, so tiny nested messages cannot make prost over-allocate.
+fn count_items(
+    mut buf: &[u8],
+    kind: Kind,
+    depth: usize,
+    items: &mut usize,
+) -> Result<(), DecodeError> {
+    let malformed = |reason: &str| DecodeError::Malformed(reason.to_owned());
+    if depth > MAX_DEPTH {
+        return Err(malformed("nesting too deep"));
+    }
+    while !buf.is_empty() {
+        let tag = varint(&mut buf)?;
+        let skip = match tag & 7 {
+            0 => {
+                varint(&mut buf)?;
+                0
+            }
+            1 => 8,
+            5 => 4,
+            2 => {
+                let len = varint(&mut buf)?;
+                let len = usize::try_from(len).map_err(|_| malformed("length overflow"))?;
+                if len > buf.len() {
+                    return Err(malformed("truncated message"));
+                }
+                let (payload, rest) = buf.split_at(len);
+                buf = rest;
+                if let Some(next) = child(kind, tag >> 3) {
+                    *items += 1;
+                    if *items > MAX_ITEMS {
+                        return Err(DecodeError::TooLarge);
+                    }
+                    count_items(payload, next, depth + 1, items)?;
+                }
+                0
+            }
+            _ => return Err(malformed("unsupported wire type")),
+        };
+        if skip > buf.len() {
+            return Err(malformed("truncated field"));
+        }
+        buf = &buf[skip..];
+    }
+    Ok(())
 }
 
 pub fn into_records(
@@ -357,6 +439,34 @@ mod tests {
     #[test]
     fn empty_input_is_an_empty_request() {
         assert!(decode(&[], false).unwrap().resource_logs.is_empty());
+    }
+
+    fn ld_long(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        prost::encoding::encode_varint(payload.len() as u64, &mut out);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn too_many_resource_logs_is_too_large() {
+        let wire = [0x0A, 0x00].repeat(MAX_ITEMS + 50_000);
+        assert!(matches!(decode(&wire, false), Err(DecodeError::TooLarge)));
+    }
+
+    #[test]
+    fn too_many_nested_attributes_is_too_large() {
+        let record = [0x32, 0x00].repeat(MAX_ITEMS + 50_000);
+        let scope_logs = ld_long(0x12, &record);
+        let resource_logs = ld_long(0x12, &scope_logs);
+        let wire = ld_long(0x0A, &resource_logs);
+        assert!(matches!(decode(&wire, false), Err(DecodeError::TooLarge)));
+    }
+
+    #[test]
+    fn truncated_input_is_malformed() {
+        let err = decode(&[0x0A, 0x05, 0x01], false).unwrap_err();
+        assert!(matches!(err, DecodeError::Malformed(_)));
     }
 
     fn log(time: u64, observed: u64) -> LogRecord {

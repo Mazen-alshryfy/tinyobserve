@@ -12,7 +12,7 @@ use prost::Message;
 use tinyobserve::otlp::any_value::Value;
 use tinyobserve::otlp::{
     AnyValue, ExportLogsServiceRequest, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
-    MAX_DECODED_BYTES, Resource, ResourceLogs, ScopeLogs, Status,
+    MAX_DECODED_BYTES, MAX_ITEMS, Resource, ResourceLogs, ScopeLogs, Status,
 };
 use tinyobserve::storage::sqlite::SqliteStore;
 use tinyobserve::storage::{self, LogStore};
@@ -449,6 +449,15 @@ fn chunked_body_over_the_limit_is_refused() {
         &[AUTH, PROTO, ("transfer-encoding", "chunked")],
         &body,
     );
+    assert_eq!(response.status, 413);
+    server.expect_ok();
+}
+
+#[test]
+fn too_many_nested_messages_are_refused() {
+    let server = Server::start("many_items");
+    let body = [0x0A, 0x00].repeat(MAX_ITEMS + 50_000);
+    let response = server.post_valid(&body);
     assert_eq!(response.status, 413);
     server.expect_ok();
 }
