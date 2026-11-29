@@ -1,0 +1,19 @@
+[package]
+name = "tinyobserve-telemetry-otlp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2 = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+prost = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tinyobserve-telemetry = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time"] }

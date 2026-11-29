@@ -1,0 +1,189 @@
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Signal {
+    Logs,
+    Metrics,
+    Traces,
+}
+
+impl Signal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Signal::Logs => "logs",
+            Signal::Metrics => "metrics",
+            Signal::Traces => "traces",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnyValue {
+    Empty,
+    String(String),
+    Bool(bool),
+    Int(i64),
+    Double(f64),
+    Array(Vec<AnyValue>),
+    KeyValueList(Vec<KeyValue>),
+    Bytes(Vec<u8>),
+}
+
+/// `None` is an absent value, `Some(AnyValue::Empty)` a present but empty one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyValue {
+    pub key: String,
+    pub value: Option<AnyValue>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogRecord {
+    pub time_unix_nano: u64,
+    pub observed_time_unix_nano: u64,
+    pub severity_number: i32,
+    pub severity_text: String,
+    pub body: Option<AnyValue>,
+    pub attributes: Vec<KeyValue>,
+    pub resource_attributes: Arc<[KeyValue]>,
+    pub scope_name: Arc<str>,
+    pub scope_version: Arc<str>,
+    pub trace_id: Vec<u8>,
+    pub span_id: Vec<u8>,
+    pub flags: u32,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("timestamp out of range")]
+    TimestampOutOfRange,
+    #[error("storage is not available")]
+    StorageUnavailable,
+    #[error("write failed: {0}")]
+    WriteFailed(String),
+}
+
+pub trait LogStore: Send + Sync {
+    /// Resolves only after the records are committed.
+    fn append(&self, records: Vec<LogRecord>) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+pub struct Ingest<S> {
+    store: S,
+}
+
+impl<S: LogStore> Ingest<S> {
+    pub fn new(store: S) -> Self {
+        Self { store }
+    }
+
+    pub async fn logs(
+        &self,
+        mut records: Vec<LogRecord>,
+        received_unix_nano: u64,
+    ) -> Result<(), Error> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        for record in &mut records {
+            let time = [record.time_unix_nano, record.observed_time_unix_nano]
+                .into_iter()
+                .find(|time| *time != 0)
+                .unwrap_or(received_unix_nano);
+            if time > i64::MAX as u64 {
+                return Err(Error::TimestampOutOfRange);
+            }
+            record.time_unix_nano = time;
+        }
+        self.store.append(records).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake(Mutex<Vec<LogRecord>>);
+
+    impl LogStore for Fake {
+        fn append(
+            &self,
+            records: Vec<LogRecord>,
+        ) -> impl Future<Output = Result<(), Error>> + Send {
+            self.0.lock().unwrap().extend(records);
+            std::future::ready(Ok(()))
+        }
+    }
+
+    fn log(time: u64, observed: u64) -> LogRecord {
+        LogRecord {
+            time_unix_nano: time,
+            observed_time_unix_nano: observed,
+            severity_number: 0,
+            severity_text: String::new(),
+            body: None,
+            attributes: Vec::new(),
+            resource_attributes: Arc::from(Vec::new()),
+            scope_name: "".into(),
+            scope_version: "".into(),
+            trace_id: Vec::new(),
+            span_id: Vec::new(),
+            flags: 0,
+        }
+    }
+
+    fn ingest(records: Vec<LogRecord>, received: u64) -> (Result<(), Error>, Vec<LogRecord>) {
+        let ingest = Ingest::new(Fake::default());
+        let result = {
+            let mut future = std::pin::pin!(ingest.logs(records, received));
+            let Poll::Ready(result) = future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("ingest did not finish in one poll");
+            };
+            result
+        };
+        (result, ingest.store.0.into_inner().unwrap())
+    }
+
+    #[test]
+    fn event_time_wins() {
+        let (result, stored) = ingest(vec![log(5, 6)], 9);
+        result.unwrap();
+        assert_eq!(stored[0].time_unix_nano, 5);
+        assert_eq!(stored[0].observed_time_unix_nano, 6);
+    }
+
+    #[test]
+    fn observed_time_is_the_fallback() {
+        let (result, stored) = ingest(vec![log(0, 6)], 9);
+        result.unwrap();
+        assert_eq!(stored[0].time_unix_nano, 6);
+    }
+
+    #[test]
+    fn received_time_is_the_last_fallback() {
+        let (result, stored) = ingest(vec![log(0, 0)], 9);
+        result.unwrap();
+        assert_eq!(stored[0].time_unix_nano, 9);
+        assert_eq!(stored[0].observed_time_unix_nano, 0);
+    }
+
+    #[test]
+    fn timestamp_above_i64_max_is_rejected() {
+        let (result, stored) = ingest(vec![log(1, 0), log(i64::MAX as u64 + 1, 0)], 9);
+        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn empty_batch_skips_the_store() {
+        let (result, stored) = ingest(Vec::new(), 9);
+        result.unwrap();
+        assert!(stored.is_empty());
+    }
+}

@@ -1,6 +1,6 @@
 # The code is split into a core and adapters, one crate per domain and per adapter
 
-The code follows a hexagonal layout. Domain crates are the core: they own the rules, do no network or disk access, and only declare ports. Adapter crates implement or call those ports, and one binary wires everything together. The current code does not match this yet. Story #28 moves it.
+The code follows a hexagonal layout. Domain crates are the core: they own the rules, do no network or disk access, and only declare ports. Adapter crates implement or call those ports, and one binary wires everything together.
 
 The ports and their adapters:
 

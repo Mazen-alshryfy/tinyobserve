@@ -1,6 +1,5 @@
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -15,57 +14,38 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use prost::Message;
 use tokio::net::TcpListener;
-use tokio::runtime::Builder;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::config::{Config, Error};
-use crate::otlp::{self, DecodeError, MAX_BODY_BYTES, Status};
-use crate::storage::sqlite::SqliteStore;
-use crate::storage::{LogRecord, LogStore};
+use tinyobserve_telemetry::{Error as IngestError, Ingest, LogStore};
+
+use crate::config::Config;
+use crate::{DecodeError, MAX_BODY_BYTES, Status};
 
 const MAX_IN_FLIGHT: usize = 4;
 const PROTOBUF: &str = "application/x-protobuf";
 
-type Job = (Vec<LogRecord>, oneshot::Sender<Result<(), String>>);
 type Reply = Response<Full<Bytes>>;
 
-struct State {
+struct State<S> {
     config: Config,
-    writer: mpsc::Sender<Job>,
+    ingest: Ingest<S>,
     permits: Arc<Semaphore>,
 }
 
-fn read_timeout(state: &State) -> Duration {
+fn read_timeout<S>(state: &State<S>) -> Duration {
     Duration::from_secs(state.config.read_timeout_secs)
 }
 
-pub fn run(config: Config) -> Result<(), Error> {
-    let mut store = SqliteStore::open(&config.data_dir)?;
-    let (writer, mut jobs) = mpsc::channel::<Job>(MAX_IN_FLIGHT);
-    thread::spawn(move || {
-        while let Some((records, reply)) = jobs.blocking_recv() {
-            let result = store.append(&records).map_err(|err| err.to_string());
-            if let Err(err) = &result {
-                eprintln!("write failed: {err}");
-            }
-            let _ = reply.send(result);
-        }
-    });
-
-    let runtime = Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-    runtime.block_on(serve(config, writer))
-}
-
-async fn serve(config: Config, writer: mpsc::Sender<Job>) -> Result<(), Error> {
+pub async fn serve<S: LogStore + 'static>(
+    config: Config,
+    ingest: Ingest<S>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
     let state = Arc::new(State {
         config,
-        writer,
+        ingest,
         permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
     });
     loop {
@@ -95,7 +75,7 @@ async fn serve(config: Config, writer: mpsc::Sender<Job>) -> Result<(), Error> {
     }
 }
 
-async fn handle(state: &State, request: Request<Incoming>) -> Reply {
+async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
     let received = now_nanos();
     if request.uri().path() != "/v1/logs" {
         return refusal(StatusCode::NOT_FOUND, 5, "unknown path");
@@ -134,7 +114,7 @@ async fn handle(state: &State, request: Request<Incoming>) -> Reply {
     if declared.is_some_and(|length: usize| length > MAX_BODY_BYTES) {
         return too_large();
     }
-    let Ok(permit) = Arc::clone(&state.permits).try_acquire_owned() else {
+    let Ok(_permit) = Arc::clone(&state.permits).try_acquire_owned() else {
         return unavailable(14, "too many requests in flight");
     };
 
@@ -146,32 +126,27 @@ async fn handle(state: &State, request: Request<Incoming>) -> Reply {
             Ok(Err(err)) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
             Err(_) => return refusal(StatusCode::REQUEST_TIMEOUT, 4, "request body timed out"),
         };
-        let decoded = match otlp::decode(&body, gzip) {
+        let decoded = match crate::decode(&body, gzip) {
             Ok(decoded) => decoded,
             Err(DecodeError::TooLarge) => return too_large(),
             Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
         };
         drop(body);
-        match otlp::into_records(decoded, received) {
+        match crate::into_records(decoded) {
             Ok(records) => records,
             Err(DecodeError::TooLarge) => return too_large(),
             Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
         }
     };
-    if records.is_empty() {
-        return accepted();
-    }
-    commit(state, records, permit).await
-}
-
-async fn commit(state: &State, records: Vec<LogRecord>, _permit: OwnedSemaphorePermit) -> Reply {
-    let (reply, committed) = oneshot::channel();
-    if state.writer.try_send((records, reply)).is_err() {
-        return unavailable(14, "writer is not available");
-    }
-    match committed.await {
-        Ok(Ok(())) => accepted(),
-        _ => unavailable(14, "write failed"),
+    match state.ingest.logs(records, received).await {
+        Ok(()) => accepted(),
+        Err(IngestError::TimestampOutOfRange) => refusal(
+            StatusCode::BAD_REQUEST,
+            3,
+            "malformed payload: timestamp out of range",
+        ),
+        Err(IngestError::StorageUnavailable) => unavailable(14, "writer is not available"),
+        Err(IngestError::WriteFailed(_)) => unavailable(14, "write failed"),
     }
 }
 

@@ -9,13 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use prost::Message;
-use tinyobserve::otlp::any_value::Value;
-use tinyobserve::otlp::{
+use tinyobserve_telemetry as telemetry;
+use tinyobserve_telemetry_otlp::any_value::Value;
+use tinyobserve_telemetry_otlp::{
     AnyValue, ExportLogsServiceRequest, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
     MAX_DECODED_BYTES, MAX_ITEMS, MAX_RECORDS, Resource, ResourceLogs, ScopeLogs, Status,
 };
-use tinyobserve::storage::sqlite::SqliteStore;
-use tinyobserve::storage::{self, LogStore};
+use tinyobserve_telemetry_sqlite::SqliteStore;
 
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
@@ -51,7 +51,7 @@ impl Server {
         fs::write(
             &config,
             format!(
-                "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\ningest_tokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n",
+                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n\n[storage]\ndata_dir = {:?}\n",
                 data_dir.display().to_string()
             ),
         )
@@ -103,7 +103,7 @@ impl Server {
         fs::read_dir(self.data_dir.join("logs")).unwrap().count()
     }
 
-    fn stored(mut self) -> Vec<storage::LogRecord> {
+    fn stored(mut self) -> Vec<telemetry::LogRecord> {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
         SqliteStore::open(&self.data_dir)
@@ -280,7 +280,7 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn correlation_ids(records: &[storage::LogRecord]) -> Vec<String> {
+fn correlation_ids(records: &[telemetry::LogRecord]) -> Vec<String> {
     records
         .iter()
         .map(|record| {
@@ -289,8 +289,8 @@ fn correlation_ids(records: &[storage::LogRecord]) -> Vec<String> {
                 .iter()
                 .find(|attribute| attribute.key == "correlation_id")
                 .unwrap();
-            match attribute.value.as_ref().unwrap().value.as_ref().unwrap() {
-                Value::StringValue(id) => id.clone(),
+            match attribute.value.as_ref().unwrap() {
+                telemetry::AnyValue::String(id) => id.clone(),
                 other => panic!("unexpected correlation_id {other:?}"),
             }
         })
@@ -314,8 +314,8 @@ fn valid_token_is_accepted_and_stored() {
     let service = &records[0].resource_attributes[0];
     assert_eq!(service.key, "service.name");
     assert_eq!(
-        service.value.as_ref().unwrap().value,
-        Some(Value::StringValue("timonier".into()))
+        service.value,
+        Some(telemetry::AnyValue::String("timonier".into()))
     );
 }
 
@@ -504,6 +504,39 @@ fn per_record_copies_of_scope_data_are_bounded() {
     server.expect_ok();
 }
 
+// Translation checks the budget for every scope before ingestion looks at timestamps.
+#[test]
+fn oversized_scope_copies_win_over_a_bad_timestamp() {
+    let server = Server::start("scope_copies_before_time");
+    let bad_time = LogRecord {
+        time_unix_nano: u64::MAX,
+        ..Default::default()
+    };
+    let body = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: None,
+            scope_logs: vec![
+                ScopeLogs {
+                    scope: None,
+                    log_records: vec![bad_time],
+                },
+                ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "x".repeat(1 << 20),
+                        version: String::new(),
+                    }),
+                    log_records: vec![LogRecord::default(); 100],
+                },
+            ],
+        }],
+    }
+    .encode_to_vec();
+    let response = server.post_valid(&body);
+    assert_eq!(response.status, 413);
+    assert_eq!(response.status_message().code, 8);
+    server.expect_ok();
+}
+
 #[test]
 fn gzip_bomb_is_refused() {
     let server = Server::start("bomb");
@@ -640,6 +673,76 @@ fn confirmed_logs_survive_kill_and_restart() {
             assert_eq!(record.observed_time_unix_nano, 0);
         }
     }
+}
+
+#[test]
+fn unknown_path_wins_over_a_missing_token() {
+    let server = Server::start("path_before_token");
+    let response = exchange(server.addr, "POST", "/v1/traces", &[PROTO], &[]);
+    assert_eq!(response.status, 404);
+    assert_eq!(response.status_message().code, 5);
+    server.expect_ok();
+}
+
+#[test]
+fn method_wins_over_a_missing_token() {
+    let server = Server::start("method_before_token");
+    let response = exchange(server.addr, "GET", "/v1/logs", &[], &[]);
+    assert_eq!(response.status, 405);
+    assert_eq!(response.status_message().code, 12);
+    server.expect_ok();
+}
+
+#[test]
+fn token_wins_over_the_content_type() {
+    let server = Server::start("token_before_type");
+    let response = server.post(&[("content-type", "application/json")], b"{}");
+    assert_eq!(response.status, 401);
+    server.expect_ok();
+}
+
+#[test]
+fn content_type_wins_over_the_declared_length() {
+    let server = Server::start("type_before_length");
+    let length = (MAX_BODY_BYTES + 1).to_string();
+    let headers = [
+        AUTH,
+        ("content-type", "application/json"),
+        ("content-length", &length),
+    ];
+    let response = exchange(server.addr, "POST", "/v1/logs", &headers, &[]);
+    assert_eq!(response.status, 415);
+    server.expect_ok();
+}
+
+#[test]
+fn content_encoding_wins_over_the_declared_length() {
+    let server = Server::start("encoding_before_length");
+    let length = (MAX_BODY_BYTES + 1).to_string();
+    let headers = [
+        AUTH,
+        PROTO,
+        ("content-encoding", "br"),
+        ("content-length", &length),
+    ];
+    let response = exchange(server.addr, "POST", "/v1/logs", &headers, &[]);
+    assert_eq!(response.status, 415);
+    assert_eq!(response.status_message().code, 3);
+    server.expect_ok();
+}
+
+#[test]
+fn declared_length_wins_over_the_in_flight_limit() {
+    let server = Server::start("length_before_permit");
+    let _stalled = stall_mid_body(&server, 4);
+    let body = timonier_batch(&[&unique_id()]);
+    eventually(|| (server.post_valid(&body).status == 503).then_some(()));
+
+    let length = (MAX_BODY_BYTES + 1).to_string();
+    let headers = [AUTH, PROTO, ("content-length", &length)];
+    let response = exchange(server.addr, "POST", "/v1/logs", &headers, &[]);
+    assert_eq!(response.status, 413);
+    assert_eq!(response.status_message().code, 8);
 }
 
 fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {

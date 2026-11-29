@@ -1,0 +1,677 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+
+use prost::Message;
+use rusqlite::{Connection, OpenFlags, params};
+use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot};
+
+use tinyobserve_telemetry::{self as telemetry, AnyValue, KeyValue, LogRecord, Signal};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub data_dir: PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Decode(#[from] prost::DecodeError),
+    #[error(transparent)]
+    OutOfRange(#[from] std::num::TryFromIntError),
+}
+
+const NANOS_PER_DAY: u64 = 86_400_000_000_000;
+const MAX_CACHED_FILES: usize = 4;
+// Must stay at least the ingest in-flight limit, or accepted requests could be refused here.
+const QUEUE_DEPTH: usize = 4;
+
+// Stored blobs use the OTLP wire layout, so the tags here must never change.
+mod wire {
+    use prost::Message;
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct KeyValue {
+        #[prost(string, tag = "1")]
+        pub key: String,
+        #[prost(message, optional, tag = "2")]
+        pub value: Option<AnyValue>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct AnyValue {
+        #[prost(oneof = "any_value::Value", tags = "1, 2, 3, 4, 5, 6, 7")]
+        pub value: Option<any_value::Value>,
+    }
+
+    pub mod any_value {
+        use prost::Oneof;
+
+        #[derive(Clone, PartialEq, Oneof)]
+        pub enum Value {
+            #[prost(string, tag = "1")]
+            String(String),
+            #[prost(bool, tag = "2")]
+            Bool(bool),
+            #[prost(int64, tag = "3")]
+            Int(i64),
+            #[prost(double, tag = "4")]
+            Double(f64),
+            #[prost(message, tag = "5")]
+            Array(super::ArrayValue),
+            #[prost(message, tag = "6")]
+            Kvlist(super::KeyValueList),
+            #[prost(bytes = "vec", tag = "7")]
+            Bytes(Vec<u8>),
+        }
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct ArrayValue {
+        #[prost(message, repeated, tag = "1")]
+        pub values: Vec<AnyValue>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct KeyValueList {
+        #[prost(message, repeated, tag = "1")]
+        pub values: Vec<KeyValue>,
+    }
+}
+
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS logs(
+    time INTEGER NOT NULL,
+    observed INTEGER NOT NULL,
+    severity_number INTEGER NOT NULL,
+    severity_text TEXT NOT NULL,
+    scope_name TEXT NOT NULL,
+    scope_version TEXT NOT NULL,
+    body BLOB,
+    attributes BLOB NOT NULL,
+    resource_attributes BLOB NOT NULL,
+    trace_id BLOB NOT NULL,
+    span_id BLOB NOT NULL,
+    flags INTEGER NOT NULL
+) STRICT";
+
+type Job = (Vec<LogRecord>, oneshot::Sender<Result<(), String>>);
+
+pub struct SqliteLogStore {
+    jobs: mpsc::Sender<Job>,
+}
+
+impl SqliteLogStore {
+    pub fn start(data_dir: &Path) -> Result<Self, Error> {
+        let mut store = SqliteStore::open(data_dir)?;
+        let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
+        thread::spawn(move || {
+            while let Some((records, reply)) = queue.blocking_recv() {
+                let result = store.append(&records).map_err(|err| err.to_string());
+                if let Err(err) = &result {
+                    eprintln!("write failed: {err}");
+                }
+                let _ = reply.send(result);
+            }
+        });
+        Ok(Self { jobs })
+    }
+}
+
+impl telemetry::LogStore for SqliteLogStore {
+    async fn append(&self, records: Vec<LogRecord>) -> Result<(), telemetry::Error> {
+        let (reply, committed) = oneshot::channel();
+        self.jobs
+            .try_send((records, reply))
+            .map_err(|_| telemetry::Error::StorageUnavailable)?;
+        match committed.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
+        }
+    }
+}
+
+pub struct SqliteStore {
+    dir: PathBuf,
+    // ponytail: bounded by clearing the whole cache past MAX_CACHED_FILES, use an LRU if reopen cost shows up
+    connections: HashMap<String, Connection>,
+}
+
+impl SqliteStore {
+    pub fn open(data_dir: &Path) -> Result<Self, Error> {
+        let dir = data_dir.join(Signal::Logs.as_str());
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            connections: HashMap::new(),
+        })
+    }
+
+    fn path(&self, day: &str) -> PathBuf {
+        self.dir.join(format!("{day}.sqlite"))
+    }
+
+    fn ensure_open(&mut self, day: &str) -> Result<(), Error> {
+        if self.connections.contains_key(day) {
+            return Ok(());
+        }
+        let conn = Connection::open(self.path(day))?;
+        conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.execute_batch(SCHEMA)?;
+        self.connections.insert(day.to_owned(), conn);
+        Ok(())
+    }
+
+    fn append(&mut self, records: &[LogRecord]) -> Result<(), Error> {
+        if self.connections.len() > MAX_CACHED_FILES {
+            self.connections.clear();
+        }
+
+        let mut by_day: BTreeMap<String, Vec<&LogRecord>> = BTreeMap::new();
+        for record in records {
+            by_day
+                .entry(day(record.time_unix_nano))
+                .or_default()
+                .push(record);
+        }
+        for day in by_day.keys() {
+            self.ensure_open(day)?;
+        }
+
+        let mut last_resource: Option<(Arc<[KeyValue]>, Vec<u8>)> = None;
+        // ponytail: commits across day files aren't atomic; a failure after the first commit makes a retry duplicate earlier days
+        for (day, records) in &by_day {
+            let Some(conn) = self.connections.get_mut(day) else {
+                continue;
+            };
+            let tx = conn.transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT INTO logs(time, observed, severity_number, severity_text, scope_name,
+                        scope_version, body, attributes, resource_attributes, trace_id, span_id, flags)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?;
+                for record in records {
+                    let resource = match last_resource.take() {
+                        Some(cached) if Arc::ptr_eq(&cached.0, &record.resource_attributes) => {
+                            cached
+                        }
+                        _ => (
+                            Arc::clone(&record.resource_attributes),
+                            encode_attributes(&record.resource_attributes),
+                        ),
+                    };
+                    insert.execute(params![
+                        i64::try_from(record.time_unix_nano)?,
+                        i64::try_from(record.observed_time_unix_nano)?,
+                        record.severity_number,
+                        record.severity_text,
+                        record.scope_name,
+                        record.scope_version,
+                        record
+                            .body
+                            .as_ref()
+                            .map(|body| any_to_wire(body).encode_to_vec()),
+                        encode_attributes(&record.attributes),
+                        resource.1,
+                        record.trace_id,
+                        record.span_id,
+                        i64::from(record.flags),
+                    ])?;
+                    last_resource = Some(resource);
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Records with `time_unix_nano` in `range`, ascending by time.
+    pub fn scan(&self, range: Range<u64>) -> Result<Vec<LogRecord>, Error> {
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+        let start = i64::try_from(range.start).unwrap_or(i64::MAX);
+        let end = i64::try_from(range.end).unwrap_or(i64::MAX);
+        let mut out = Vec::new();
+        for day_index in range.start / NANOS_PER_DAY..=(range.end - 1) / NANOS_PER_DAY {
+            let path = self.path(&day_name(day_index));
+            if !path.exists() {
+                continue;
+            }
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let mut select = conn.prepare(
+                "SELECT time, observed, severity_number, severity_text, scope_name, scope_version,
+                    body, attributes, resource_attributes, trace_id, span_id, flags
+                 FROM logs WHERE time >= ?1 AND time < ?2 ORDER BY time, rowid",
+            )?;
+            let mut rows = select.query(params![start, end])?;
+            while let Some(row) = rows.next()? {
+                out.push(read_record(row)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn any_to_wire(value: &AnyValue) -> wire::AnyValue {
+    use wire::any_value::Value;
+    wire::AnyValue {
+        value: match value {
+            AnyValue::Empty => None,
+            AnyValue::String(v) => Some(Value::String(v.clone())),
+            AnyValue::Bool(v) => Some(Value::Bool(*v)),
+            AnyValue::Int(v) => Some(Value::Int(*v)),
+            AnyValue::Double(v) => Some(Value::Double(*v)),
+            AnyValue::Array(v) => Some(Value::Array(wire::ArrayValue {
+                values: v.iter().map(any_to_wire).collect(),
+            })),
+            AnyValue::KeyValueList(v) => Some(Value::Kvlist(wire::KeyValueList {
+                values: v.iter().map(key_value_to_wire).collect(),
+            })),
+            AnyValue::Bytes(v) => Some(Value::Bytes(v.clone())),
+        },
+    }
+}
+
+fn key_value_to_wire(kv: &KeyValue) -> wire::KeyValue {
+    wire::KeyValue {
+        key: kv.key.clone(),
+        value: kv.value.as_ref().map(any_to_wire),
+    }
+}
+
+fn any_from_wire(value: wire::AnyValue) -> AnyValue {
+    use wire::any_value::Value;
+    match value.value {
+        None => AnyValue::Empty,
+        Some(Value::String(v)) => AnyValue::String(v),
+        Some(Value::Bool(v)) => AnyValue::Bool(v),
+        Some(Value::Int(v)) => AnyValue::Int(v),
+        Some(Value::Double(v)) => AnyValue::Double(v),
+        Some(Value::Array(v)) => AnyValue::Array(v.values.into_iter().map(any_from_wire).collect()),
+        Some(Value::Kvlist(v)) => {
+            AnyValue::KeyValueList(v.values.into_iter().map(key_value_from_wire).collect())
+        }
+        Some(Value::Bytes(v)) => AnyValue::Bytes(v),
+    }
+}
+
+fn key_value_from_wire(kv: wire::KeyValue) -> KeyValue {
+    KeyValue {
+        key: kv.key,
+        value: kv.value.map(any_from_wire),
+    }
+}
+
+fn encode_attributes(attributes: &[KeyValue]) -> Vec<u8> {
+    wire::KeyValueList {
+        values: attributes.iter().map(key_value_to_wire).collect(),
+    }
+    .encode_to_vec()
+}
+
+fn decode_attributes(blob: &[u8]) -> Result<Vec<KeyValue>, Error> {
+    Ok(wire::KeyValueList::decode(blob)?
+        .values
+        .into_iter()
+        .map(key_value_from_wire)
+        .collect())
+}
+
+fn read_record(row: &rusqlite::Row<'_>) -> Result<LogRecord, Error> {
+    let body: Option<Vec<u8>> = row.get(6)?;
+    Ok(LogRecord {
+        time_unix_nano: u64::try_from(row.get::<_, i64>(0)?)?,
+        observed_time_unix_nano: u64::try_from(row.get::<_, i64>(1)?)?,
+        severity_number: row.get(2)?,
+        severity_text: row.get(3)?,
+        scope_name: row.get::<_, String>(4)?.into(),
+        scope_version: row.get::<_, String>(5)?.into(),
+        body: body
+            .map(|blob| wire::AnyValue::decode(blob.as_slice()).map(any_from_wire))
+            .transpose()?,
+        attributes: decode_attributes(&row.get::<_, Vec<u8>>(7)?)?,
+        resource_attributes: Arc::from(decode_attributes(&row.get::<_, Vec<u8>>(8)?)?),
+        trace_id: row.get(9)?,
+        span_id: row.get(10)?,
+        flags: u32::try_from(row.get::<_, i64>(11)?)?,
+    })
+}
+
+fn day(time_unix_nano: u64) -> String {
+    day_name(time_unix_nano / NANOS_PER_DAY)
+}
+
+fn day_name(days_since_epoch: u64) -> String {
+    let (year, month, day) = civil_from_days(days_since_epoch as i64);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const DAY: u64 = NANOS_PER_DAY;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tinyobserve-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn kv(key: &str, value: Option<AnyValue>) -> KeyValue {
+        KeyValue {
+            key: key.into(),
+            value,
+        }
+    }
+
+    fn attrs(service: &str) -> Arc<[KeyValue]> {
+        Arc::from(vec![kv(
+            "service.name",
+            Some(AnyValue::String(service.into())),
+        )])
+    }
+
+    fn record(time: u64, resource: &Arc<[KeyValue]>) -> LogRecord {
+        LogRecord {
+            time_unix_nano: time,
+            observed_time_unix_nano: time + 1,
+            severity_number: 9,
+            severity_text: "INFO".into(),
+            body: Some(AnyValue::String(format!("msg {time}"))),
+            attributes: vec![kv("k", Some(AnyValue::Int(7)))],
+            resource_attributes: Arc::clone(resource),
+            scope_name: "scope".into(),
+            scope_version: "1.0".into(),
+            trace_id: vec![1; 16],
+            span_id: vec![2; 8],
+            flags: 1,
+        }
+    }
+
+    // Written by the pre-split SqliteStore: append fixture_records() into a fresh
+    // data dir, drop the store, keep only logs/1970-01-01.sqlite.
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/sqlite/logs/1970-01-01.sqlite"
+    );
+
+    // The last record holds a NaN, which breaks PartialEq; tests compare it by bytes.
+    fn fixture_records() -> Vec<LogRecord> {
+        let shared: Arc<[KeyValue]> = Arc::from(vec![
+            kv("service.name", Some(AnyValue::String("svc".into()))),
+            kv("absent", None),
+            kv("empty", Some(AnyValue::Empty)),
+        ]);
+        let none: Arc<[KeyValue]> = Arc::from(Vec::new());
+        let odd: Arc<[KeyValue]> = Arc::from(vec![kv("only", None), kv("", Some(AnyValue::Empty))]);
+        let at = |time: u64, resource: &Arc<[KeyValue]>| LogRecord {
+            body: None,
+            attributes: Vec::new(),
+            trace_id: Vec::new(),
+            span_id: Vec::new(),
+            flags: 0,
+            ..record(time, resource)
+        };
+        let with_body = |time: u64, body: AnyValue| LogRecord {
+            body: Some(body),
+            ..at(time, &shared)
+        };
+        vec![
+            at(1, &none),
+            LogRecord {
+                body: Some(AnyValue::Empty),
+                attributes: vec![kv("absent", None), kv("empty", Some(AnyValue::Empty))],
+                ..at(2, &odd)
+            },
+            with_body(
+                3,
+                AnyValue::String("h\u{e9}llo \u{4e16}\u{754c} \u{1f600}".into()),
+            ),
+            with_body(4, AnyValue::Bool(true)),
+            with_body(5, AnyValue::Int(i64::MIN)),
+            with_body(6, AnyValue::Double(-0.0)),
+            with_body(7, AnyValue::Double(f64::INFINITY)),
+            with_body(8, AnyValue::Bytes(vec![0xFF, 0x00, 0x80])),
+            with_body(
+                9,
+                AnyValue::Array(vec![
+                    AnyValue::Empty,
+                    AnyValue::KeyValueList(vec![kv("k", Some(AnyValue::Int(1)))]),
+                ]),
+            ),
+            with_body(
+                10,
+                AnyValue::KeyValueList(vec![
+                    kv("absent", None),
+                    kv("empty", Some(AnyValue::Empty)),
+                    kv("array", Some(AnyValue::Array(vec![AnyValue::Bool(false)]))),
+                ]),
+            ),
+            LogRecord {
+                attributes: vec![
+                    kv("s", Some(AnyValue::String("v".into()))),
+                    kv("b", Some(AnyValue::Bool(false))),
+                    kv("i", Some(AnyValue::Int(i64::MAX))),
+                    kv("d", Some(AnyValue::Double(1.5))),
+                    kv("a", Some(AnyValue::Array(Vec::new()))),
+                    kv("l", Some(AnyValue::KeyValueList(Vec::new()))),
+                    kv("y", Some(AnyValue::Bytes(Vec::new()))),
+                ],
+                trace_id: vec![0xAB; 16],
+                span_id: vec![0xCD; 8],
+                flags: 0xFFFF_FFFF,
+                ..at(11, &shared)
+            },
+            with_body(12, AnyValue::Double(f64::NAN)),
+        ]
+    }
+
+    fn blobs(record: &LogRecord) -> [Vec<u8>; 3] {
+        [
+            record
+                .body
+                .as_ref()
+                .map(|body| any_to_wire(body).encode_to_vec())
+                .unwrap_or_default(),
+            encode_attributes(&record.attributes),
+            encode_attributes(&record.resource_attributes),
+        ]
+    }
+
+    fn raw_rows(path: &Path) -> Vec<Vec<rusqlite::types::Value>> {
+        let conn = Connection::open(path).unwrap();
+        let mut select = conn.prepare("SELECT * FROM logs ORDER BY rowid").unwrap();
+        let columns = select.column_count();
+        select
+            .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn fixture_reads_every_row() {
+        let dir = temp_dir("fixture_read");
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        fs::copy(FIXTURE, dir.join("logs/1970-01-01.sqlite")).unwrap();
+
+        let found = SqliteStore::open(&dir).unwrap().scan(0..DAY).unwrap();
+        let expected = fixture_records();
+        assert_eq!(found.len(), expected.len());
+        let last = expected.len() - 1;
+        assert_eq!(found[..last], expected[..last]);
+        for (found, expected) in found.iter().zip(&expected) {
+            assert_eq!(blobs(found), blobs(expected));
+        }
+    }
+
+    #[test]
+    fn writing_matches_the_fixture_bytes() {
+        let dir = temp_dir("fixture_write");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        store.append(&fixture_records()).unwrap();
+        drop(store);
+
+        let copy = temp_dir("fixture_copy");
+        fs::create_dir_all(&copy).unwrap();
+        let copy = copy.join("fixture.sqlite");
+        fs::copy(FIXTURE, &copy).unwrap();
+
+        assert_eq!(
+            raw_rows(&dir.join("logs/1970-01-01.sqlite")),
+            raw_rows(&copy)
+        );
+    }
+
+    #[test]
+    fn day_names() {
+        assert_eq!(day(0), "1970-01-01");
+        assert_eq!(day(951_782_400_000_000_000), "2000-02-29");
+        assert_eq!(day(1_795_910_400_000_000_000), "2026-11-29");
+    }
+
+    #[test]
+    fn append_then_scan_filters_by_range() {
+        let dir = temp_dir("append_scan");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let resource = attrs("svc");
+        let records: Vec<_> = [10, 20, 30].map(|t| record(t, &resource)).to_vec();
+        store.append(&records).unwrap();
+
+        assert_eq!(store.scan(0..100).unwrap(), records);
+        assert_eq!(store.scan(15..30).unwrap(), records[1..2]);
+    }
+
+    #[test]
+    fn reopened_store_finds_everything() {
+        let dir = temp_dir("reopen");
+        let resource = attrs("svc");
+        let records: Vec<_> = [10, 20].map(|t| record(t, &resource)).to_vec();
+        let mut store = SqliteStore::open(&dir).unwrap();
+        store.append(&records).unwrap();
+        drop(store);
+
+        let store = SqliteStore::open(&dir).unwrap();
+        assert_eq!(store.scan(0..100).unwrap(), records);
+    }
+
+    #[test]
+    fn batch_across_midnight_writes_two_files() {
+        let dir = temp_dir("midnight");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let resource = attrs("svc");
+        let records = vec![record(DAY, &resource), record(DAY - 1, &resource)];
+        store.append(&records).unwrap();
+
+        assert!(dir.join("logs/1970-01-01.sqlite").exists());
+        assert!(dir.join("logs/1970-01-02.sqlite").exists());
+        let found = store.scan(0..2 * DAY).unwrap();
+        let times: Vec<_> = found.iter().map(|r| r.time_unix_nano).collect();
+        assert_eq!(times, [DAY - 1, DAY]);
+    }
+
+    #[test]
+    fn scan_of_missing_days_is_empty_and_creates_nothing() {
+        let dir = temp_dir("missing");
+        let store = SqliteStore::open(&dir).unwrap();
+        assert!(store.scan(0..3 * DAY).unwrap().is_empty());
+        assert_eq!(fs::read_dir(dir.join("logs")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn rows_share_decoded_resource_attributes() {
+        let dir = temp_dir("resource");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let resource = attrs("svc");
+        store
+            .append(&[record(1, &resource), record(2, &resource)])
+            .unwrap();
+
+        let found = store.scan(0..10).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|r| r.resource_attributes == resource));
+    }
+
+    #[test]
+    fn failure_while_opening_stores_nothing() {
+        let dir = temp_dir("preopen");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        fs::create_dir(dir.join("logs/1970-01-02.sqlite")).unwrap();
+        let resource = attrs("svc");
+
+        let result = store.append(&[record(1, &resource), record(DAY + 1, &resource)]);
+        assert!(result.is_err());
+
+        let first = dir.join("logs/1970-01-01.sqlite");
+        if first.exists() {
+            let rows: i64 = Connection::open(first)
+                .unwrap()
+                .query_row("SELECT count(*) FROM logs", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, 0);
+        }
+    }
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn dead_writer_is_unavailable() {
+        let (jobs, queue) = mpsc::channel(1);
+        drop(queue);
+        let store = SqliteLogStore { jobs };
+        let resource = attrs("svc");
+        let result = block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(1, &resource)],
+        ));
+        assert!(matches!(result, Err(telemetry::Error::StorageUnavailable)));
+    }
+
+    #[test]
+    fn write_error_is_reported() {
+        let dir = temp_dir("write_error");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        fs::create_dir(dir.join("logs/1970-01-01.sqlite")).unwrap();
+        let resource = attrs("svc");
+        let result = block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(1, &resource)],
+        ));
+        assert!(matches!(result, Err(telemetry::Error::WriteFailed(_))));
+    }
+}
