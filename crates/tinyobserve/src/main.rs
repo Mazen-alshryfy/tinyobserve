@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::config::Config;
-use tinyobserve_telemetry::Ingest;
+use tinyobserve_telemetry::{Ingest, Search};
 use tinyobserve_telemetry_sqlite::SqliteLogStore;
 
 fn main() -> ExitCode {
@@ -31,10 +31,14 @@ fn run(config: Config) -> anyhow::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
-    runtime.block_on(tinyobserve_telemetry_otlp::serve(
-        config.ingest,
-        Ingest::new(store),
-    ))?;
+    let ingest = tinyobserve_telemetry_otlp::serve(config.ingest, Ingest::new(store.clone()));
+    match config.api {
+        Some(api) => {
+            let search = tinyobserve_telemetry_api::serve(api, Search::new(store));
+            runtime.block_on(async { tokio::try_join!(ingest, search) })?;
+        }
+        None => runtime.block_on(ingest)?,
+    }
     Ok(())
 }
 

@@ -8,6 +8,7 @@ use serde::Deserialize;
 pub struct Config {
     pub ingest: tinyobserve_telemetry_otlp::Config,
     pub storage: tinyobserve_telemetry_sqlite::Config,
+    pub api: Option<tinyobserve_telemetry_api::Config>,
 }
 
 const MOVED_KEYS: [(&str, &str, &str); 4] = [
@@ -33,6 +34,16 @@ impl Config {
         }
         let config: Config = toml::from_str(text)?;
         config.ingest.validate()?;
+        if let Some(api) = &config.api {
+            api.validate()?;
+            if api
+                .tokens
+                .iter()
+                .any(|token| config.ingest.tokens.contains(token))
+            {
+                anyhow::bail!("api.tokens must not reuse an ingest token");
+            }
+        }
         Ok(config)
     }
 }
@@ -108,6 +119,51 @@ mod tests {
     fn empty_token_is_refused() {
         let text = "[ingest]\ntokens = [\"a\", \"\"]\n[storage]\ndata_dir = \"/d\"";
         assert!(parse_err(text).contains("empty token"));
+    }
+
+    fn with_api(api: &str) -> String {
+        format!("[ingest]\ntokens = [\"a\"]\n[storage]\ndata_dir = \"/d\"\n[api]\n{api}")
+    }
+
+    #[test]
+    fn api_section_is_optional() {
+        assert!(config("[\"a\"]").api.is_none());
+    }
+
+    #[test]
+    fn api_defaults_apply() {
+        let api = Config::parse(&with_api("tokens = [\"r\"]"))
+            .unwrap()
+            .api
+            .unwrap();
+        assert_eq!(api.listen, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(api.read_timeout_secs, 10);
+        assert_eq!(api.search_timeout_secs, 10);
+    }
+
+    #[test]
+    fn api_token_reused_from_ingest_is_refused() {
+        let message = parse_err(&with_api("tokens = [\"r\", \"a\"]"));
+        assert_eq!(message, "api.tokens must not reuse an ingest token");
+    }
+
+    #[test]
+    fn invalid_api_section_reports_its_own_error_first() {
+        let message = parse_err(&with_api("tokens = []"));
+        assert!(message.contains("api.tokens must list at least one token"));
+        let message = parse_err(&with_api("tokens = [\"\", \"a\"]"));
+        assert!(message.contains("api.tokens must not contain an empty token"));
+    }
+
+    #[test]
+    fn zero_search_timeout_is_refused() {
+        let message = parse_err(&with_api("tokens = [\"r\"]\nsearch_timeout_secs = 0"));
+        assert!(message.contains("api.search_timeout_secs"));
+    }
+
+    #[test]
+    fn unknown_api_key_is_refused() {
+        assert!(Config::parse(&with_api("tokens = [\"r\"]\nextra = 1")).is_err());
     }
 
     #[test]

@@ -135,6 +135,7 @@ type ReadJob = (
     oneshot::Sender<Result<Page, String>>,
 );
 
+#[derive(Clone)]
 pub struct SqliteLogStore {
     jobs: mpsc::Sender<Job>,
     reads: mpsc::Sender<ReadJob>,
