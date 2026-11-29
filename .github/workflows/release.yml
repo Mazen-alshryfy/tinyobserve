@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'deploy/**'
+      - 'crates/**'
       - 'Cargo.lock'
       - '**/Cargo.toml'
       - 'rust-toolchain.toml'
@@ -52,7 +53,7 @@ jobs:
       - name: Check the binary is static
         run: |
           bin="target/$TARGET/release/tinyobserve"
-          file "$bin"
+          file "$bin" | tee /dev/stderr | grep -q static
           if readelf -l "$bin" | grep -q INTERP; then
             echo "binary has a dynamic interpreter" >&2
             exit 1
