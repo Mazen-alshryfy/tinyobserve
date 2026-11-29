@@ -1,0 +1,55 @@
+//! Static assets of the web UI, looked up by exact request path.
+
+const INDEX: &[u8] = include_bytes!("../assets/index.html");
+const CSS: &[u8] = include_bytes!("../assets/app.css");
+const JS: &[u8] = include_bytes!("../assets/app.js");
+
+/// Returns the body and content type for an allowed path, `None` otherwise.
+pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
+    match path {
+        "/" => Some((INDEX, "text/html; charset=utf-8")),
+        "/app.css" => Some((CSS, "text/css; charset=utf-8")),
+        "/app.js" => Some((JS, "text/javascript; charset=utf-8")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_paths_return_content() {
+        for (path, ct) in [
+            ("/", "text/html; charset=utf-8"),
+            ("/app.css", "text/css; charset=utf-8"),
+            ("/app.js", "text/javascript; charset=utf-8"),
+        ] {
+            let (body, got) = asset(path).unwrap();
+            assert_eq!(got, ct);
+            assert!(!body.is_empty());
+        }
+    }
+
+    #[test]
+    fn other_paths_are_rejected() {
+        for path in ["/index.html", "/../Cargo.toml", "/app.js?x", ""] {
+            assert!(asset(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn assets_reference_no_external_host() {
+        for body in [INDEX, CSS, JS] {
+            let text = String::from_utf8_lossy(body).to_lowercase();
+            for needle in ["http:", "https:", "ws:", "wss:", "\"//", "'//", "(//"] {
+                assert!(!text.contains(needle), "found {needle}");
+            }
+        }
+    }
+
+    #[test]
+    fn assets_stay_within_budget() {
+        assert!(INDEX.len() + CSS.len() + JS.len() < 30 * 1024);
+    }
+}
