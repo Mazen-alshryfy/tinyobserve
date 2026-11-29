@@ -38,17 +38,17 @@ Exits: success (logs found), empty (nothing matches, change filters), blocked (t
 
 ## Sign-in
 
-The token is asked once per browser and stored only server side in an `HttpOnly` cookie. JavaScript never stores the token. It only sends it once to the login endpoint.
+The token is asked once per browser and stored only in an `HttpOnly` cookie. JavaScript never stores the token. It only sends it once to the login endpoint.
 
 The page cannot read an `HttpOnly` cookie, so it learns the session state from the search response: a `401` means "not signed in". To tell a first visit from an expired session, the page keeps one non-secret flag in `localStorage` (`tinyobserve.signedIn = "1"`), set after a successful sign-in and removed on sign out.
 
 ### Login endpoint (proposal for the architect)
 
-The design needs these behaviours. The exact paths and cookie details are the architect's call.
+The design needs these behaviours. ADR 0004 records the cookie details.
 
 - `POST /api/session` with `{"token": "..."}`: `204` and a `Set-Cookie` on success, `401` when the token is not in `api.tokens`.
 - `DELETE /api/session`: clears the cookie, `204`.
-- Cookie: `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age` 30 days. `Secure` when the page is served over HTTPS (many homelabs use plain HTTP on a LAN, where a `Secure` cookie would not be stored).
+- Cookie: `HttpOnly`, `SameSite=Strict`, `Path=/api`, `Max-Age` 30 days. `Secure` when the request carries `X-Forwarded-Proto: https` (many homelabs use plain HTTP on a LAN, where a `Secure` cookie would not be stored).
 - The search endpoint accepts either the cookie or the existing `Authorization: Bearer` header.
 - "Expired" covers both the cookie reaching its `Max-Age` and the token being removed from the config. Both show as a `401` on search.
 

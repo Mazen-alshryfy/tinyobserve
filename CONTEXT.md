@@ -20,6 +20,14 @@ _Avoid_: search, request, expression
 How long data of one Signal is kept before it is deleted. A global disk cap can delete data sooner, oldest first, whatever its Signal.
 _Avoid_: TTL, expiry
 
+**API token**:
+A secret from `api.tokens` that grants read access to the query API.
+_Avoid_: read token, password
+
+**Session**:
+A browser's signed-in state: an HttpOnly cookie carrying an API token.
+_Avoid_: login
+
 ### Alerting
 
 **Monitor**:
