@@ -10,7 +10,8 @@ use crate::storage;
 pub const MAX_BODY_BYTES: usize = 4 << 20;
 pub const MAX_DECODED_BYTES: usize = 8 << 20;
 pub const MAX_ITEMS: usize = 200_000;
-pub const MAX_EXPANDED_BYTES: usize = 64 << 20;
+// 4 requests in flight x 16 MiB = 64 MiB worst case.
+pub const MAX_EXPANDED_BYTES: usize = 16 << 20;
 const MAX_DEPTH: usize = 100;
 
 #[derive(Clone, PartialEq, Message)]
