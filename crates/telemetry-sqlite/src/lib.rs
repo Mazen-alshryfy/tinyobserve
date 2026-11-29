@@ -38,6 +38,21 @@ const MAX_CACHED_FILES: usize = 4;
 // Must stay at least the ingest in-flight limit, or accepted requests could be refused here.
 const QUEUE_DEPTH: usize = 4;
 
+/// Limits per `search` call, counted in stored bytes. JSON output can be larger than
+/// stored bytes (hex doubles `Bytes`, escaping up to 6x), so responses stay within that factor.
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    pub rows: usize,
+    pub examined_bytes: usize,
+    pub kept_bytes: usize,
+}
+
+pub const DEFAULT_BUDGET: Budget = Budget {
+    rows: 50_000,
+    examined_bytes: 32 << 20,
+    kept_bytes: 2 << 20,
+};
+
 // Stored blobs use the OTLP wire layout, so the tags here must never change.
 mod wire {
     use prost::Message;
@@ -275,6 +290,7 @@ impl SqliteStore {
         query: &Query,
         limit: usize,
         after: Option<Cursor>,
+        budget: Budget,
         cancelled: impl Fn() -> bool,
     ) -> Result<Page, Error> {
         let empty = Page {
@@ -296,7 +312,8 @@ impl SqliteStore {
         });
 
         let mut records = Vec::new();
-        let mut last_kept = None;
+        let mut last_returned = None;
+        let (mut examined_rows, mut examined_bytes, mut kept_bytes) = (0, 0, 0);
         // ponytail: one exists() per day in range; the domain caps the range at 31 days
         for day_index in (query.start_unix_nano / NANOS_PER_DAY..=top / NANOS_PER_DAY).rev() {
             if cancelled() {
@@ -310,7 +327,11 @@ impl SqliteStore {
             conn.busy_timeout(Duration::from_secs(5))?;
             let mut select = conn.prepare(
                 "SELECT time, observed, severity_number, severity_text, scope_name, scope_version,
-                    body, attributes, resource_attributes, trace_id, span_id, flags, rowid
+                    body, attributes, resource_attributes, trace_id, span_id, flags, rowid,
+                    length(CAST(severity_text AS BLOB)) + length(CAST(scope_name AS BLOB))
+                    + length(CAST(scope_version AS BLOB)) + ifnull(length(body), 0)
+                    + length(attributes) + length(resource_attributes)
+                    + length(trace_id) + length(span_id)
                  FROM logs
                  WHERE time >= ?1 AND time <= ?2 AND severity_number >= ?3
                    AND (time < ?4 OR (time = ?4 AND rowid < ?5))
@@ -328,20 +349,34 @@ impl SqliteStore {
                     return Ok(empty);
                 }
                 let record = read_record(row)?;
-                if !query.matches(&record) {
-                    continue;
-                }
-                if records.len() == limit {
+                let keep = query.matches(&record);
+                if keep && records.len() == limit {
                     return Ok(Page {
                         records,
-                        next: last_kept,
+                        next: last_returned,
                     });
                 }
-                last_kept = Some(Cursor {
+                let size = usize::try_from(row.get::<_, i64>(13)?)?;
+                let here = Cursor {
                     time_unix_nano: record.time_unix_nano,
                     sequence: u64::try_from(row.get::<_, i64>(12)?)?,
-                });
-                records.push(record);
+                };
+                examined_rows += 1;
+                examined_bytes += size;
+                if keep {
+                    kept_bytes += size;
+                    last_returned = Some(here);
+                    records.push(record);
+                }
+                if examined_rows >= budget.rows
+                    || examined_bytes >= budget.examined_bytes
+                    || kept_bytes >= budget.kept_bytes
+                {
+                    return Ok(Page {
+                        records,
+                        next: Some(here),
+                    });
+                }
             }
         }
         Ok(Page {
@@ -781,10 +816,14 @@ mod tests {
     }
 
     fn pages(store: &SqliteStore, query: &Query, limit: usize) -> Vec<Page> {
+        pages_with(store, query, limit, DEFAULT_BUDGET)
+    }
+
+    fn pages_with(store: &SqliteStore, query: &Query, limit: usize, budget: Budget) -> Vec<Page> {
         let mut out = Vec::new();
         let mut after = None;
         loop {
-            let page = store.search(query, limit, after, || false).unwrap();
+            let page = store.search(query, limit, after, budget, || false).unwrap();
             after = page.next;
             out.push(page);
             if after.is_none() {
@@ -916,6 +955,118 @@ mod tests {
         assert!(found.last().unwrap().next.is_none());
     }
 
+    const UNLIMITED: Budget = Budget {
+        rows: usize::MAX,
+        examined_bytes: usize::MAX,
+        kept_bytes: usize::MAX,
+    };
+
+    fn store_with(name: &str, times: impl IntoIterator<Item = u64>) -> SqliteStore {
+        let mut store = SqliteStore::open(&temp_dir(name)).unwrap();
+        let records: Vec<_> = times.into_iter().map(|t| tagged(t, "x")).collect();
+        store.append(&records).unwrap();
+        store
+    }
+
+    #[test]
+    fn rows_budget_returns_a_cursor_with_an_empty_page() {
+        let store = store_with("budget_rows", 1..=6);
+        let only_one = Query {
+            text: Some("msg 1".into()),
+            ..query(0, 100)
+        };
+        let budget = Budget {
+            rows: 2,
+            ..UNLIMITED
+        };
+
+        let found = pages_with(&store, &only_one, 10, budget);
+        assert!(found[0].records.is_empty());
+        assert!(found[0].next.is_some());
+        assert_eq!(times(&found), [1]);
+    }
+
+    #[test]
+    fn filter_rejecting_rows_between_pages_has_no_gaps_under_a_row_budget() {
+        let dir = temp_dir("budget_gaps");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let records: Vec<_> = (1..=7)
+            .map(|t| LogRecord {
+                attributes: vec![kv("even", Some(AnyValue::Bool(t % 2 == 0)))],
+                ..tagged(t, "x")
+            })
+            .collect();
+        store.append(&records).unwrap();
+        let even = Query {
+            attributes: vec![("even".into(), AnyValue::Bool(true))],
+            ..query(0, 100)
+        };
+        let budget = Budget {
+            rows: 2,
+            ..UNLIMITED
+        };
+
+        for limit in [1, 2, 10] {
+            let found = pages_with(&store, &even, limit, budget);
+            assert_eq!(times(&found), [6, 4, 2]);
+        }
+    }
+
+    #[test]
+    fn examined_bytes_budget_ends_the_page() {
+        let store = store_with("budget_examined", 1..=3);
+        let budget = Budget {
+            examined_bytes: 1,
+            ..UNLIMITED
+        };
+
+        let found = pages_with(&store, &query(0, 100), 10, budget);
+        assert_eq!(found[0].records.len(), 1);
+        assert!(found[0].next.is_some());
+        assert_eq!(times(&found), [3, 2, 1]);
+    }
+
+    #[test]
+    fn kept_bytes_budget_ends_the_page_early() {
+        let store = store_with("budget_kept", 1..=3);
+        let budget = Budget {
+            kept_bytes: 1,
+            ..UNLIMITED
+        };
+
+        let found = pages_with(&store, &query(0, 100), 10, budget);
+        assert!(found.iter().take(3).all(|page| page.records.len() == 1));
+        assert!(found[0].next.is_some());
+        assert_eq!(times(&found), [3, 2, 1]);
+    }
+
+    #[test]
+    fn oversized_record_still_progresses() {
+        let dir = temp_dir("budget_oversized");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        let big = LogRecord {
+            body: Some(AnyValue::String("x".repeat(1000))),
+            ..tagged(2, "x")
+        };
+        store.append(&[tagged(1, "x"), big]).unwrap();
+        let budget = Budget {
+            kept_bytes: 10,
+            ..UNLIMITED
+        };
+
+        let found = pages_with(&store, &query(0, 100), 10, budget);
+        assert_eq!(found[0].records.len(), 1);
+        assert_eq!(times(&found), [2, 1]);
+    }
+
+    #[test]
+    fn default_budget_returns_a_small_range_in_one_page() {
+        let store = store_with("budget_default", 1..=5);
+        let found = pages(&store, &query(0, 100), 10);
+        assert_eq!(found.len(), 1);
+        assert_eq!(times(&found), [5, 4, 3, 2, 1]);
+    }
+
     #[test]
     fn search_reads_the_closed_fixture_read_only() {
         let dir = temp_dir("search_fixture");
@@ -986,7 +1137,7 @@ mod tests {
 
         let calls = std::cell::Cell::new(0);
         let page = store
-            .search(&query(0, 100), 100, None, || {
+            .search(&query(0, 100), 100, None, DEFAULT_BUDGET, || {
                 calls.set(calls.get() + 1);
                 calls.get() > 3
             })
