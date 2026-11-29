@@ -105,6 +105,7 @@ async function signOut() {
   try {
     await fetch("/api/session", { method: "DELETE", credentials: "same-origin" });
   } catch (err) {
+    setStatus("Can't sign out. Check your connection, then try again.");
     return;
   }
   flag(false);
@@ -239,7 +240,7 @@ function typed(text) {
 }
 
 function parseAttrs(text) {
-  const attrs = {};
+  const attrs = Object.create(null);
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
     if (!lines[i].trim()) continue;
@@ -318,7 +319,7 @@ function readFilters() {
   return body;
 }
 
-function writeUrl() {
+function snapshot() {
   const params = new URLSearchParams({ range: $("range").value });
   if ($("range").value === "custom") {
     params.set("from", $("from").value);
@@ -329,7 +330,7 @@ function writeUrl() {
     if (value) params.set(id, value);
   }
   for (const line of attrLines()) params.append("attr", line);
-  history.replaceState(null, "", "?" + params);
+  return params;
 }
 
 function readUrl() {
@@ -389,6 +390,7 @@ function render(data, body, more) {
 
   const capped = state.count >= ROW_CAP;
   const hasMore = state.cursor !== null && !capped;
+  const hadFocus = document.activeElement === $("load-button");
   $("more").hidden = !state.count && state.cursor === null;
   $("load-button").hidden = !hasMore;
   $("load-button").textContent = "Load older logs";
@@ -398,6 +400,7 @@ function render(data, body, more) {
     capped && state.cursor !== null
       ? "5,000 logs loaded. Narrow the time range or filters to see older ones."
       : "No older logs in this range.";
+  if (hadFocus && !hasMore) $("end-note").focus();
 
   if (!rows.length && state.cursor !== null) {
     setStatus("No more matches in this stretch. Older logs may still match.");
@@ -436,12 +439,12 @@ async function post(body, signal) {
 
 async function search(more = false) {
   const body = more ? { ...state.query, cursor: state.cursor } : readFilters();
-  if (!body) return;
-  if (more && state.loading) return;
+  if (!body || (more && (state.loading || state.cursor === null))) return;
+  const url = more ? null : snapshot();
   state.controller?.abort();
   const controller = new AbortController();
   state.controller = controller;
-  state.loading = more;
+  state.loading = true;
   const logs = $("logs");
   if (more) {
     $("more-error-panel").hidden = true;
@@ -465,7 +468,7 @@ async function search(more = false) {
     if (!more) {
       state.query = body;
       state.last = [millis(body.start_unix_nano), millis(body.end_unix_nano)];
-      writeUrl();
+      history.replaceState(null, "", "?" + url);
     }
     render(data, body, more);
   } catch (err) {
@@ -480,6 +483,9 @@ async function search(more = false) {
   }
 }
 
+window.matchMedia("(min-width: 48rem)").addEventListener("change", () => {
+  for (const time of $("logs").querySelectorAll("time")) time.textContent = rowTime(new Date(time.dateTime));
+});
 $("tz-name").textContent = TZ;
 $("signin-form").addEventListener("submit", signIn);
 $("signout-button").addEventListener("click", signOut);
