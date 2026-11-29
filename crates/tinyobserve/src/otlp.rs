@@ -10,6 +10,8 @@ use crate::storage;
 pub const MAX_BODY_BYTES: usize = 4 << 20;
 pub const MAX_DECODED_BYTES: usize = 8 << 20;
 pub const MAX_ITEMS: usize = 200_000;
+// About 360 bytes per record across prost and storage structs: 50k records ~ 18 MiB, x4 in flight.
+pub const MAX_RECORDS: usize = 50_000;
 // 4 requests in flight x 16 MiB = 64 MiB worst case.
 pub const MAX_EXPANDED_BYTES: usize = 16 << 20;
 const MAX_DEPTH: usize = 100;
@@ -161,7 +163,7 @@ pub fn decode(body: &[u8], gzip: bool) -> Result<ExportLogsServiceRequest, Decod
     if raw.len() > MAX_DECODED_BYTES {
         return Err(DecodeError::TooLarge);
     }
-    count_items(raw, Kind::Request, 0, &mut 0)?;
+    count_items(raw, Kind::Request, 0, &mut Counts::default())?;
     ExportLogsServiceRequest::decode(raw).map_err(|err| DecodeError::Malformed(err.to_string()))
 }
 
@@ -197,12 +199,18 @@ fn varint(buf: &mut &[u8]) -> Result<u64, DecodeError> {
     prost::encoding::decode_varint(buf).map_err(|err| DecodeError::Malformed(err.to_string()))
 }
 
+#[derive(Default)]
+struct Counts {
+    items: usize,
+    records: usize,
+}
+
 // Walks the wire format without allocating, so tiny nested messages cannot make prost over-allocate.
 fn count_items(
     mut buf: &[u8],
     kind: Kind,
     depth: usize,
-    items: &mut usize,
+    counts: &mut Counts,
 ) -> Result<(), DecodeError> {
     let malformed = |reason: &str| DecodeError::Malformed(reason.to_owned());
     if depth > MAX_DEPTH {
@@ -226,11 +234,12 @@ fn count_items(
                 let (payload, rest) = buf.split_at(len);
                 buf = rest;
                 if let Some(next) = child(kind, tag >> 3) {
-                    *items += 1;
-                    if *items > MAX_ITEMS {
+                    counts.items += 1;
+                    counts.records += usize::from(matches!(next, Kind::LogRecord));
+                    if counts.items > MAX_ITEMS || counts.records > MAX_RECORDS {
                         return Err(DecodeError::TooLarge);
                     }
-                    count_items(payload, next, depth + 1, items)?;
+                    count_items(payload, next, depth + 1, counts)?;
                 }
                 0
             }
@@ -486,6 +495,27 @@ mod tests {
         let resource_logs = ld_long(0x12, &scope_logs);
         let wire = ld_long(0x0A, &resource_logs);
         assert!(matches!(decode(&wire, false), Err(DecodeError::TooLarge)));
+    }
+
+    fn empty_records_wire(count: usize) -> Vec<u8> {
+        let scope_logs = [0x12, 0x00].repeat(count);
+        ld_long(0x0A, &ld_long(0x12, &scope_logs))
+    }
+
+    #[test]
+    fn too_many_log_records_is_too_large() {
+        let wire = empty_records_wire(MAX_RECORDS + 1);
+        assert!(matches!(decode(&wire, false), Err(DecodeError::TooLarge)));
+    }
+
+    #[test]
+    fn exactly_the_record_limit_is_accepted() {
+        let wire = empty_records_wire(MAX_RECORDS);
+        let req = decode(&wire, false).unwrap();
+        assert_eq!(
+            req.resource_logs[0].scope_logs[0].log_records.len(),
+            MAX_RECORDS
+        );
     }
 
     #[test]

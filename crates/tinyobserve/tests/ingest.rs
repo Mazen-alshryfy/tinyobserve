@@ -12,7 +12,7 @@ use prost::Message;
 use tinyobserve::otlp::any_value::Value;
 use tinyobserve::otlp::{
     AnyValue, ExportLogsServiceRequest, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
-    MAX_DECODED_BYTES, MAX_ITEMS, Resource, ResourceLogs, ScopeLogs, Status,
+    MAX_DECODED_BYTES, MAX_ITEMS, MAX_RECORDS, Resource, ResourceLogs, ScopeLogs, Status,
 };
 use tinyobserve::storage::sqlite::SqliteStore;
 use tinyobserve::storage::{self, LogStore};
@@ -464,6 +464,23 @@ fn too_many_nested_messages_are_refused() {
     let body = [0x0A, 0x00].repeat(MAX_ITEMS + 50_000);
     let response = server.post_valid(&body);
     assert_eq!(response.status, 413);
+    server.expect_ok();
+}
+
+#[test]
+fn too_many_log_records_are_refused() {
+    let server = Server::start("many_records");
+    let body = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: None,
+            scope_logs: vec![ScopeLogs {
+                scope: None,
+                log_records: vec![LogRecord::default(); MAX_RECORDS + 1],
+            }],
+        }],
+    }
+    .encode_to_vec();
+    assert_eq!(server.post_valid(&body).status, 413);
     server.expect_ok();
 }
 
