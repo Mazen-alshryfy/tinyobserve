@@ -1,27 +1,15 @@
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 
 use serde::Deserialize;
-use subtle::{Choice, ConstantTimeEq};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub ingest: IngestConfig,
+    pub ingest: tinyobserve_telemetry_otlp::Config,
     pub storage: tinyobserve_telemetry_sqlite::Config,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IngestConfig {
-    #[serde(default = "default_listen")]
-    pub listen: SocketAddr,
-    pub tokens: Vec<String>,
-    #[serde(default = "default_read_timeout_secs")]
-    pub read_timeout_secs: u64,
 }
 
 const MOVED_KEYS: [(&str, &str, &str); 4] = [
@@ -30,14 +18,6 @@ const MOVED_KEYS: [(&str, &str, &str); 4] = [
     ("read_timeout_secs", "ingest.read_timeout_secs", "ingest"),
     ("data_dir", "storage.data_dir", "storage"),
 ];
-
-fn default_listen() -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, 4318))
-}
-
-fn default_read_timeout_secs() -> u64 {
-    10
-}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, Error> {
@@ -58,39 +38,6 @@ impl Config {
         let config: Config = toml::from_str(text)?;
         config.ingest.validate()?;
         Ok(config)
-    }
-}
-
-impl IngestConfig {
-    fn validate(&self) -> Result<(), Error> {
-        if self.tokens.is_empty() {
-            return Err("ingest.tokens must list at least one token".into());
-        }
-        if self.tokens.iter().any(String::is_empty) {
-            return Err("ingest.tokens must not contain an empty token".into());
-        }
-        if self.read_timeout_secs == 0 {
-            return Err("ingest.read_timeout_secs must be at least 1".into());
-        }
-        Ok(())
-    }
-
-    /// Checks an `Authorization` header value against every token without an early exit.
-    pub fn accepts(&self, authorization: Option<&[u8]>) -> bool {
-        let Some(header) = authorization else {
-            return false;
-        };
-        const PREFIX: &[u8] = b"bearer ";
-        if header.len() < PREFIX.len() || !header[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
-            return false;
-        }
-        let presented = &header[PREFIX.len()..];
-        self.tokens
-            .iter()
-            .fold(Choice::from(0), |found, token| {
-                found | token.as_bytes().ct_eq(presented)
-            })
-            .into()
     }
 }
 
@@ -208,22 +155,5 @@ mod tests {
             message,
             "`listen` moved: set `ingest.listen` in the [ingest] section"
         );
-    }
-
-    #[test]
-    fn accepts_every_configured_token() {
-        let config = config("[\"first\", \"second\"]");
-        assert!(config.ingest.accepts(Some(b"Bearer first")));
-        assert!(config.ingest.accepts(Some(b"bEaReR second")));
-    }
-
-    #[test]
-    fn refuses_everything_else() {
-        let config = config("[\"secret\"]").ingest;
-        assert!(!config.accepts(Some(b"Bearer wrong")));
-        assert!(!config.accepts(None));
-        assert!(!config.accepts(Some(b"Basic secret")));
-        assert!(!config.accepts(Some(b"Bearer secre")));
-        assert!(!config.accepts(Some(b"secret")));
     }
 }

@@ -1,4 +1,3 @@
-use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -6,6 +5,12 @@ use flate2::read::GzDecoder;
 use prost::Message;
 
 use tinyobserve_telemetry as telemetry;
+
+mod config;
+mod server;
+
+pub use config::{Config, ConfigError};
+pub use server::serve;
 
 pub const MAX_BODY_BYTES: usize = 4 << 20;
 pub const MAX_DECODED_BYTES: usize = 8 << 20;
@@ -130,22 +135,13 @@ pub struct Status {
     pub message: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
+    #[error("payload too large")]
     TooLarge,
+    #[error("malformed payload: {0}")]
     Malformed(String),
 }
-
-impl fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DecodeError::TooLarge => write!(f, "payload too large"),
-            DecodeError::Malformed(reason) => write!(f, "malformed payload: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for DecodeError {}
 
 pub fn decode(body: &[u8], gzip: bool) -> Result<ExportLogsServiceRequest, DecodeError> {
     let inflated;

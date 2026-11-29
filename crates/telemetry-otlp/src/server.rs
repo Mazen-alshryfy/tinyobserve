@@ -14,14 +14,13 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use prost::Message;
 use tokio::net::TcpListener;
-use tokio::runtime::Builder;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::config::{Config, Error, IngestConfig};
-use crate::otlp::{self, DecodeError, MAX_BODY_BYTES, Status};
 use tinyobserve_telemetry::{Error as IngestError, Ingest, LogStore};
-use tinyobserve_telemetry_sqlite::SqliteLogStore;
+
+use crate::config::Config;
+use crate::{DecodeError, MAX_BODY_BYTES, Status};
 
 const MAX_IN_FLIGHT: usize = 4;
 const PROTOBUF: &str = "application/x-protobuf";
@@ -29,7 +28,7 @@ const PROTOBUF: &str = "application/x-protobuf";
 type Reply = Response<Full<Bytes>>;
 
 struct State<S> {
-    config: IngestConfig,
+    config: Config,
     ingest: Ingest<S>,
     permits: Arc<Semaphore>,
 }
@@ -38,20 +37,10 @@ fn read_timeout<S>(state: &State<S>) -> Duration {
     Duration::from_secs(state.config.read_timeout_secs)
 }
 
-pub fn run(config: Config) -> Result<(), Error> {
-    let store = SqliteLogStore::start(&config.storage.data_dir)?;
-
-    let runtime = Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?;
-    runtime.block_on(serve(config.ingest, Ingest::new(store)))
-}
-
-async fn serve<S: LogStore + 'static>(
-    config: IngestConfig,
+pub async fn serve<S: LogStore + 'static>(
+    config: Config,
     ingest: Ingest<S>,
-) -> Result<(), Error> {
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
     let state = Arc::new(State {
@@ -137,13 +126,13 @@ async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
             Ok(Err(err)) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
             Err(_) => return refusal(StatusCode::REQUEST_TIMEOUT, 4, "request body timed out"),
         };
-        let decoded = match otlp::decode(&body, gzip) {
+        let decoded = match crate::decode(&body, gzip) {
             Ok(decoded) => decoded,
             Err(DecodeError::TooLarge) => return too_large(),
             Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
         };
         drop(body);
-        match otlp::into_records(decoded) {
+        match crate::into_records(decoded) {
             Ok(records) => records,
             Err(DecodeError::TooLarge) => return too_large(),
             Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),

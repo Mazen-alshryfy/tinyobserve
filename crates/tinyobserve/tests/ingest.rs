@@ -9,12 +9,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use prost::Message;
-use tinyobserve::otlp::any_value::Value;
-use tinyobserve::otlp::{
+use tinyobserve_telemetry as telemetry;
+use tinyobserve_telemetry_otlp::any_value::Value;
+use tinyobserve_telemetry_otlp::{
     AnyValue, ExportLogsServiceRequest, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
     MAX_DECODED_BYTES, MAX_ITEMS, MAX_RECORDS, Resource, ResourceLogs, ScopeLogs, Status,
 };
-use tinyobserve_telemetry as telemetry;
 use tinyobserve_telemetry_sqlite::SqliteStore;
 
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");

@@ -437,13 +437,10 @@ name = "tinyobserve"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "http-body-util",
- "hyper",
- "hyper-util",
  "prost",
  "serde",
- "subtle",
  "tinyobserve-telemetry",
+ "tinyobserve-telemetry-otlp",
  "tinyobserve-telemetry-sqlite",
  "tokio",
  "toml",
@@ -454,6 +451,22 @@ name = "tinyobserve-telemetry"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "tinyobserve-telemetry-otlp"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "serde",
+ "subtle",
+ "thiserror",
+ "tinyobserve-telemetry",
+ "tokio",
 ]
 
 [[package]]
