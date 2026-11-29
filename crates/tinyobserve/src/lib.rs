@@ -1,5 +1,6 @@
 pub mod config;
 pub mod otlp;
+pub mod server;
 pub mod storage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

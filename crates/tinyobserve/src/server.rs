@@ -1,0 +1,228 @@
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER,
+    WWW_AUTHENTICATE,
+};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use prost::Message;
+use tokio::net::TcpListener;
+use tokio::runtime::Builder;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+use crate::config::{Config, Error};
+use crate::otlp::{self, DecodeError, MAX_BODY_BYTES, Status};
+use crate::storage::sqlite::SqliteStore;
+use crate::storage::{LogRecord, LogStore};
+
+const MAX_IN_FLIGHT: usize = 4;
+const PROTOBUF: &str = "application/x-protobuf";
+
+type Job = (Vec<LogRecord>, oneshot::Sender<Result<(), String>>);
+type Reply = Response<Full<Bytes>>;
+
+struct State {
+    config: Config,
+    writer: mpsc::Sender<Job>,
+    permits: Arc<Semaphore>,
+}
+
+pub fn run(config: Config) -> Result<(), Error> {
+    let mut store = SqliteStore::open(&config.data_dir)?;
+    let (writer, mut jobs) = mpsc::channel::<Job>(MAX_IN_FLIGHT);
+    thread::spawn(move || {
+        while let Some((records, reply)) = jobs.blocking_recv() {
+            let result = store.append(&records).map_err(|err| err.to_string());
+            if let Err(err) = &result {
+                eprintln!("write failed: {err}");
+            }
+            let _ = reply.send(result);
+        }
+    });
+
+    let runtime = Builder::new_current_thread().enable_io().build()?;
+    runtime.block_on(serve(config, writer))
+}
+
+async fn serve(config: Config, writer: mpsc::Sender<Job>) -> Result<(), Error> {
+    let listener = TcpListener::bind(config.listen).await?;
+    eprintln!("listening on {}", listener.local_addr()?);
+    let state = Arc::new(State {
+        config,
+        writer,
+        permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+    });
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(err) => {
+                eprintln!("accept failed: {err}");
+                continue;
+            }
+        };
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let service = service_fn(move |request| {
+                let state = Arc::clone(&state);
+                async move { Ok::<_, Infallible>(handle(&state, request).await) }
+            });
+            if let Err(err) = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                eprintln!("connection failed: {err}");
+            }
+        });
+    }
+}
+
+async fn handle(state: &State, request: Request<Incoming>) -> Reply {
+    let received = now_nanos();
+    if request.uri().path() != "/v1/logs" {
+        return refusal(StatusCode::NOT_FOUND, 5, "unknown path");
+    }
+    if request.method() != Method::POST {
+        return refusal(StatusCode::METHOD_NOT_ALLOWED, 12, "use POST");
+    }
+    let authorization = request.headers().get(AUTHORIZATION);
+    if !state
+        .config
+        .accepts(authorization.map(HeaderValue::as_bytes))
+    {
+        return unauthorized();
+    }
+    if !media_type_is_protobuf(&request) {
+        return refusal(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            3,
+            "content-type must be application/x-protobuf",
+        );
+    }
+    let gzip = match header_str(&request, CONTENT_ENCODING.as_str()) {
+        None => false,
+        Some(value) if value.trim().eq_ignore_ascii_case("identity") => false,
+        Some(value) if value.trim().eq_ignore_ascii_case("gzip") => true,
+        Some(_) => {
+            return refusal(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                3,
+                "content-encoding must be gzip or identity",
+            );
+        }
+    };
+    let declared =
+        header_str(&request, CONTENT_LENGTH.as_str()).and_then(|v| v.trim().parse().ok());
+    if declared.is_some_and(|length: usize| length > MAX_BODY_BYTES) {
+        return too_large();
+    }
+    let Ok(permit) = Arc::clone(&state.permits).try_acquire_owned() else {
+        return unavailable(14, "too many requests in flight");
+    };
+
+    let records = {
+        let body = match Limited::new(request.into_body(), MAX_BODY_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(err) if err.is::<LengthLimitError>() => return too_large(),
+            Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
+        };
+        let decoded = match otlp::decode(&body, gzip) {
+            Ok(decoded) => decoded,
+            Err(DecodeError::TooLarge) => return too_large(),
+            Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
+        };
+        drop(body);
+        match otlp::into_records(decoded, received) {
+            Ok(records) => records,
+            Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
+        }
+    };
+    if records.is_empty() {
+        return accepted();
+    }
+    commit(state, records, permit).await
+}
+
+async fn commit(state: &State, records: Vec<LogRecord>, _permit: OwnedSemaphorePermit) -> Reply {
+    let (reply, committed) = oneshot::channel();
+    if state.writer.try_send((records, reply)).is_err() {
+        return unavailable(14, "writer is not available");
+    }
+    match committed.await {
+        Ok(Ok(())) => accepted(),
+        _ => unavailable(14, "write failed"),
+    }
+}
+
+fn media_type_is_protobuf(request: &Request<Incoming>) -> bool {
+    header_str(request, CONTENT_TYPE.as_str()).is_some_and(|value| {
+        let media_type = value.split(';').next().unwrap_or_default().trim();
+        media_type.eq_ignore_ascii_case(PROTOBUF)
+    })
+}
+
+fn header_str<'a>(request: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
+    request.headers().get(name)?.to_str().ok()
+}
+
+fn now_nanos() -> u64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn protobuf_response(status: StatusCode, body: Vec<u8>) -> Reply {
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(PROTOBUF));
+    response
+}
+
+fn accepted() -> Reply {
+    protobuf_response(StatusCode::OK, Vec::new())
+}
+
+fn refusal(status: StatusCode, code: i32, message: &str) -> Reply {
+    let body = Status {
+        code,
+        message: message.to_owned(),
+    };
+    protobuf_response(status, body.encode_to_vec())
+}
+
+fn too_large() -> Reply {
+    refusal(StatusCode::PAYLOAD_TOO_LARGE, 8, "request is too large")
+}
+
+fn unavailable(code: i32, message: &str) -> Reply {
+    let mut response = refusal(StatusCode::SERVICE_UNAVAILABLE, code, message);
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+fn unauthorized() -> Reply {
+    let mut response = Response::new(Full::new(Bytes::from_static(b"unauthorized")));
+    *response.status_mut() = StatusCode::UNAUTHORIZED;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    response
+        .headers_mut()
+        .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}

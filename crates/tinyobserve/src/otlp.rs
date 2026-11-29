@@ -116,6 +116,14 @@ pub struct KeyValueList {
     pub values: Vec<KeyValue>,
 }
 
+#[derive(Clone, PartialEq, Message)]
+pub struct Status {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
 #[derive(Debug)]
 pub enum DecodeError {
     TooLarge,
