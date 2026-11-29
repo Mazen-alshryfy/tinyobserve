@@ -12,7 +12,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use tinyobserve_telemetry::{
-    self as telemetry, AnyValue, Cursor, KeyValue, LogRecord, Page, Query, Signal,
+    self as telemetry, AnyValue, Cursor, KeyValue, LogRecord, Page, Query, QueryError, Signal,
 };
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +37,8 @@ const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 const MAX_CACHED_FILES: usize = 4;
 // Must stay at least the ingest in-flight limit, or accepted requests could be refused here.
 const QUEUE_DEPTH: usize = 4;
+// Must stay at least the API in-flight limit, or accepted searches could be refused here.
+const READ_QUEUE_DEPTH: usize = 4;
 
 /// Limits per `search` call, counted in stored bytes. JSON output can be larger than
 /// stored bytes (hex doubles `Bytes`, escaping up to 6x), so responses stay within that factor.
@@ -126,13 +128,34 @@ CREATE INDEX IF NOT EXISTS logs_time ON logs(time);";
 
 type Job = (Vec<LogRecord>, oneshot::Sender<Result<(), String>>);
 
+type ReadJob = (
+    Query,
+    usize,
+    Option<Cursor>,
+    oneshot::Sender<Result<Page, String>>,
+);
+
 pub struct SqliteLogStore {
     jobs: mpsc::Sender<Job>,
+    reads: mpsc::Sender<ReadJob>,
 }
 
 impl SqliteLogStore {
     pub fn start(data_dir: &Path) -> Result<Self, Error> {
         let mut store = SqliteStore::open(data_dir)?;
+        let reader = SqliteStore::open(data_dir)?;
+        let (reads, mut read_queue) = mpsc::channel::<ReadJob>(READ_QUEUE_DEPTH);
+        thread::spawn(move || {
+            while let Some((query, limit, after, reply)) = read_queue.blocking_recv() {
+                if reply.is_closed() {
+                    continue;
+                }
+                let result = reader
+                    .search(&query, limit, after, DEFAULT_BUDGET, || reply.is_closed())
+                    .map_err(|err| err.to_string());
+                let _ = reply.send(result);
+            }
+        });
         let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
         thread::spawn(move || {
             while let Some((records, reply)) = queue.blocking_recv() {
@@ -143,7 +166,7 @@ impl SqliteLogStore {
                 let _ = reply.send(result);
             }
         });
-        Ok(Self { jobs })
+        Ok(Self { jobs, reads })
     }
 }
 
@@ -157,6 +180,23 @@ impl telemetry::LogStore for SqliteLogStore {
             Ok(Ok(())) => Ok(()),
             Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
+        }
+    }
+
+    async fn scan(
+        &self,
+        query: Query,
+        limit: usize,
+        after: Option<Cursor>,
+    ) -> Result<Page, QueryError> {
+        let (reply, page) = oneshot::channel();
+        self.reads
+            .try_send((query, limit, after, reply))
+            .map_err(|_| QueryError::StorageUnavailable)?;
+        match page.await {
+            Ok(Ok(page)) => Ok(page),
+            Ok(Err(message)) => Err(QueryError::ReadFailed(message)),
+            Err(_) => Err(QueryError::ReadFailed("reader stopped".into())),
         }
     }
 }
@@ -775,13 +815,97 @@ mod tests {
     fn dead_writer_is_unavailable() {
         let (jobs, queue) = mpsc::channel(1);
         drop(queue);
-        let store = SqliteLogStore { jobs };
+        let (reads, _) = mpsc::channel(1);
+        let store = SqliteLogStore { jobs, reads };
         let resource = attrs("svc");
         let result = block_on(telemetry::LogStore::append(
             &store,
             vec![record(1, &resource)],
         ));
         assert!(matches!(result, Err(telemetry::Error::StorageUnavailable)));
+    }
+
+    fn scan_all(store: &SqliteLogStore) -> Result<Page, QueryError> {
+        block_on(telemetry::LogStore::scan(store, query(0, 100), 10, None))
+    }
+
+    #[test]
+    fn dead_reader_is_unavailable() {
+        let (jobs, _) = mpsc::channel(1);
+        let (reads, queue) = mpsc::channel(1);
+        drop(queue);
+        let store = SqliteLogStore { jobs, reads };
+        assert!(matches!(
+            scan_all(&store),
+            Err(QueryError::StorageUnavailable)
+        ));
+    }
+
+    #[test]
+    fn full_reader_queue_is_unavailable() {
+        let (jobs, _) = mpsc::channel(1);
+        let (reads, _queue) = mpsc::channel(1);
+        let (reply, _) = oneshot::channel();
+        reads.try_send((query(0, 100), 1, None, reply)).unwrap();
+        let store = SqliteLogStore { jobs, reads };
+        assert!(matches!(
+            scan_all(&store),
+            Err(QueryError::StorageUnavailable)
+        ));
+    }
+
+    #[test]
+    fn scan_round_trips_through_the_reader_thread() {
+        let dir = temp_dir("scan_round_trip");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let records: Vec<_> = [10, 20, 30].map(|t| record(t, &attrs("svc"))).to_vec();
+        block_on(telemetry::LogStore::append(&store, records.clone())).unwrap();
+
+        let page = scan_all(&store).unwrap();
+        let mut expected = records;
+        expected.reverse();
+        assert_eq!(page.records, expected);
+        assert!(page.next.is_none());
+    }
+
+    #[test]
+    fn scan_returns_a_record_stamped_i64_max() {
+        let dir = temp_dir("scan_i64_max");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let max = i64::MAX as u64;
+        let stamped = LogRecord {
+            observed_time_unix_nano: 0,
+            ..record(max, &attrs("svc"))
+        };
+        block_on(telemetry::LogStore::append(&store, vec![stamped])).unwrap();
+
+        let page = block_on(telemetry::LogStore::scan(
+            &store,
+            query(max - DAY, max + 1),
+            10,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(page.records.len(), 1);
+    }
+
+    #[test]
+    fn abandoned_scan_does_not_block_a_later_one() {
+        let dir = temp_dir("scan_abandoned");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(10, &attrs("svc"))],
+        ))
+        .unwrap();
+
+        let mut abandoned = Box::pin(telemetry::LogStore::scan(&store, query(0, 100), 10, None));
+        let _ = abandoned
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        drop(abandoned);
+
+        assert_eq!(scan_all(&store).unwrap().records.len(), 1);
     }
 
     #[test]

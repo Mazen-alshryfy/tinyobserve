@@ -1,4 +1,4 @@
-use crate::{AnyValue, KeyValue, LogRecord};
+use crate::{AnyValue, KeyValue, LogRecord, LogStore};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
@@ -34,6 +34,41 @@ pub enum QueryError {
     StorageUnavailable,
     #[error("read failed: {0}")]
     ReadFailed(String),
+}
+
+pub const DEFAULT_LIMIT: usize = 100;
+pub const MAX_LIMIT: usize = 1000;
+pub const MAX_RANGE_NANOS: u64 = 31 * 86_400_000_000_000;
+
+pub struct Search<S> {
+    store: S,
+}
+
+impl<S: LogStore> Search<S> {
+    pub fn new(store: S) -> Self {
+        Self { store }
+    }
+
+    pub async fn logs(
+        &self,
+        mut query: Query,
+        limit: Option<usize>,
+        after: Option<Cursor>,
+    ) -> Result<Page, QueryError> {
+        let limit = limit.unwrap_or(DEFAULT_LIMIT);
+        if limit == 0 {
+            return Err(QueryError::InvalidQuery("limit must be at least 1"));
+        }
+        // One past i64::MAX keeps a record stamped i64::MAX inside the half-open range.
+        query.end_unix_nano = query.end_unix_nano.min(i64::MAX as u64 + 1);
+        if query.start_unix_nano >= query.end_unix_nano {
+            return Err(QueryError::InvalidQuery("start must be before end"));
+        }
+        if query.end_unix_nano - query.start_unix_nano > MAX_RANGE_NANOS {
+            return Err(QueryError::InvalidQuery("range must not exceed 31 days"));
+        }
+        self.store.scan(query, limit.min(MAX_LIMIT), after).await
+    }
 }
 
 fn has(attributes: &[KeyValue], key: &str, value: &AnyValue) -> bool {
