@@ -14,8 +14,9 @@ use tinyobserve::otlp::{
     AnyValue, ExportLogsServiceRequest, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
     MAX_DECODED_BYTES, MAX_ITEMS, MAX_RECORDS, Resource, ResourceLogs, ScopeLogs, Status,
 };
+use tinyobserve::storage::LogStore;
 use tinyobserve::storage::sqlite::SqliteStore;
-use tinyobserve::storage::{self, LogStore};
+use tinyobserve_telemetry as telemetry;
 
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
@@ -103,7 +104,7 @@ impl Server {
         fs::read_dir(self.data_dir.join("logs")).unwrap().count()
     }
 
-    fn stored(mut self) -> Vec<storage::LogRecord> {
+    fn stored(mut self) -> Vec<telemetry::LogRecord> {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
         SqliteStore::open(&self.data_dir)
@@ -280,7 +281,7 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn correlation_ids(records: &[storage::LogRecord]) -> Vec<String> {
+fn correlation_ids(records: &[telemetry::LogRecord]) -> Vec<String> {
     records
         .iter()
         .map(|record| {
@@ -289,8 +290,8 @@ fn correlation_ids(records: &[storage::LogRecord]) -> Vec<String> {
                 .iter()
                 .find(|attribute| attribute.key == "correlation_id")
                 .unwrap();
-            match attribute.value.as_ref().unwrap().value.as_ref().unwrap() {
-                Value::StringValue(id) => id.clone(),
+            match attribute.value.as_ref().unwrap() {
+                telemetry::AnyValue::String(id) => id.clone(),
                 other => panic!("unexpected correlation_id {other:?}"),
             }
         })
@@ -314,8 +315,8 @@ fn valid_token_is_accepted_and_stored() {
     let service = &records[0].resource_attributes[0];
     assert_eq!(service.key, "service.name");
     assert_eq!(
-        service.value.as_ref().unwrap().value,
-        Some(Value::StringValue("timonier".into()))
+        service.value,
+        Some(telemetry::AnyValue::String("timonier".into()))
     );
 }
 

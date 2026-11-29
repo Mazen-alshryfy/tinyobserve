@@ -5,7 +5,7 @@ use std::sync::Arc;
 use flate2::read::GzDecoder;
 use prost::Message;
 
-use crate::storage;
+use tinyobserve_telemetry as telemetry;
 
 pub const MAX_BODY_BYTES: usize = 4 << 20;
 pub const MAX_DECODED_BYTES: usize = 8 << 20;
@@ -256,16 +256,19 @@ fn count_items(
 pub fn into_records(
     req: ExportLogsServiceRequest,
     received_unix_nano: u64,
-) -> Result<Vec<storage::LogRecord>, DecodeError> {
+) -> Result<Vec<telemetry::LogRecord>, DecodeError> {
     let mut out = Vec::new();
     let mut expanded = 0usize;
     for resource_logs in req.resource_logs {
         let resource = resource_logs.resource.unwrap_or_default();
         let resource_len = resource.encoded_len();
-        let resource: Arc<[KeyValue]> = Arc::from(resource.attributes);
+        let resource: Arc<[telemetry::KeyValue]> =
+            resource.attributes.into_iter().map(key_value).collect();
         for scope_logs in resource_logs.scope_logs {
             let scope = scope_logs.scope.unwrap_or_default();
             let per_record = resource_len + scope.name.len() + scope.version.len();
+            let scope_name: Arc<str> = Arc::from(scope.name);
+            let scope_version: Arc<str> = Arc::from(scope.version);
             expanded =
                 expanded.saturating_add(per_record.saturating_mul(scope_logs.log_records.len()));
             if expanded > MAX_EXPANDED_BYTES {
@@ -279,16 +282,16 @@ pub fn into_records(
                 if time > i64::MAX as u64 {
                     return Err(DecodeError::Malformed("timestamp out of range".into()));
                 }
-                out.push(storage::LogRecord {
+                out.push(telemetry::LogRecord {
                     time_unix_nano: time,
                     observed_time_unix_nano: record.observed_time_unix_nano,
                     severity_number: record.severity_number,
                     severity_text: record.severity_text,
-                    body: record.body,
-                    attributes: record.attributes,
+                    body: record.body.map(any_value),
+                    attributes: record.attributes.into_iter().map(key_value).collect(),
                     resource_attributes: Arc::clone(&resource),
-                    scope_name: scope.name.clone(),
-                    scope_version: scope.version.clone(),
+                    scope_name: Arc::clone(&scope_name),
+                    scope_version: Arc::clone(&scope_version),
                     trace_id: record.trace_id,
                     span_id: record.span_id,
                     flags: record.flags,
@@ -297,6 +300,31 @@ pub fn into_records(
         }
     }
     Ok(out)
+}
+
+fn any_value(value: AnyValue) -> telemetry::AnyValue {
+    use any_value::Value;
+    match value.value {
+        None => telemetry::AnyValue::Empty,
+        Some(Value::StringValue(v)) => telemetry::AnyValue::String(v),
+        Some(Value::BoolValue(v)) => telemetry::AnyValue::Bool(v),
+        Some(Value::IntValue(v)) => telemetry::AnyValue::Int(v),
+        Some(Value::DoubleValue(v)) => telemetry::AnyValue::Double(v),
+        Some(Value::ArrayValue(v)) => {
+            telemetry::AnyValue::Array(v.values.into_iter().map(any_value).collect())
+        }
+        Some(Value::KvlistValue(v)) => {
+            telemetry::AnyValue::KeyValueList(v.values.into_iter().map(key_value).collect())
+        }
+        Some(Value::BytesValue(v)) => telemetry::AnyValue::Bytes(v),
+    }
+}
+
+fn key_value(kv: KeyValue) -> telemetry::KeyValue {
+    telemetry::KeyValue {
+        key: kv.key,
+        value: kv.value.map(any_value),
+    }
 }
 
 #[cfg(test)]
@@ -557,8 +585,8 @@ mod tests {
         let records = into_records(req, 9).unwrap();
         assert_eq!(records[0].time_unix_nano, 5);
         assert_eq!(records[0].observed_time_unix_nano, 6);
-        assert_eq!(records[0].scope_name, "lib");
-        assert_eq!(records[0].scope_version, "1.0");
+        assert_eq!(&*records[0].scope_name, "lib");
+        assert_eq!(&*records[0].scope_version, "1.0");
     }
 
     #[test]
@@ -586,7 +614,10 @@ mod tests {
             .iter()
             .map(|r| r.resource_attributes[0].clone())
             .collect();
-        let expected = |name: &str| kv("service.name", Value::StringValue(name.into()));
+        let expected = |name: &str| telemetry::KeyValue {
+            key: "service.name".into(),
+            value: Some(telemetry::AnyValue::String(name.into())),
+        };
         assert_eq!(services, [expected("a"), expected("a"), expected("b")]);
     }
 
@@ -605,6 +636,67 @@ mod tests {
             &records[0].resource_attributes,
             &records[2].resource_attributes
         ));
+    }
+
+    #[test]
+    fn records_of_one_scope_share_the_scope_strings() {
+        let req = request(vec![resource_logs("a", vec![log(1, 0), log(2, 0)])]);
+        let records = into_records(req, 9).unwrap();
+        assert!(Arc::ptr_eq(&records[0].scope_name, &records[1].scope_name));
+        assert!(Arc::ptr_eq(
+            &records[0].scope_version,
+            &records[1].scope_version
+        ));
+    }
+
+    #[test]
+    fn empty_values_survive_translation() {
+        let empty = || AnyValue { value: None };
+        let record = LogRecord {
+            time_unix_nano: 1,
+            body: Some(empty()),
+            attributes: vec![
+                KeyValue {
+                    key: "absent".into(),
+                    value: None,
+                },
+                KeyValue {
+                    key: "empty".into(),
+                    value: Some(empty()),
+                },
+                kv(
+                    "array",
+                    Value::ArrayValue(ArrayValue {
+                        values: vec![empty(), av(Value::BoolValue(true))],
+                    }),
+                ),
+            ],
+            ..Default::default()
+        };
+        let req = request(vec![resource_logs("svc", vec![record])]);
+        let found = into_records(req, 9).unwrap().remove(0);
+
+        assert_eq!(found.body, Some(telemetry::AnyValue::Empty));
+        assert_eq!(
+            found.attributes,
+            [
+                telemetry::KeyValue {
+                    key: "absent".into(),
+                    value: None
+                },
+                telemetry::KeyValue {
+                    key: "empty".into(),
+                    value: Some(telemetry::AnyValue::Empty)
+                },
+                telemetry::KeyValue {
+                    key: "array".into(),
+                    value: Some(telemetry::AnyValue::Array(vec![
+                        telemetry::AnyValue::Empty,
+                        telemetry::AnyValue::Bool(true)
+                    ]))
+                },
+            ]
+        );
     }
 
     #[test]

@@ -7,12 +7,65 @@ use std::sync::Arc;
 use prost::Message;
 use rusqlite::{Connection, OpenFlags, params};
 
-use super::{Error, LogRecord, LogStore};
-use crate::otlp::{AnyValue, KeyValue, KeyValueList};
-use tinyobserve_telemetry::Signal;
+use tinyobserve_telemetry::{AnyValue, KeyValue, LogRecord, Signal};
+
+use super::{Error, LogStore};
 
 const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 const MAX_CACHED_FILES: usize = 4;
+
+// Stored blobs use the OTLP wire layout, so the tags here must never change.
+mod wire {
+    use prost::Message;
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct KeyValue {
+        #[prost(string, tag = "1")]
+        pub key: String,
+        #[prost(message, optional, tag = "2")]
+        pub value: Option<AnyValue>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct AnyValue {
+        #[prost(oneof = "any_value::Value", tags = "1, 2, 3, 4, 5, 6, 7")]
+        pub value: Option<any_value::Value>,
+    }
+
+    pub mod any_value {
+        use prost::Oneof;
+
+        #[derive(Clone, PartialEq, Oneof)]
+        pub enum Value {
+            #[prost(string, tag = "1")]
+            String(String),
+            #[prost(bool, tag = "2")]
+            Bool(bool),
+            #[prost(int64, tag = "3")]
+            Int(i64),
+            #[prost(double, tag = "4")]
+            Double(f64),
+            #[prost(message, tag = "5")]
+            Array(super::ArrayValue),
+            #[prost(message, tag = "6")]
+            Kvlist(super::KeyValueList),
+            #[prost(bytes = "vec", tag = "7")]
+            Bytes(Vec<u8>),
+        }
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct ArrayValue {
+        #[prost(message, repeated, tag = "1")]
+        pub values: Vec<AnyValue>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct KeyValueList {
+        #[prost(message, repeated, tag = "1")]
+        pub values: Vec<KeyValue>,
+    }
+}
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS logs(
     time INTEGER NOT NULL,
@@ -109,7 +162,10 @@ impl LogStore for SqliteStore {
                         record.severity_text,
                         record.scope_name,
                         record.scope_version,
-                        record.body.as_ref().map(AnyValue::encode_to_vec),
+                        record
+                            .body
+                            .as_ref()
+                            .map(|body| any_to_wire(body).encode_to_vec()),
                         encode_attributes(&record.attributes),
                         resource.1,
                         record.trace_id,
@@ -151,15 +207,69 @@ impl LogStore for SqliteStore {
     }
 }
 
+fn any_to_wire(value: &AnyValue) -> wire::AnyValue {
+    use wire::any_value::Value;
+    wire::AnyValue {
+        value: match value {
+            AnyValue::Empty => None,
+            AnyValue::String(v) => Some(Value::String(v.clone())),
+            AnyValue::Bool(v) => Some(Value::Bool(*v)),
+            AnyValue::Int(v) => Some(Value::Int(*v)),
+            AnyValue::Double(v) => Some(Value::Double(*v)),
+            AnyValue::Array(v) => Some(Value::Array(wire::ArrayValue {
+                values: v.iter().map(any_to_wire).collect(),
+            })),
+            AnyValue::KeyValueList(v) => Some(Value::Kvlist(wire::KeyValueList {
+                values: v.iter().map(key_value_to_wire).collect(),
+            })),
+            AnyValue::Bytes(v) => Some(Value::Bytes(v.clone())),
+        },
+    }
+}
+
+fn key_value_to_wire(kv: &KeyValue) -> wire::KeyValue {
+    wire::KeyValue {
+        key: kv.key.clone(),
+        value: kv.value.as_ref().map(any_to_wire),
+    }
+}
+
+fn any_from_wire(value: wire::AnyValue) -> AnyValue {
+    use wire::any_value::Value;
+    match value.value {
+        None => AnyValue::Empty,
+        Some(Value::String(v)) => AnyValue::String(v),
+        Some(Value::Bool(v)) => AnyValue::Bool(v),
+        Some(Value::Int(v)) => AnyValue::Int(v),
+        Some(Value::Double(v)) => AnyValue::Double(v),
+        Some(Value::Array(v)) => AnyValue::Array(v.values.into_iter().map(any_from_wire).collect()),
+        Some(Value::Kvlist(v)) => {
+            AnyValue::KeyValueList(v.values.into_iter().map(key_value_from_wire).collect())
+        }
+        Some(Value::Bytes(v)) => AnyValue::Bytes(v),
+    }
+}
+
+fn key_value_from_wire(kv: wire::KeyValue) -> KeyValue {
+    KeyValue {
+        key: kv.key,
+        value: kv.value.map(any_from_wire),
+    }
+}
+
 fn encode_attributes(attributes: &[KeyValue]) -> Vec<u8> {
-    KeyValueList {
-        values: attributes.to_vec(),
+    wire::KeyValueList {
+        values: attributes.iter().map(key_value_to_wire).collect(),
     }
     .encode_to_vec()
 }
 
 fn decode_attributes(blob: &[u8]) -> Result<Vec<KeyValue>, Error> {
-    Ok(KeyValueList::decode(blob)?.values)
+    Ok(wire::KeyValueList::decode(blob)?
+        .values
+        .into_iter()
+        .map(key_value_from_wire)
+        .collect())
 }
 
 fn read_record(row: &rusqlite::Row<'_>) -> Result<LogRecord, Error> {
@@ -169,10 +279,10 @@ fn read_record(row: &rusqlite::Row<'_>) -> Result<LogRecord, Error> {
         observed_time_unix_nano: u64::try_from(row.get::<_, i64>(1)?)?,
         severity_number: row.get(2)?,
         severity_text: row.get(3)?,
-        scope_name: row.get(4)?,
-        scope_version: row.get(5)?,
+        scope_name: row.get::<_, String>(4)?.into(),
+        scope_version: row.get::<_, String>(5)?.into(),
         body: body
-            .map(|blob| AnyValue::decode(blob.as_slice()))
+            .map(|blob| wire::AnyValue::decode(blob.as_slice()).map(any_from_wire))
             .transpose()?,
         attributes: decode_attributes(&row.get::<_, Vec<u8>>(7)?)?,
         resource_attributes: Arc::from(decode_attributes(&row.get::<_, Vec<u8>>(8)?)?),
@@ -212,51 +322,12 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::otlp::any_value::Value;
-
     const DAY: u64 = NANOS_PER_DAY;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tinyobserve-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
-    }
-
-    fn attrs(service: &str) -> Arc<[KeyValue]> {
-        Arc::from(vec![KeyValue {
-            key: "service.name".into(),
-            value: Some(AnyValue {
-                value: Some(Value::StringValue(service.into())),
-            }),
-        }])
-    }
-
-    fn record(time: u64, resource: &Arc<[KeyValue]>) -> LogRecord {
-        LogRecord {
-            time_unix_nano: time,
-            observed_time_unix_nano: time + 1,
-            severity_number: 9,
-            severity_text: "INFO".into(),
-            body: Some(AnyValue {
-                value: Some(Value::StringValue(format!("msg {time}"))),
-            }),
-            attributes: vec![KeyValue {
-                key: "k".into(),
-                value: Some(AnyValue {
-                    value: Some(Value::IntValue(7)),
-                }),
-            }],
-            resource_attributes: Arc::clone(resource),
-            scope_name: "scope".into(),
-            scope_version: "1.0".into(),
-            trace_id: vec![1; 16],
-            span_id: vec![2; 8],
-            flags: 1,
-        }
-    }
-
-    fn av(value: Value) -> AnyValue {
-        AnyValue { value: Some(value) }
     }
 
     fn kv(key: &str, value: Option<AnyValue>) -> KeyValue {
@@ -266,8 +337,28 @@ mod tests {
         }
     }
 
-    fn list(values: Vec<KeyValue>) -> Value {
-        Value::KvlistValue(KeyValueList { values })
+    fn attrs(service: &str) -> Arc<[KeyValue]> {
+        Arc::from(vec![kv(
+            "service.name",
+            Some(AnyValue::String(service.into())),
+        )])
+    }
+
+    fn record(time: u64, resource: &Arc<[KeyValue]>) -> LogRecord {
+        LogRecord {
+            time_unix_nano: time,
+            observed_time_unix_nano: time + 1,
+            severity_number: 9,
+            severity_text: "INFO".into(),
+            body: Some(AnyValue::String(format!("msg {time}"))),
+            attributes: vec![kv("k", Some(AnyValue::Int(7)))],
+            resource_attributes: Arc::clone(resource),
+            scope_name: "scope".into(),
+            scope_version: "1.0".into(),
+            trace_id: vec![1; 16],
+            span_id: vec![2; 8],
+            flags: 1,
+        }
     }
 
     // Written by the pre-split SqliteStore: append fixture_records() into a fresh
@@ -279,15 +370,13 @@ mod tests {
 
     // The last record holds a NaN, which breaks PartialEq; tests compare it by bytes.
     fn fixture_records() -> Vec<LogRecord> {
-        let shared = Arc::new([
-            kv("service.name", Some(av(Value::StringValue("svc".into())))),
+        let shared: Arc<[KeyValue]> = Arc::from(vec![
+            kv("service.name", Some(AnyValue::String("svc".into()))),
             kv("absent", None),
-            kv("empty", Some(AnyValue { value: None })),
+            kv("empty", Some(AnyValue::Empty)),
         ]);
-        let shared: Arc<[KeyValue]> = shared;
         let none: Arc<[KeyValue]> = Arc::from(Vec::new());
-        let odd: Arc<[KeyValue]> =
-            Arc::from(vec![kv("only", None), kv("", Some(AnyValue::default()))]);
+        let odd: Arc<[KeyValue]> = Arc::from(vec![kv("only", None), kv("", Some(AnyValue::Empty))]);
         let at = |time: u64, resource: &Arc<[KeyValue]>| LogRecord {
             body: None,
             attributes: Vec::new(),
@@ -296,67 +385,57 @@ mod tests {
             flags: 0,
             ..record(time, resource)
         };
-        let with_body = |time: u64, body: Value| LogRecord {
-            body: Some(av(body)),
+        let with_body = |time: u64, body: AnyValue| LogRecord {
+            body: Some(body),
             ..at(time, &shared)
         };
         vec![
             at(1, &none),
             LogRecord {
-                body: Some(AnyValue { value: None }),
-                attributes: vec![
-                    kv("absent", None),
-                    kv("empty", Some(AnyValue { value: None })),
-                ],
+                body: Some(AnyValue::Empty),
+                attributes: vec![kv("absent", None), kv("empty", Some(AnyValue::Empty))],
                 ..at(2, &odd)
             },
             with_body(
                 3,
-                Value::StringValue("h\u{e9}llo \u{4e16}\u{754c} \u{1f600}".into()),
+                AnyValue::String("h\u{e9}llo \u{4e16}\u{754c} \u{1f600}".into()),
             ),
-            with_body(4, Value::BoolValue(true)),
-            with_body(5, Value::IntValue(i64::MIN)),
-            with_body(6, Value::DoubleValue(-0.0)),
-            with_body(7, Value::DoubleValue(f64::INFINITY)),
-            with_body(8, Value::BytesValue(vec![0xFF, 0x00, 0x80])),
+            with_body(4, AnyValue::Bool(true)),
+            with_body(5, AnyValue::Int(i64::MIN)),
+            with_body(6, AnyValue::Double(-0.0)),
+            with_body(7, AnyValue::Double(f64::INFINITY)),
+            with_body(8, AnyValue::Bytes(vec![0xFF, 0x00, 0x80])),
             with_body(
                 9,
-                Value::ArrayValue(crate::otlp::ArrayValue {
-                    values: vec![
-                        AnyValue { value: None },
-                        av(list(vec![kv("k", Some(av(Value::IntValue(1))))])),
-                    ],
-                }),
+                AnyValue::Array(vec![
+                    AnyValue::Empty,
+                    AnyValue::KeyValueList(vec![kv("k", Some(AnyValue::Int(1)))]),
+                ]),
             ),
             with_body(
                 10,
-                list(vec![
+                AnyValue::KeyValueList(vec![
                     kv("absent", None),
-                    kv("empty", Some(AnyValue { value: None })),
-                    kv(
-                        "array",
-                        Some(av(Value::ArrayValue(crate::otlp::ArrayValue {
-                            values: vec![av(Value::BoolValue(false))],
-                        }))),
-                    ),
+                    kv("empty", Some(AnyValue::Empty)),
+                    kv("array", Some(AnyValue::Array(vec![AnyValue::Bool(false)]))),
                 ]),
             ),
             LogRecord {
                 attributes: vec![
-                    kv("s", Some(av(Value::StringValue("v".into())))),
-                    kv("b", Some(av(Value::BoolValue(false)))),
-                    kv("i", Some(av(Value::IntValue(i64::MAX)))),
-                    kv("d", Some(av(Value::DoubleValue(1.5)))),
-                    kv("a", Some(av(Value::ArrayValue(Default::default())))),
-                    kv("l", Some(av(list(Vec::new())))),
-                    kv("y", Some(av(Value::BytesValue(Vec::new())))),
+                    kv("s", Some(AnyValue::String("v".into()))),
+                    kv("b", Some(AnyValue::Bool(false))),
+                    kv("i", Some(AnyValue::Int(i64::MAX))),
+                    kv("d", Some(AnyValue::Double(1.5))),
+                    kv("a", Some(AnyValue::Array(Vec::new()))),
+                    kv("l", Some(AnyValue::KeyValueList(Vec::new()))),
+                    kv("y", Some(AnyValue::Bytes(Vec::new()))),
                 ],
                 trace_id: vec![0xAB; 16],
                 span_id: vec![0xCD; 8],
                 flags: 0xFFFF_FFFF,
                 ..at(11, &shared)
             },
-            with_body(12, Value::DoubleValue(f64::NAN)),
+            with_body(12, AnyValue::Double(f64::NAN)),
         ]
     }
 
@@ -365,7 +444,7 @@ mod tests {
             record
                 .body
                 .as_ref()
-                .map(AnyValue::encode_to_vec)
+                .map(|body| any_to_wire(body).encode_to_vec())
                 .unwrap_or_default(),
             encode_attributes(&record.attributes),
             encode_attributes(&record.resource_attributes),
