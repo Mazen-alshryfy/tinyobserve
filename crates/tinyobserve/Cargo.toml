@@ -9,3 +9,4 @@ repository.workspace = true
 [dependencies]
 flate2 = "1.1.11"
 prost = "0.14.6"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
