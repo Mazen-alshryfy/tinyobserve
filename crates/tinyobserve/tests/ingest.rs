@@ -468,6 +468,26 @@ fn too_many_nested_messages_are_refused() {
 }
 
 #[test]
+fn per_record_copies_of_scope_data_are_bounded() {
+    let server = Server::start("scope_copies");
+    let body = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: None,
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    name: "x".repeat(1 << 20),
+                    version: String::new(),
+                }),
+                log_records: vec![LogRecord::default(); 100],
+            }],
+        }],
+    }
+    .encode_to_vec();
+    assert_eq!(server.post_valid(&body).status, 413);
+    server.expect_ok();
+}
+
+#[test]
 fn gzip_bomb_is_refused() {
     let server = Server::start("bomb");
     let body = gzip(&vec![0u8; MAX_DECODED_BYTES + 1]);

@@ -154,6 +154,7 @@ async fn handle(state: &State, request: Request<Incoming>) -> Reply {
         drop(body);
         match otlp::into_records(decoded, received) {
             Ok(records) => records,
+            Err(DecodeError::TooLarge) => return too_large(),
             Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
         }
     };

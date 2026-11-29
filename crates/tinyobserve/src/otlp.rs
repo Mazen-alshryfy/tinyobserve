@@ -10,6 +10,7 @@ use crate::storage;
 pub const MAX_BODY_BYTES: usize = 4 << 20;
 pub const MAX_DECODED_BYTES: usize = 8 << 20;
 pub const MAX_ITEMS: usize = 200_000;
+pub const MAX_EXPANDED_BYTES: usize = 64 << 20;
 const MAX_DEPTH: usize = 100;
 
 #[derive(Clone, PartialEq, Message)]
@@ -247,11 +248,19 @@ pub fn into_records(
     received_unix_nano: u64,
 ) -> Result<Vec<storage::LogRecord>, DecodeError> {
     let mut out = Vec::new();
+    let mut expanded = 0usize;
     for resource_logs in req.resource_logs {
-        let resource: Arc<[KeyValue]> =
-            Arc::from(resource_logs.resource.unwrap_or_default().attributes);
+        let resource = resource_logs.resource.unwrap_or_default();
+        let resource_len = resource.encoded_len();
+        let resource: Arc<[KeyValue]> = Arc::from(resource.attributes);
         for scope_logs in resource_logs.scope_logs {
             let scope = scope_logs.scope.unwrap_or_default();
+            let per_record = resource_len + scope.name.len() + scope.version.len();
+            expanded =
+                expanded.saturating_add(per_record.saturating_mul(scope_logs.log_records.len()));
+            if expanded > MAX_EXPANDED_BYTES {
+                return Err(DecodeError::TooLarge);
+            }
             for record in scope_logs.log_records {
                 let time = [record.time_unix_nano, record.observed_time_unix_nano]
                     .into_iter()
@@ -446,6 +455,21 @@ mod tests {
         prost::encoding::encode_varint(payload.len() as u64, &mut out);
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn copying_scope_data_into_every_record_is_bounded() {
+        let req = request(vec![ResourceLogs {
+            resource: None,
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    name: "x".repeat(1 << 20),
+                    version: String::new(),
+                }),
+                log_records: vec![LogRecord::default(); 100],
+            }],
+        }]);
+        assert!(matches!(into_records(req, 1), Err(DecodeError::TooLarge)));
     }
 
     #[test]
