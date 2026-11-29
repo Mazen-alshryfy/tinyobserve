@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -81,4 +82,57 @@ fn invalid_toml_stops_startup() {
     let out = run(&config);
     assert_eq!(out.code, Some(1));
     assert!(out.stderr.starts_with("error: "), "{}", out.stderr);
+}
+
+fn write_config(dir: &Path, ingest_listen: &str, data_dir: &Path, extra: &str) -> PathBuf {
+    let config = dir.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[ingest]\nlisten = {ingest_listen:?}\ntokens = [\"secret\"]\n[storage]\ndata_dir = {:?}\n{extra}",
+            data_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+    config
+}
+
+#[test]
+fn unusable_data_dir_names_the_setting() {
+    let dir = tmp("config_bad_data_dir");
+    let file = dir.join("file");
+    fs::write(&file, "").unwrap();
+    let config = write_config(&dir, "127.0.0.1:0", &file.join("data"), "");
+    let out = run(&config);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("storage.data_dir"), "{}", out.stderr);
+}
+
+#[test]
+fn busy_ingest_address_names_the_setting() {
+    let dir = tmp("config_busy_ingest");
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = write_config(
+        &dir,
+        &held.local_addr().unwrap().to_string(),
+        &dir.join("data"),
+        "",
+    );
+    let out = run(&config);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("ingest.listen"), "{}", out.stderr);
+}
+
+#[test]
+fn busy_api_address_names_the_setting() {
+    let dir = tmp("config_busy_api");
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!(
+        "[api]\nlisten = {:?}\ntokens = [\"reader\"]\n",
+        held.local_addr().unwrap().to_string()
+    );
+    let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), &api);
+    let out = run(&config);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("api.listen"), "{}", out.stderr);
 }

@@ -25,16 +25,30 @@ fn main() -> ExitCode {
 }
 
 fn run(config: Config) -> anyhow::Result<()> {
-    let store = SqliteLogStore::start(&config.storage.data_dir)?;
+    let data_dir = &config.storage.data_dir;
+    let store = SqliteLogStore::start(data_dir).map_err(|err| {
+        anyhow::anyhow!("cannot use storage.data_dir {}: {err}", data_dir.display())
+    })?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?;
-    let ingest = tinyobserve_telemetry_otlp::serve(config.ingest, Ingest::new(store.clone()));
+    let ingest_addr = config.ingest.listen;
+    let ingest_service = Ingest::new(store.clone());
+    let ingest = async move {
+        tinyobserve_telemetry_otlp::serve(config.ingest, ingest_service)
+            .await
+            .map_err(|err| anyhow::anyhow!("cannot listen on ingest.listen {ingest_addr}: {err}"))
+    };
     match config.api {
         Some(api) => {
-            let search = tinyobserve_telemetry_api::serve(api, Search::new(store), assets());
+            let api_addr = api.listen;
+            let search = async move {
+                tinyobserve_telemetry_api::serve(api, Search::new(store), assets())
+                    .await
+                    .map_err(|err| anyhow::anyhow!("cannot listen on api.listen {api_addr}: {err}"))
+            };
             runtime.block_on(async { tokio::try_join!(ingest, search) })?;
         }
         None => runtime.block_on(ingest)?,
