@@ -1,0 +1,143 @@
+# tinyobserve design system
+
+The web UI is static HTML, CSS and plain JavaScript embedded in the binary. There is no framework, no build step and no request to any other host. This file is the whole design system: every screen uses these tokens, components and rules. Feature specs live next to it (for example `logs-page.md`).
+
+## Constraints
+
+- One stylesheet, one script, one HTML page. Aim for under 30 KB in total before compression. The hard ceiling from story #7 is a few hundred KB.
+- No web fonts, icon fonts, images or CDN. Use the system font stacks below and text labels instead of icons.
+- No animation and no transition. Nothing needs `prefers-reduced-motion` handling as a result.
+- The page works from 320 CSS px wide up to wide desktop screens, and at 200% zoom.
+- Native HTML first: `<form>`, `<details>`/`<summary>`, `<select>`, `<input type="datetime-local">`, `<datalist>`. Use JavaScript only where HTML cannot do the job.
+
+## Tokens
+
+Declare all tokens as CSS custom properties on `:root`. Set `color-scheme: light dark` on `:root` so native controls and scrollbars follow the theme. The dark values apply inside `@media (prefers-color-scheme: dark)`. There is no manual theme switch.
+
+A raw color, size or spacing value in a rule is a defect. Add a token here first if one is missing.
+
+### Color
+
+| Token | Light | Dark | Use |
+|---|---|---|---|
+| `--color-bg` | `#ffffff` | `#121418` | Page background, input background |
+| `--color-surface` | `#f3f4f6` | `#1d2026` | Header, expanded row, panels |
+| `--color-text` | `#1b1e23` | `#e6e8eb` | Body text |
+| `--color-text-muted` | `#545b66` | `#a6adb8` | Hints, timestamps, secondary labels |
+| `--color-border` | `#7a818c` | `#7b828e` | Input and button borders, dividers |
+| `--color-accent` | `#0b57d0` | `#8ab4f8` | Primary button background, links, focus ring |
+| `--color-on-accent` | `#ffffff` | `#121418` | Text on `--color-accent` |
+| `--color-danger` | `#b3261e` | `#ff8a80` | Error text and error panel border |
+| `--color-sev-low` | `#545b66` | `#a6adb8` | TRACE, DEBUG, UNSET labels |
+| `--color-sev-info` | `#1d4ed8` | `#93b4ff` | INFO label |
+| `--color-sev-warn` | `#8a4b00` | `#f0b45a` | WARN label |
+| `--color-sev-error` | `#b3261e` | `#ff8a80` | ERROR label, FATAL badge background |
+| `--color-on-sev-error` | `#ffffff` | `#121418` | FATAL label text |
+
+Measured contrast (WCAG 2.1 relative luminance):
+
+| Pair | Light | Dark |
+|---|---|---|
+| text on bg / surface | 16.7 / 15.2 | 15.0 / 13.3 |
+| text-muted on bg / surface | 6.9 / 6.2 | 8.2 / 7.2 |
+| accent on bg / surface | 6.4 / 5.8 | 8.8 / 7.7 |
+| on-accent on accent | 6.4 | 8.8 |
+| danger on bg / surface | 6.5 / 5.9 | 8.1 / 7.2 |
+| sev-low, info, warn, error on surface (lowest) | 5.9 | 7.2 |
+| on-sev-error on sev-error | 6.5 | 8.1 |
+| border on bg / surface (UI component, needs 3:1) | 3.9 / 3.6 | 4.8 / 4.2 |
+
+Every text pair passes 4.5:1 and every component pair passes 3:1 in both themes. Re-measure if a value changes.
+
+### Typography
+
+| Token | Value |
+|---|---|
+| `--font-sans` | `system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif` |
+| `--font-mono` | `ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace` |
+| `--text-base` | `1rem` (body, inputs, buttons) |
+| `--text-small` | `0.875rem` (hints, timestamps, attribute tables, badges) |
+| `--text-title` | `1.25rem` (page and dialog headings) |
+| `--leading` | `1.45` |
+| `--weight-bold` | `600` |
+
+Inputs, selects and textareas use `--text-base` (16 px). Smaller text makes iOS Safari zoom in on focus. Timestamps, severity badges, attribute values, trace IDs and message bodies use `--font-mono`. Everything else uses `--font-sans`. Sizes are in `rem` so browser text size settings apply.
+
+### Spacing, size and shape
+
+| Token | Value | Use |
+|---|---|---|
+| `--space-1` | `0.25rem` | Gap inside a badge, between label and hint |
+| `--space-2` | `0.5rem` | Gap between inline items, row padding (vertical) |
+| `--space-3` | `0.75rem` | Row padding (horizontal), input padding |
+| `--space-4` | `1rem` | Gap between form fields, page side padding |
+| `--space-5` | `1.5rem` | Gap between page regions |
+| `--space-6` | `2rem` | Padding of the sign-in card |
+| `--radius` | `0.375rem` | Inputs, buttons, panels, badges |
+| `--target` | `2.75rem` (44 px) | Minimum height of buttons, inputs and list rows |
+| `--focus-width` | `2px` | Focus outline width |
+| `--content-max` | `72rem` | Maximum width of the main column |
+
+### Breakpoint
+
+There is one breakpoint: `48rem` (768 px). Below it is the narrow layout (phones, and desktops at 200% zoom). At or above it is the wide layout. Write CSS mobile first and add wide-layout rules in `@media (min-width: 48rem)`.
+
+## Components
+
+All components are plain HTML elements with classes. There is no component library.
+
+| Component | Markup | Notes |
+|---|---|---|
+| Primary button | `<button class="button-primary">` | `--color-accent` background, `--color-on-accent` text, `--weight-bold`. One per view. |
+| Secondary button | `<button class="button">` | `--color-bg` background, `--color-text` text, `--color-border` border. |
+| Field | `<div class="field">` holding `<label>`, the control, and an optional `<p class="hint" id>` linked through `aria-describedby` | The label is always visible above the control. Never use a placeholder as the label. |
+| Field error | `<p class="field-error" id>` after the control, linked through `aria-describedby`, plus `aria-invalid="true"` on the control | Text starts with "Error: " so the meaning does not rely on color. |
+| Notice | `<div class="notice">` | Neutral information, `--color-surface` background. |
+| Error panel | `<div class="error-panel" role="alert">` | `--color-danger` 2 px left border, `--color-surface` background, a short heading, one sentence, and an optional action button. |
+| Status line | `<p class="status" role="status">` | Polite live region for loading and result counts. |
+| Severity badge | `<span class="sev sev-error">ERROR</span>` | See the severity rules below. |
+| Visually hidden | `.visually-hidden` | Text for screen readers only. |
+
+States every interactive element must have:
+
+- Hover: buttons darken or lighten through a border change only, no new colors.
+- Focus: `outline: var(--focus-width) solid var(--color-accent); outline-offset: 2px` on `:focus-visible`. Never remove an outline without this replacement.
+- Disabled: avoid it. Prefer a working control that explains what is wrong when used. If a control must be disabled, use the `disabled` attribute and `opacity: 0.6`, and keep the label readable.
+
+## Severity
+
+Severity always shows as an uppercase text label in `--font-mono`, `--text-small`, a fixed width of 5 characters, so color is never the only cue. Color and weight add a second cue:
+
+| `severity_number` | Label | Style |
+|---|---|---|
+| 0 | `severity_text` in uppercase, cut to 5 characters, or `UNSET` when empty | `--color-sev-low` |
+| 1 to 4 | `TRACE` | `--color-sev-low` |
+| 5 to 8 | `DEBUG` | `--color-sev-low` |
+| 9 to 12 | `INFO` | `--color-sev-info` |
+| 13 to 16 | `WARN` | `--color-sev-warn`, bold |
+| 17 to 20 | `ERROR` | `--color-sev-error`, bold |
+| 21 to 24 | `FATAL` | Filled badge: `--color-sev-error` background, `--color-on-sev-error` text, bold |
+
+The ranges come from the OpenTelemetry severity numbers. They also match the `min_severity` values the search API accepts.
+
+## Accessibility rules
+
+These are the floor for every screen (WCAG 2.1 AA):
+
+1. Every control has a visible `<label>`. Hints and errors attach through `aria-describedby`.
+2. Everything works with a keyboard alone, in visual order, with a visible focus outline.
+3. Buttons, inputs and clickable rows are at least `--target` (44 px) high, and at least 44 px wide for buttons.
+4. Each view has one `<h1>`. The document `<title>` names the view.
+5. Status changes (loading, counts) go to a `role="status"` region. Failures go to a `role="alert"` region or move focus to the error.
+6. Never convey meaning by color alone. Errors start with "Error: ", severities have text labels.
+7. No horizontal scroll at 320 px wide or at 200% zoom. Long unbroken text (IDs, URLs, JSON) uses `overflow-wrap: anywhere`.
+8. Contrast meets the table above in both themes.
+9. Add `<meta name="viewport" content="width=device-width, initial-scale=1">`. Never block pinch zoom.
+10. Set `<html lang="en">`.
+
+## Writing
+
+- Plain words, short sentences, sentence case for buttons and headings ("Load older logs", not "Load Older Logs").
+- Buttons name the action: "Search", "Sign in", "Sign out", "Try again".
+- Errors say what failed and what to do next.
+- No em dash character anywhere in the UI text.
