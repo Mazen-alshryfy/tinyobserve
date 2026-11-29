@@ -61,7 +61,11 @@ impl Config {
         if header.len() < PREFIX.len() || !header[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
             return false;
         }
-        let presented = &header[PREFIX.len()..];
+        self.accepts_token(&header[PREFIX.len()..])
+    }
+
+    /// Checks a presented token against every configured token without an early exit.
+    pub(crate) fn accepts_token(&self, presented: &[u8]) -> bool {
         self.tokens
             .iter()
             .fold(Choice::from(0), |found, token| {
@@ -112,6 +116,14 @@ mod tests {
         let config = config(&["first", "second"]);
         assert!(config.accepts(Some(b"Bearer first")));
         assert!(config.accepts(Some(b"bEaReR second")));
+    }
+
+    #[test]
+    fn accepts_token_matches_exactly() {
+        let config = config(&["first", "second"]);
+        assert!(config.accepts_token(b"second"));
+        assert!(!config.accepts_token(b"secon"));
+        assert!(!config.accepts_token(b""));
     }
 
     #[test]

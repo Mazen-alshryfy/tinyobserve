@@ -33,3 +33,9 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked
+      - name: Clippy without the UI
+        run: cargo clippy -p tinyobserve --no-default-features --all-targets --locked -- -D warnings
+      - name: Build without the UI
+        run: cargo build -p tinyobserve --no-default-features --locked
+      - name: Test without the UI
+        run: cargo test -p tinyobserve --no-default-features --locked

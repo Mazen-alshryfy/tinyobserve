@@ -7,9 +7,13 @@ use tinyobserve_telemetry::{AnyValue, Cursor, KeyValue, LogRecord, Page, Query};
 
 mod config;
 mod server;
+mod session;
 
 pub use config::{Config, ConfigError};
 pub use server::{run, serve};
+
+/// Looks up a static asset by exact path: its body and content type.
+pub type Assets = fn(&str) -> Option<(&'static [u8], &'static str)>;
 
 pub const MAX_BODY_BYTES: usize = 64 << 10;
 
@@ -113,7 +117,7 @@ fn parse_request(body: &[u8]) -> Result<(Query, Option<usize>, Option<Cursor>), 
     Ok((query, request.limit, after))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out

@@ -464,6 +464,7 @@ dependencies = [
  "tinyobserve-telemetry-api",
  "tinyobserve-telemetry-otlp",
  "tinyobserve-telemetry-sqlite",
+ "tinyobserve-telemetry-ui",
  "tokio",
  "toml",
 ]
@@ -517,6 +518,10 @@ dependencies = [
  "tinyobserve-telemetry",
  "tokio",
 ]
+
+[[package]]
+name = "tinyobserve-telemetry-ui"
+version = "0.1.0"
 
 [[package]]
 name = "tokio"
