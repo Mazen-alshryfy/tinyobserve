@@ -102,9 +102,8 @@ async function signIn(event) {
 
 async function signOut() {
   state.controller?.abort();
-  try {
-    await fetch("/api/session", { method: "DELETE", credentials: "same-origin" });
-  } catch (err) {
+  const response = await fetch("/api/session", { method: "DELETE", credentials: "same-origin" }).catch(() => null);
+  if (!response?.ok) {
     setStatus("Can't sign out. Check your connection, then try again.");
     return;
   }
