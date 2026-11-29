@@ -3,9 +3,120 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Logs - tinyobserve</title>
+<title>Logs · tinyobserve</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
-<body></body>
+<body>
+
+<div id="signin-view" hidden>
+<header class="bar"><div class="bar-inner"><span class="brand">tinyobserve</span></div></header>
+<main class="card">
+<h1 id="signin-title" tabindex="-1">Sign in</h1>
+<div class="notice" id="signin-notice" hidden></div>
+<p>Enter an API token from the tinyobserve config. This browser remembers it for 30 days, so you only enter it once.</p>
+<form id="signin-form" novalidate>
+<div class="field">
+<label for="token">API token</label>
+<input type="password" id="token" name="token" autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
+<p class="field-error" id="token-error" hidden></p>
+</div>
+<button type="submit" class="button-primary" id="signin-button">Sign in</button>
+</form>
+</main>
+</div>
+
+<div id="logs-view" hidden>
+<a class="skip-link" href="#status">Skip to results</a>
+<header class="bar"><div class="bar-inner">
+<span class="brand">tinyobserve</span>
+<h1 id="logs-title" tabindex="-1">Logs</h1>
+<button type="button" class="button" id="signout-button">Sign out</button>
+</div></header>
+<main class="page">
+<form id="search-form" class="filters" novalidate>
+<div class="field field-range">
+<label for="range">Time range</label>
+<select id="range" name="range" aria-describedby="range-hint">
+<option value="15m">Last 15 minutes</option>
+<option value="1h" selected>Last 1 hour</option>
+<option value="6h">Last 6 hours</option>
+<option value="24h">Last 24 hours</option>
+<option value="7d">Last 7 days</option>
+<option value="31d">Last 31 days</option>
+<option value="custom">Custom</option>
+</select>
+<p class="hint" id="range-hint" hidden>In your local time zone, <span id="tz-name"></span>.</p>
+</div>
+<div class="field field-service">
+<label for="service">Service</label>
+<input type="text" id="service" name="service" list="services" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="service-hint">
+<datalist id="services"></datalist>
+<p class="hint" id="service-hint">Exact service.name. Leave empty for all services.</p>
+</div>
+<div class="field field-severity">
+<label for="severity">Min. severity</label>
+<select id="severity" name="severity">
+<option value="">Any</option>
+<option value="trace">Trace and above</option>
+<option value="debug">Debug and above</option>
+<option value="info">Info and above</option>
+<option value="warn">Warn and above</option>
+<option value="error">Error and above</option>
+<option value="fatal">Fatal only</option>
+</select>
+</div>
+<div class="field field-text">
+<label for="text">Message contains</label>
+<input type="search" id="text" name="text" autocomplete="off" spellcheck="false" aria-describedby="text-hint">
+<p class="hint" id="text-hint">Ignores case. Only matches text messages.</p>
+</div>
+<div class="custom-range" id="custom-range" hidden>
+<div class="field">
+<label for="from">From</label>
+<input type="datetime-local" id="from" name="from" step="1">
+<p class="field-error" id="from-error" hidden></p>
+</div>
+<div class="field">
+<label for="to">To</label>
+<input type="datetime-local" id="to" name="to" step="1">
+<p class="field-error" id="to-error" hidden></p>
+</div>
+</div>
+<details class="more-filters" id="more-filters">
+<summary id="more-summary">More filters</summary>
+<div class="field">
+<label for="attributes">Attributes</label>
+<textarea id="attributes" name="attributes" rows="3" autocapitalize="off" spellcheck="false" aria-describedby="attributes-hint"></textarea>
+<p class="hint" id="attributes-hint">One key=value per line, for example http.status_code=500. Put a value in quotes to match it as text.</p>
+<p class="field-error" id="attributes-error" hidden></p>
+</div>
+</details>
+<button type="submit" class="button-primary" id="search-button">Search</button>
+</form>
+
+<p class="status" id="status" role="status" tabindex="-1">Searching…</p>
+<div class="notice" id="empty-notice" hidden>
+<h2>No logs found</h2>
+<p id="empty-text"></p>
+</div>
+<div class="error-panel" id="error-panel" role="alert" hidden>
+<h2 id="error-heading" tabindex="-1">The search did not work</h2>
+<p id="error-text"></p>
+<button type="button" class="button" id="retry-button">Try again</button>
+</div>
+<ol class="logs" id="logs" aria-label="Logs, newest first"></ol>
+<div class="more" id="more" hidden>
+<button type="button" class="button" id="load-button">Load older logs</button>
+<p class="end-note" id="end-note" hidden></p>
+<div class="error-panel" id="more-error-panel" role="alert" hidden>
+<h2>The search did not work</h2>
+<p id="more-error-text"></p>
+<button type="button" class="button" id="more-retry-button">Try again</button>
+</div>
+</div>
+</main>
+</div>
+
+</body>
 </html>
