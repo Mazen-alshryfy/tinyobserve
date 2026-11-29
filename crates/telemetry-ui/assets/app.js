@@ -340,7 +340,14 @@ function readUrl() {
     $(id).value = value;
     if ($(id).value !== value) $(id).value = fallback;
   }
-  const attrs = params.getAll("attr");
+  if ($("range").value === "custom") {
+    const [start, end] = [new Date($("from").value).getTime(), new Date($("to").value).getTime()];
+    if (!(start < end && end - start <= MAX_RANGE)) {
+      $("range").value = "1h";
+      $("from").value = $("to").value = "";
+    }
+  }
+  const attrs = params.getAll("attr").filter((line) => !parseAttrs(line).error);
   $("attributes").value = attrs.join("\n");
   $("more-filters").open = attrs.length > 0;
 }
