@@ -1,3 +1,6 @@
+mod query;
+pub use query::*;
+
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
