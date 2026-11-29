@@ -3,8 +3,6 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-pub type Error = Box<dyn std::error::Error + Send + Sync>;
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -20,19 +18,17 @@ const MOVED_KEYS: [(&str, &str, &str); 4] = [
 ];
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self, Error> {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path)
-            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", path.display()))?;
         Self::parse(&text)
     }
 
-    pub fn parse(text: &str) -> Result<Self, Error> {
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
         let table: toml::Table = toml::from_str(text)?;
         for (old, new, section) in MOVED_KEYS {
             if table.contains_key(old) {
-                return Err(
-                    format!("`{old}` moved: set `{new}` in the [{section}] section").into(),
-                );
+                anyhow::bail!("`{old}` moved: set `{new}` in the [{section}] section");
             }
         }
         let config: Config = toml::from_str(text)?;

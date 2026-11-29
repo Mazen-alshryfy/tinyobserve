@@ -1,7 +1,9 @@
+mod config;
+
 use std::path::Path;
 use std::process::ExitCode;
 
-use tinyobserve::config::{Config, Error};
+use crate::config::Config;
 use tinyobserve_telemetry::Ingest;
 use tinyobserve_telemetry_sqlite::SqliteLogStore;
 
@@ -22,7 +24,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(config: Config) -> Result<(), Error> {
+fn run(config: Config) -> anyhow::Result<()> {
     let store = SqliteLogStore::start(&config.storage.data_dir)?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
