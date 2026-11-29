@@ -554,6 +554,7 @@ fn stalled_bodies_release_their_permits_after_the_read_timeout() {
     let mut stalled = stall_mid_body(&server, 4);
 
     let body = timonier_batch(&[&unique_id()]);
+    eventually(|| (server.post_valid(&body).status == 503).then_some(()));
     eventually(|| (server.post_valid(&body).status == 200).then_some(()));
     assert_closed_by_server(stalled.remove(0));
 }
