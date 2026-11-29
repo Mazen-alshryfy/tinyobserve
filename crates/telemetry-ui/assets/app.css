@@ -89,7 +89,6 @@ h2 {
   font-size: var(--text-base);
 }
 
-.visually-hidden,
 .skip-link:not(:focus) {
   position: absolute;
   width: 1px;
@@ -102,10 +101,16 @@ h2 {
 }
 
 .skip-link {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--target);
   padding: var(--space-2) var(--space-3);
-  background: var(--color-bg);
+  background: var(--color-surface);
   color: var(--color-accent);
+}
+
+[tabindex="-1"]:focus {
+  outline: none;
 }
 
 .bar {
@@ -185,7 +190,7 @@ h2 {
 .field {
   display: grid;
   gap: var(--space-1);
-  align-content: end;
+  align-content: start;
 }
 
 .field input,
@@ -245,6 +250,16 @@ h2 {
   cursor: pointer;
 }
 
+.more-filters summary::before {
+  content: "\25B8";
+  margin-right: var(--space-2);
+  color: var(--color-text-muted);
+}
+
+.more-filters[open] summary::before {
+  content: "\25BE";
+}
+
 .more-filters .field {
   padding-bottom: var(--space-3);
 }
@@ -293,7 +308,7 @@ h2 {
 
 .logs summary {
   display: grid;
-  grid-template-columns: auto auto 5ch minmax(0, 1fr);
+  grid-template-columns: auto auto calc(5ch + 2 * var(--space-1)) minmax(0, 1fr);
   align-items: baseline;
   gap: var(--space-2);
   min-height: var(--target);
@@ -352,7 +367,8 @@ h2 {
 
 .sev {
   display: inline-block;
-  width: 5ch;
+  width: calc(5ch + 2 * var(--space-1));
+  padding: 0 var(--space-1);
   font-family: var(--font-mono);
   font-size: var(--text-small);
   text-align: center;
@@ -439,7 +455,7 @@ h2 {
 
   .filters {
     flex-flow: row wrap;
-    align-items: flex-end;
+    align-items: flex-start;
     gap: var(--space-4);
   }
 
@@ -475,7 +491,7 @@ h2 {
   }
 
   .logs summary {
-    grid-template-columns: auto 23ch 5ch minmax(6rem, 12rem) minmax(0, 1fr);
+    grid-template-columns: auto 23ch calc(5ch + 2 * var(--space-1)) minmax(6rem, 12rem) minmax(0, 1fr);
   }
 
   .msg {
@@ -502,5 +518,6 @@ h2 {
 
   #search-button {
     width: auto;
+    margin-top: calc(var(--leading) * 1rem + var(--space-1));
   }
 }

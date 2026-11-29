@@ -3,6 +3,7 @@
 const INDEX: &[u8] = include_bytes!("../assets/index.html");
 const CSS: &[u8] = include_bytes!("../assets/app.css");
 const JS: &[u8] = include_bytes!("../assets/app.js");
+const FAVICON: &[u8] = include_bytes!("../assets/favicon.svg");
 
 /// Returns the body and content type for an allowed path, `None` otherwise.
 pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
@@ -10,6 +11,7 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/" => Some((INDEX, "text/html; charset=utf-8")),
         "/app.css" => Some((CSS, "text/css; charset=utf-8")),
         "/app.js" => Some((JS, "text/javascript; charset=utf-8")),
+        "/favicon.svg" => Some((FAVICON, "image/svg+xml")),
         _ => None,
     }
 }
@@ -24,6 +26,7 @@ mod tests {
             ("/", "text/html; charset=utf-8"),
             ("/app.css", "text/css; charset=utf-8"),
             ("/app.js", "text/javascript; charset=utf-8"),
+            ("/favicon.svg", "image/svg+xml"),
         ] {
             let (body, got) = asset(path).unwrap();
             assert_eq!(got, ct);
@@ -40,8 +43,11 @@ mod tests {
 
     #[test]
     fn assets_reference_no_external_host() {
-        for body in [INDEX, CSS, JS] {
-            let text = String::from_utf8_lossy(body).to_lowercase();
+        for body in [INDEX, CSS, JS, FAVICON] {
+            // A standalone SVG needs its xmlns, which is a name and not a request.
+            let text = String::from_utf8_lossy(body)
+                .to_lowercase()
+                .replace("http://www.w3.org/2000/svg", "");
             for needle in ["http:", "https:", "ws:", "wss:", "\"//", "'//", "(//"] {
                 assert!(!text.contains(needle), "found {needle}");
             }
@@ -65,6 +71,6 @@ mod tests {
 
     #[test]
     fn assets_stay_within_budget() {
-        assert!(INDEX.len() + CSS.len() + JS.len() < 30 * 1024);
+        assert!(INDEX.len() + CSS.len() + JS.len() + FAVICON.len() < 40 * 1024);
     }
 }
