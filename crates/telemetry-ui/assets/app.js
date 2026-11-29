@@ -14,7 +14,9 @@ const BUSY_SENTENCES = {
 };
 
 const $ = (id) => document.getElementById(id);
-const state = { controller: null, services: new Set() };
+const MAX_RANGE = 31 * 86400 * 1000;
+const ROW_CAP = 5000;
+const state = { controller: null, services: new Set(), query: null, last: null, cursor: null, count: 0, loading: false };
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -50,13 +52,12 @@ function showSignin(notice) {
 function fieldError(input, error, message) {
   error.hidden = !message;
   error.textContent = message || "";
-  if (message) {
-    input.setAttribute("aria-invalid", "true");
-    input.setAttribute("aria-describedby", error.id);
-  } else {
-    input.removeAttribute("aria-invalid");
-    input.removeAttribute("aria-describedby");
-  }
+  const hint = (input.dataset.hint ??= input.getAttribute("aria-describedby") || "");
+  const described = message ? [hint, error.id].filter(Boolean).join(" ") : hint;
+  if (described) input.setAttribute("aria-describedby", described);
+  else input.removeAttribute("aria-describedby");
+  if (message) input.setAttribute("aria-invalid", "true");
+  else input.removeAttribute("aria-invalid");
 }
 
 async function signIn(event) {
@@ -229,24 +230,137 @@ function suggestServices() {
   );
 }
 
-function buildBody() {
-  const seconds = RANGES[$("range").value] || RANGES["1h"];
-  const end = Date.now();
+
+function typed(text) {
+  if (text === "true" || text === "false") return text === "true";
+  if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
+  const quoted = /^"(.*)"$/.exec(text);
+  return quoted ? quoted[1] : text;
+}
+
+function parseAttrs(text) {
+  const attrs = {};
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    const at = lines[i].indexOf("=");
+    const key = at < 0 ? "" : lines[i].slice(0, at).trim();
+    if (!key) return { error: i + 1 };
+    attrs[key] = typed(lines[i].slice(at + 1).trim());
+  }
+  return { attrs };
+}
+
+function attrLines() {
+  return $("attributes").value.split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+function updateSummary() {
+  const count = attrLines().length;
+  $("more-summary").textContent = count ? `More filters (${count} active)` : "More filters";
+}
+
+function local(ms) {
+  const date = new Date(ms);
+  return day(date) + "T" + clock(date).slice(0, 8);
+}
+
+function syncRange() {
+  const custom = $("range").value === "custom";
+  $("custom-range").hidden = $("range-hint").hidden = !custom;
+  if (custom) $("range").setAttribute("aria-describedby", "range-hint");
+  else $("range").removeAttribute("aria-describedby");
+  if (custom && !$("from").value) {
+    const [from, to] = state.last || [Date.now() - RANGES["1h"] * 1000, Date.now()];
+    $("from").value = local(from);
+    $("to").value = local(to);
+  }
+}
+
+function readFilters() {
+  const invalid = [];
+  const bad = (id, message) => {
+    fieldError($(id), $(id + "-error"), message);
+    invalid.push($(id));
+  };
+  for (const id of ["from", "to", "attributes"]) fieldError($(id), $(id + "-error"), "");
+  let start;
+  let end;
+  if ($("range").value === "custom") {
+    const [from, to] = [$("from").value, $("to").value];
+    if (!from) bad("from", "Error: Enter a date and time.");
+    if (!to) bad("to", "Error: Enter a date and time.");
+    if (from && to) {
+      [start, end] = [new Date(from).getTime(), new Date(to).getTime()];
+      if (!(start < end)) bad("to", "Error: To must be after From.");
+      else if (end - start > MAX_RANGE) bad("to", "Error: The range can be at most 31 days.");
+    }
+  } else {
+    end = Date.now();
+    start = end - (RANGES[$("range").value] || RANGES["1h"]) * 1000;
+  }
+  const parsed = parseAttrs($("attributes").value);
+  if (parsed.error) {
+    $("more-filters").open = true;
+    bad("attributes", `Error: Line ${parsed.error} needs the form key=value.`);
+  }
+  if (invalid.length) {
+    invalid[0].focus();
+    return null;
+  }
   const nanos = (ms) => (BigInt(ms) * 1000000n).toString();
-  const body = { start_unix_nano: nanos(end - seconds * 1000), end_unix_nano: nanos(end) };
+  const body = { start_unix_nano: nanos(start), end_unix_nano: nanos(end) };
   const service = $("service").value.trim();
   if (service) body.service = service;
   if ($("severity").value) body.min_severity = $("severity").value;
   if ($("text").value) body.text = $("text").value;
+  if (Object.keys(parsed.attrs).length) body.attributes = parsed.attrs;
   return body;
+}
+
+function writeUrl() {
+  const params = new URLSearchParams({ range: $("range").value });
+  if ($("range").value === "custom") {
+    params.set("from", $("from").value);
+    params.set("to", $("to").value);
+  }
+  for (const id of ["service", "severity", "text"]) {
+    const value = id === "service" ? $(id).value.trim() : $(id).value;
+    if (value) params.set(id, value);
+  }
+  for (const line of attrLines()) params.append("attr", line);
+  history.replaceState(null, "", "?" + params);
+}
+
+function readUrl() {
+  const params = new URLSearchParams(location.search);
+  for (const [id, fallback] of [["range", "1h"], ["from", ""], ["to", ""], ["service", ""], ["severity", ""], ["text", ""]]) {
+    const value = params.get(id);
+    if (value === null) continue;
+    $(id).value = value;
+    if ($(id).value !== value) $(id).value = fallback;
+  }
+  const attrs = params.getAll("attr");
+  $("attributes").value = attrs.join("\n");
+  $("more-filters").open = attrs.length > 0;
 }
 
 function setStatus(text) {
   $("status").textContent = text;
 }
 
-function showError(sentence) {
+function showError(sentence, more) {
+  if (more) {
+    $("more-error-text").textContent = sentence;
+    $("load-button").hidden = $("end-note").hidden = true;
+    $("more-error-panel").hidden = false;
+    $("more-retry-button").focus();
+    return;
+  }
   $("logs").replaceChildren();
+  state.count = 0;
+  state.cursor = null;
+  $("more").hidden = true;
   $("error-text").textContent = sentence;
   $("error-panel").hidden = false;
   setStatus("The search did not work.");
@@ -265,57 +379,104 @@ async function failure(response) {
   return "The server could not run the search. Check the tinyobserve logs, then try again.";
 }
 
-function render(data, body) {
-  $("logs").replaceChildren(...data.logs.map(row));
+function render(data, body, more) {
+  const rows = data.logs.map(row);
+  if (more) $("logs").append(...rows);
+  else $("logs").replaceChildren(...rows);
+  state.count = (more ? state.count : 0) + rows.length;
+  state.cursor = data.next_cursor;
   suggestServices();
-  if (data.logs.length) {
-    const noun = data.logs.length === 1 ? "log" : "logs";
-    setStatus(`Showing ${data.logs.length} ${noun}, newest first. Times are in ${TZ}.`);
-    return;
+
+  const capped = state.count >= ROW_CAP;
+  const hasMore = state.cursor !== null && !capped;
+  $("more").hidden = !state.count && state.cursor === null;
+  $("load-button").hidden = !hasMore;
+  $("load-button").textContent = "Load older logs";
+  $("more-error-panel").hidden = true;
+  $("end-note").hidden = hasMore;
+  $("end-note").textContent =
+    capped && state.cursor !== null
+      ? "5,000 logs loaded. Narrow the time range or filters to see older ones."
+      : "No older logs in this range.";
+
+  if (!rows.length && state.cursor !== null) {
+    setStatus("No more matches in this stretch. Older logs may still match.");
+  } else if (state.count) {
+    const noun = state.count === 1 ? "log" : "logs";
+    setStatus(`Showing ${state.count} ${noun}, newest first. Times are in ${TZ}.`);
+  } else {
+    const start = new Date(millis(body.start_unix_nano));
+    const end = new Date(millis(body.end_unix_nano));
+    const hm = (date) => clock(date).slice(0, 5);
+    const range =
+      day(start) === day(end) && day(end) === day(new Date())
+        ? `${hm(start)} and ${hm(end)} today`
+        : `${day(start)} ${hm(start)} and ${day(end)} ${hm(end)}`;
+    $("empty-text").textContent = `Nothing matches these filters between ${range}. Try a wider time range or remove a filter.`;
+    $("empty-notice").hidden = false;
+    setStatus("No logs found.");
   }
-  const start = new Date(millis(body.start_unix_nano));
-  const end = new Date(millis(body.end_unix_nano));
-  const hm = (date) => clock(date).slice(0, 5);
-  const range =
-    day(start) === day(end) && day(end) === day(new Date())
-      ? `${hm(start)} and ${hm(end)} today`
-      : `${day(start)} ${hm(start)} and ${day(end)} ${hm(end)}`;
-  $("empty-text").textContent = `Nothing matches these filters between ${range}. Try a wider time range or remove a filter.`;
-  $("empty-notice").hidden = false;
-  setStatus("No logs found.");
 }
 
-async function search() {
-  state.controller?.abort();
-  const controller = new AbortController();
-  state.controller = controller;
-  const body = buildBody();
-  const logs = $("logs");
-  logs.setAttribute("aria-busy", "true");
-  $("empty-notice").hidden = true;
-  $("error-panel").hidden = true;
-  setStatus("Searching…");
-  try {
-    const response = await fetch("/api/logs/search", {
+async function post(body, signal) {
+  const send = () =>
+    fetch("/api/logs/search", {
       method: "POST",
       headers: JSON_HEADERS,
       credentials: "same-origin",
       body: JSON.stringify(body),
-      signal: controller.signal,
+      signal,
     });
+  const response = await send();
+  if (response.status !== 503) return response;
+  const wait = Math.min(Number(response.headers.get("retry-after")) || 1, 5);
+  await new Promise((done) => setTimeout(done, wait * 1000));
+  return send();
+}
+
+async function search(more = false) {
+  const body = more ? { ...state.query, cursor: state.cursor } : readFilters();
+  if (!body) return;
+  if (more && state.loading) return;
+  state.controller?.abort();
+  const controller = new AbortController();
+  state.controller = controller;
+  state.loading = more;
+  const logs = $("logs");
+  if (more) {
+    $("more-error-panel").hidden = true;
+    $("load-button").hidden = false;
+    $("end-note").hidden = true;
+    $("load-button").textContent = "Loading…";
+  } else {
+    logs.setAttribute("aria-busy", "true");
+    $("empty-notice").hidden = $("error-panel").hidden = true;
+    setStatus("Searching…");
+  }
+  try {
+    const response = await post(body, controller.signal);
     if (response.status === 401) {
       showSignin(flag() ? "Your session has ended. Enter the token again." : "");
       return;
     }
     showView("logs");
-    if (!response.ok) return showError(await failure(response));
-    render(await response.json(), body);
+    if (!response.ok) return showError(await failure(response), more);
+    const data = await response.json();
+    if (!more) {
+      state.query = body;
+      state.last = [millis(body.start_unix_nano), millis(body.end_unix_nano)];
+      writeUrl();
+    }
+    render(data, body, more);
   } catch (err) {
     if (controller.signal.aborted) return;
     showView("logs");
-    showError(NETWORK_ERROR);
+    showError(NETWORK_ERROR, more);
   } finally {
-    if (state.controller === controller) logs.setAttribute("aria-busy", "false");
+    if (state.controller === controller) {
+      state.loading = false;
+      logs.setAttribute("aria-busy", "false");
+    }
   }
 }
 
@@ -326,5 +487,12 @@ $("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   search();
 });
-$("retry-button").addEventListener("click", search);
+$("range").addEventListener("change", syncRange);
+$("attributes").addEventListener("input", updateSummary);
+$("retry-button").addEventListener("click", () => search());
+$("load-button").addEventListener("click", () => search(true));
+$("more-retry-button").addEventListener("click", () => search(true));
+readUrl();
+syncRange();
+updateSummary();
 search();
