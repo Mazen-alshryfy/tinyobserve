@@ -152,7 +152,18 @@ impl Response {
 }
 
 fn exchange(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
-    let mut head = format!("POST {path} HTTP/1.1\r\nhost: tinyobserve\r\nconnection: close\r\n");
+    request("POST", addr, path, headers, body)
+}
+
+fn request(
+    method: &str,
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Response {
+    let mut head =
+        format!("{method} {path} HTTP/1.1\r\nhost: tinyobserve\r\nconnection: close\r\n");
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -392,6 +403,24 @@ fn timestamps_are_strings_and_accept_both_forms() {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0]["time_unix_nano"], "9007199254740993");
     }
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn root_serves_the_web_ui() {
+    let server = Server::start("ui_root");
+    let response = request("GET", server.api, "/", &[], b"");
+    assert_eq!(response.status, 200);
+    let content_type = response.header("content-type").unwrap();
+    assert!(content_type.starts_with("text/html"));
+    assert!(response.text().contains("<html lang=\"en\""));
+}
+
+#[cfg(not(feature = "ui"))]
+#[test]
+fn root_is_not_found_without_the_ui() {
+    let server = Server::start("ui_root_off");
+    assert_eq!(request("GET", server.api, "/", &[], b"").status, 404);
 }
 
 #[test]

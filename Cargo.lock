@@ -464,6 +464,7 @@ dependencies = [
  "tinyobserve-telemetry-api",
  "tinyobserve-telemetry-otlp",
  "tinyobserve-telemetry-sqlite",
+ "tinyobserve-telemetry-ui",
  "tokio",
  "toml",
 ]
