@@ -1,8 +1,11 @@
 use std::fmt;
 use std::io::Read;
+use std::sync::Arc;
 
 use flate2::read::GzDecoder;
 use prost::Message;
+
+use crate::storage;
 
 pub const MAX_BODY_BYTES: usize = 4 << 20;
 pub const MAX_DECODED_BYTES: usize = 8 << 20;
@@ -147,6 +150,44 @@ pub fn decode(body: &[u8], gzip: bool) -> Result<ExportLogsServiceRequest, Decod
         return Err(DecodeError::TooLarge);
     }
     ExportLogsServiceRequest::decode(raw).map_err(|err| DecodeError::Malformed(err.to_string()))
+}
+
+pub fn into_records(
+    req: ExportLogsServiceRequest,
+    received_unix_nano: u64,
+) -> Result<Vec<storage::LogRecord>, DecodeError> {
+    let mut out = Vec::new();
+    for resource_logs in req.resource_logs {
+        let resource: Arc<[KeyValue]> =
+            Arc::from(resource_logs.resource.unwrap_or_default().attributes);
+        for scope_logs in resource_logs.scope_logs {
+            let scope = scope_logs.scope.unwrap_or_default();
+            for record in scope_logs.log_records {
+                let time = [record.time_unix_nano, record.observed_time_unix_nano]
+                    .into_iter()
+                    .find(|time| *time != 0)
+                    .unwrap_or(received_unix_nano);
+                if time > i64::MAX as u64 {
+                    return Err(DecodeError::Malformed("timestamp out of range".into()));
+                }
+                out.push(storage::LogRecord {
+                    time_unix_nano: time,
+                    observed_time_unix_nano: record.observed_time_unix_nano,
+                    severity_number: record.severity_number,
+                    severity_text: record.severity_text,
+                    body: record.body,
+                    attributes: record.attributes,
+                    resource_attributes: Arc::clone(&resource),
+                    scope_name: scope.name.clone(),
+                    scope_version: scope.version.clone(),
+                    trace_id: record.trace_id,
+                    span_id: record.span_id,
+                    flags: record.flags,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -308,5 +349,100 @@ mod tests {
     #[test]
     fn empty_input_is_an_empty_request() {
         assert!(decode(&[], false).unwrap().resource_logs.is_empty());
+    }
+
+    fn log(time: u64, observed: u64) -> LogRecord {
+        LogRecord {
+            time_unix_nano: time,
+            observed_time_unix_nano: observed,
+            ..Default::default()
+        }
+    }
+
+    fn resource_logs(service: &str, records: Vec<LogRecord>) -> ResourceLogs {
+        ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![kv("service.name", Value::StringValue(service.into()))],
+            }),
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    name: "lib".into(),
+                    version: "1.0".into(),
+                }),
+                log_records: records,
+            }],
+        }
+    }
+
+    fn request(resource_logs: Vec<ResourceLogs>) -> ExportLogsServiceRequest {
+        ExportLogsServiceRequest { resource_logs }
+    }
+
+    #[test]
+    fn event_time_wins() {
+        let req = request(vec![resource_logs("svc", vec![log(5, 6)])]);
+        let records = into_records(req, 9).unwrap();
+        assert_eq!(records[0].time_unix_nano, 5);
+        assert_eq!(records[0].observed_time_unix_nano, 6);
+        assert_eq!(records[0].scope_name, "lib");
+        assert_eq!(records[0].scope_version, "1.0");
+    }
+
+    #[test]
+    fn observed_time_is_the_fallback() {
+        let req = request(vec![resource_logs("svc", vec![log(0, 6)])]);
+        assert_eq!(into_records(req, 9).unwrap()[0].time_unix_nano, 6);
+    }
+
+    #[test]
+    fn received_time_is_the_last_fallback() {
+        let req = request(vec![resource_logs("svc", vec![log(0, 0)])]);
+        let records = into_records(req, 9).unwrap();
+        assert_eq!(records[0].time_unix_nano, 9);
+        assert_eq!(records[0].observed_time_unix_nano, 0);
+    }
+
+    #[test]
+    fn every_record_carries_its_resource() {
+        let req = request(vec![
+            resource_logs("a", vec![log(1, 0), log(2, 0)]),
+            resource_logs("b", vec![log(3, 0)]),
+        ]);
+        let records = into_records(req, 9).unwrap();
+        let services: Vec<_> = records
+            .iter()
+            .map(|r| r.resource_attributes[0].clone())
+            .collect();
+        let expected = |name: &str| kv("service.name", Value::StringValue(name.into()));
+        assert_eq!(services, [expected("a"), expected("a"), expected("b")]);
+    }
+
+    #[test]
+    fn records_of_one_resource_share_the_arc() {
+        let req = request(vec![
+            resource_logs("a", vec![log(1, 0), log(2, 0)]),
+            resource_logs("b", vec![log(3, 0)]),
+        ]);
+        let records = into_records(req, 9).unwrap();
+        assert!(Arc::ptr_eq(
+            &records[0].resource_attributes,
+            &records[1].resource_attributes
+        ));
+        assert!(!Arc::ptr_eq(
+            &records[0].resource_attributes,
+            &records[2].resource_attributes
+        ));
+    }
+
+    #[test]
+    fn timestamp_above_i64_max_is_rejected() {
+        let req = request(vec![resource_logs(
+            "svc",
+            vec![log(i64::MAX as u64 + 1, 0)],
+        )]);
+        assert!(matches!(
+            into_records(req, 9),
+            Err(DecodeError::Malformed(_))
+        ));
     }
 }
