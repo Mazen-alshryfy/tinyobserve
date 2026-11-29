@@ -12,9 +12,9 @@ http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 prost = { workspace = true }
-rusqlite = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 subtle = { workspace = true }
 tinyobserve-telemetry = { workspace = true }
+tinyobserve-telemetry-sqlite = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "sync", "time"] }
 toml = { workspace = true, features = ["parse", "serde", "std"] }

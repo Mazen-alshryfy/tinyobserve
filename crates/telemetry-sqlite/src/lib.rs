@@ -9,7 +9,17 @@ use rusqlite::{Connection, OpenFlags, params};
 
 use tinyobserve_telemetry::{AnyValue, KeyValue, LogRecord, Signal};
 
-use super::{Error, LogStore};
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Decode(#[from] prost::DecodeError),
+    #[error(transparent)]
+    OutOfRange(#[from] std::num::TryFromIntError),
+}
 
 const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 const MAX_CACHED_FILES: usize = 4;
@@ -113,10 +123,9 @@ impl SqliteStore {
         self.connections.insert(day.to_owned(), conn);
         Ok(())
     }
-}
 
-impl LogStore for SqliteStore {
-    fn append(&mut self, records: &[LogRecord]) -> Result<(), Error> {
+    /// Returns only after the records are committed.
+    pub fn append(&mut self, records: &[LogRecord]) -> Result<(), Error> {
         if self.connections.len() > MAX_CACHED_FILES {
             self.connections.clear();
         }
@@ -180,7 +189,8 @@ impl LogStore for SqliteStore {
         Ok(())
     }
 
-    fn scan(&self, range: Range<u64>) -> Result<Vec<LogRecord>, Error> {
+    /// Records with `time_unix_nano` in `range`, ascending by time.
+    pub fn scan(&self, range: Range<u64>) -> Result<Vec<LogRecord>, Error> {
         if range.start >= range.end {
             return Ok(Vec::new());
         }

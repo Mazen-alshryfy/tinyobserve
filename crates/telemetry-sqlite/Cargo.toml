@@ -1,0 +1,13 @@
+[package]
+name = "tinyobserve-telemetry-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prost = { workspace = true }
+rusqlite = { workspace = true }
+thiserror = { workspace = true }
+tinyobserve-telemetry = { workspace = true }

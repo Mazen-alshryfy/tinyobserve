@@ -21,9 +21,8 @@ use tokio::time::timeout;
 
 use crate::config::{Config, Error};
 use crate::otlp::{self, DecodeError, MAX_BODY_BYTES, Status};
-use crate::storage::LogStore;
-use crate::storage::sqlite::SqliteStore;
 use tinyobserve_telemetry::LogRecord;
+use tinyobserve_telemetry_sqlite::SqliteStore;
 
 const MAX_IN_FLIGHT: usize = 4;
 const PROTOBUF: &str = "application/x-protobuf";

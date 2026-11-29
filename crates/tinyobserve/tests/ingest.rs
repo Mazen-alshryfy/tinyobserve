@@ -14,9 +14,8 @@ use tinyobserve::otlp::{
     AnyValue, ExportLogsServiceRequest, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
     MAX_DECODED_BYTES, MAX_ITEMS, MAX_RECORDS, Resource, ResourceLogs, ScopeLogs, Status,
 };
-use tinyobserve::storage::LogStore;
-use tinyobserve::storage::sqlite::SqliteStore;
 use tinyobserve_telemetry as telemetry;
+use tinyobserve_telemetry_sqlite::SqliteStore;
 
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
