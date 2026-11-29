@@ -51,7 +51,7 @@ impl Server {
         fs::write(
             &config,
             format!(
-                "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\ningest_tokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n",
+                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n\n[storage]\ndata_dir = {:?}\n",
                 data_dir.display().to_string()
             ),
         )

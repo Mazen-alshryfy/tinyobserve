@@ -19,7 +19,7 @@ use tokio::runtime::Builder;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
-use crate::config::{Config, Error};
+use crate::config::{Config, Error, IngestConfig};
 use crate::otlp::{self, DecodeError, MAX_BODY_BYTES, Status};
 use tinyobserve_telemetry::LogRecord;
 use tinyobserve_telemetry_sqlite::SqliteStore;
@@ -31,7 +31,7 @@ type Job = (Vec<LogRecord>, oneshot::Sender<Result<(), String>>);
 type Reply = Response<Full<Bytes>>;
 
 struct State {
-    config: Config,
+    config: IngestConfig,
     writer: mpsc::Sender<Job>,
     permits: Arc<Semaphore>,
 }
@@ -41,7 +41,7 @@ fn read_timeout(state: &State) -> Duration {
 }
 
 pub fn run(config: Config) -> Result<(), Error> {
-    let mut store = SqliteStore::open(&config.data_dir)?;
+    let mut store = SqliteStore::open(&config.storage.data_dir)?;
     let (writer, mut jobs) = mpsc::channel::<Job>(MAX_IN_FLIGHT);
     thread::spawn(move || {
         while let Some((records, reply)) = jobs.blocking_recv() {
@@ -57,10 +57,10 @@ pub fn run(config: Config) -> Result<(), Error> {
         .enable_io()
         .enable_time()
         .build()?;
-    runtime.block_on(serve(config, writer))
+    runtime.block_on(serve(config.ingest, writer))
 }
 
-async fn serve(config: Config, writer: mpsc::Sender<Job>) -> Result<(), Error> {
+async fn serve(config: IngestConfig, writer: mpsc::Sender<Job>) -> Result<(), Error> {
     let listener = TcpListener::bind(config.listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
     let state = Arc::new(State {

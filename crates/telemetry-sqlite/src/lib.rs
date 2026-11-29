@@ -6,8 +6,15 @@ use std::sync::Arc;
 
 use prost::Message;
 use rusqlite::{Connection, OpenFlags, params};
+use serde::Deserialize;
 
 use tinyobserve_telemetry::{AnyValue, KeyValue, LogRecord, Signal};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub data_dir: PathBuf,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
