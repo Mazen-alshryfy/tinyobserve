@@ -642,6 +642,76 @@ fn confirmed_logs_survive_kill_and_restart() {
     }
 }
 
+#[test]
+fn unknown_path_wins_over_a_missing_token() {
+    let server = Server::start("path_before_token");
+    let response = exchange(server.addr, "POST", "/v1/traces", &[PROTO], &[]);
+    assert_eq!(response.status, 404);
+    assert_eq!(response.status_message().code, 5);
+    server.expect_ok();
+}
+
+#[test]
+fn method_wins_over_a_missing_token() {
+    let server = Server::start("method_before_token");
+    let response = exchange(server.addr, "GET", "/v1/logs", &[], &[]);
+    assert_eq!(response.status, 405);
+    assert_eq!(response.status_message().code, 12);
+    server.expect_ok();
+}
+
+#[test]
+fn token_wins_over_the_content_type() {
+    let server = Server::start("token_before_type");
+    let response = server.post(&[("content-type", "application/json")], b"{}");
+    assert_eq!(response.status, 401);
+    server.expect_ok();
+}
+
+#[test]
+fn content_type_wins_over_the_declared_length() {
+    let server = Server::start("type_before_length");
+    let length = (MAX_BODY_BYTES + 1).to_string();
+    let headers = [
+        AUTH,
+        ("content-type", "application/json"),
+        ("content-length", &length),
+    ];
+    let response = exchange(server.addr, "POST", "/v1/logs", &headers, &[]);
+    assert_eq!(response.status, 415);
+    server.expect_ok();
+}
+
+#[test]
+fn content_encoding_wins_over_the_declared_length() {
+    let server = Server::start("encoding_before_length");
+    let length = (MAX_BODY_BYTES + 1).to_string();
+    let headers = [
+        AUTH,
+        PROTO,
+        ("content-encoding", "br"),
+        ("content-length", &length),
+    ];
+    let response = exchange(server.addr, "POST", "/v1/logs", &headers, &[]);
+    assert_eq!(response.status, 415);
+    assert_eq!(response.status_message().code, 3);
+    server.expect_ok();
+}
+
+#[test]
+fn declared_length_wins_over_the_in_flight_limit() {
+    let server = Server::start("length_before_permit");
+    let _stalled = stall_mid_body(&server, 4);
+    let body = timonier_batch(&[&unique_id()]);
+    eventually(|| (server.post_valid(&body).status == 503).then_some(()));
+
+    let length = (MAX_BODY_BYTES + 1).to_string();
+    let headers = [AUTH, PROTO, ("content-length", &length)];
+    let response = exchange(server.addr, "POST", "/v1/logs", &headers, &[]);
+    assert_eq!(response.status, 413);
+    assert_eq!(response.status_message().code, 8);
+}
+
 fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

@@ -255,6 +255,168 @@ mod tests {
         }
     }
 
+    fn av(value: Value) -> AnyValue {
+        AnyValue { value: Some(value) }
+    }
+
+    fn kv(key: &str, value: Option<AnyValue>) -> KeyValue {
+        KeyValue {
+            key: key.into(),
+            value,
+        }
+    }
+
+    fn list(values: Vec<KeyValue>) -> Value {
+        Value::KvlistValue(KeyValueList { values })
+    }
+
+    // Written by the pre-split SqliteStore: append fixture_records() into a fresh
+    // data dir, drop the store, keep only logs/1970-01-01.sqlite.
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/sqlite/logs/1970-01-01.sqlite"
+    );
+
+    // The last record holds a NaN, which breaks PartialEq; tests compare it by bytes.
+    fn fixture_records() -> Vec<LogRecord> {
+        let shared = Arc::new([
+            kv("service.name", Some(av(Value::StringValue("svc".into())))),
+            kv("absent", None),
+            kv("empty", Some(AnyValue { value: None })),
+        ]);
+        let shared: Arc<[KeyValue]> = shared;
+        let none: Arc<[KeyValue]> = Arc::from(Vec::new());
+        let odd: Arc<[KeyValue]> =
+            Arc::from(vec![kv("only", None), kv("", Some(AnyValue::default()))]);
+        let at = |time: u64, resource: &Arc<[KeyValue]>| LogRecord {
+            body: None,
+            attributes: Vec::new(),
+            trace_id: Vec::new(),
+            span_id: Vec::new(),
+            flags: 0,
+            ..record(time, resource)
+        };
+        let with_body = |time: u64, body: Value| LogRecord {
+            body: Some(av(body)),
+            ..at(time, &shared)
+        };
+        vec![
+            at(1, &none),
+            LogRecord {
+                body: Some(AnyValue { value: None }),
+                attributes: vec![
+                    kv("absent", None),
+                    kv("empty", Some(AnyValue { value: None })),
+                ],
+                ..at(2, &odd)
+            },
+            with_body(
+                3,
+                Value::StringValue("h\u{e9}llo \u{4e16}\u{754c} \u{1f600}".into()),
+            ),
+            with_body(4, Value::BoolValue(true)),
+            with_body(5, Value::IntValue(i64::MIN)),
+            with_body(6, Value::DoubleValue(-0.0)),
+            with_body(7, Value::DoubleValue(f64::INFINITY)),
+            with_body(8, Value::BytesValue(vec![0xFF, 0x00, 0x80])),
+            with_body(
+                9,
+                Value::ArrayValue(crate::otlp::ArrayValue {
+                    values: vec![
+                        AnyValue { value: None },
+                        av(list(vec![kv("k", Some(av(Value::IntValue(1))))])),
+                    ],
+                }),
+            ),
+            with_body(
+                10,
+                list(vec![
+                    kv("absent", None),
+                    kv("empty", Some(AnyValue { value: None })),
+                    kv(
+                        "array",
+                        Some(av(Value::ArrayValue(crate::otlp::ArrayValue {
+                            values: vec![av(Value::BoolValue(false))],
+                        }))),
+                    ),
+                ]),
+            ),
+            LogRecord {
+                attributes: vec![
+                    kv("s", Some(av(Value::StringValue("v".into())))),
+                    kv("b", Some(av(Value::BoolValue(false)))),
+                    kv("i", Some(av(Value::IntValue(i64::MAX)))),
+                    kv("d", Some(av(Value::DoubleValue(1.5)))),
+                    kv("a", Some(av(Value::ArrayValue(Default::default())))),
+                    kv("l", Some(av(list(Vec::new())))),
+                    kv("y", Some(av(Value::BytesValue(Vec::new())))),
+                ],
+                trace_id: vec![0xAB; 16],
+                span_id: vec![0xCD; 8],
+                flags: 0xFFFF_FFFF,
+                ..at(11, &shared)
+            },
+            with_body(12, Value::DoubleValue(f64::NAN)),
+        ]
+    }
+
+    fn blobs(record: &LogRecord) -> [Vec<u8>; 3] {
+        [
+            record
+                .body
+                .as_ref()
+                .map(AnyValue::encode_to_vec)
+                .unwrap_or_default(),
+            encode_attributes(&record.attributes),
+            encode_attributes(&record.resource_attributes),
+        ]
+    }
+
+    fn raw_rows(path: &Path) -> Vec<Vec<rusqlite::types::Value>> {
+        let conn = Connection::open(path).unwrap();
+        let mut select = conn.prepare("SELECT * FROM logs ORDER BY rowid").unwrap();
+        let columns = select.column_count();
+        select
+            .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn fixture_reads_every_row() {
+        let dir = temp_dir("fixture_read");
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        fs::copy(FIXTURE, dir.join("logs/1970-01-01.sqlite")).unwrap();
+
+        let found = SqliteStore::open(&dir).unwrap().scan(0..DAY).unwrap();
+        let expected = fixture_records();
+        assert_eq!(found.len(), expected.len());
+        let last = expected.len() - 1;
+        assert_eq!(found[..last], expected[..last]);
+        for (found, expected) in found.iter().zip(&expected) {
+            assert_eq!(blobs(found), blobs(expected));
+        }
+    }
+
+    #[test]
+    fn writing_matches_the_fixture_bytes() {
+        let dir = temp_dir("fixture_write");
+        let mut store = SqliteStore::open(&dir).unwrap();
+        store.append(&fixture_records()).unwrap();
+        drop(store);
+
+        let copy = temp_dir("fixture_copy");
+        fs::create_dir_all(&copy).unwrap();
+        let copy = copy.join("fixture.sqlite");
+        fs::copy(FIXTURE, &copy).unwrap();
+
+        assert_eq!(
+            raw_rows(&dir.join("logs/1970-01-01.sqlite")),
+            raw_rows(&copy)
+        );
+    }
+
     #[test]
     fn day_names() {
         assert_eq!(day(0), "1970-01-01");
