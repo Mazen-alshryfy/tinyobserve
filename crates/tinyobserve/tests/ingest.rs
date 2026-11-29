@@ -1,0 +1,654 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use prost::Message;
+use tinyobserve::otlp::any_value::Value;
+use tinyobserve::otlp::{
+    AnyValue, ExportLogsServiceRequest, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
+    MAX_DECODED_BYTES, MAX_ITEMS, MAX_RECORDS, Resource, ResourceLogs, ScopeLogs, Status,
+};
+use tinyobserve::storage::sqlite::SqliteStore;
+use tinyobserve::storage::{self, LogStore};
+
+const AUTH: (&str, &str) = ("authorization", "Bearer secret");
+const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
+const LONG_TIMEOUT_SECS: u64 = 60;
+
+struct Server {
+    child: Child,
+    addr: SocketAddr,
+    data_dir: PathBuf,
+}
+
+impl Server {
+    fn start(test: &str) -> Server {
+        Server::start_with_timeout(test, LONG_TIMEOUT_SECS)
+    }
+
+    fn start_with_timeout(test: &str, read_timeout_secs: u64) -> Server {
+        let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
+        Server::launch(test, read_timeout_secs)
+    }
+
+    fn restart(mut self, test: &str) -> Server {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        Server::launch(test, LONG_TIMEOUT_SECS)
+    }
+
+    fn launch(test: &str, read_timeout_secs: u64) -> Server {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+        fs::create_dir_all(&dir).unwrap();
+        let data_dir = dir.join("data");
+        let config = dir.join("config.toml");
+        fs::write(
+            &config,
+            format!(
+                "listen = \"127.0.0.1:0\"\ndata_dir = {:?}\ningest_tokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n",
+                data_dir.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
+            .arg("--config")
+            .arg(&config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        let addr = loop {
+            line.clear();
+            assert!(stderr.read_line(&mut line).unwrap() > 0, "server exited");
+            if let Some(addr) = line.trim().strip_prefix("listening on ") {
+                break addr.parse().unwrap();
+            }
+        };
+        thread::spawn(move || {
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        });
+        Server {
+            child,
+            addr,
+            data_dir,
+        }
+    }
+
+    fn post(&self, headers: &[(&str, &str)], body: &[u8]) -> Response {
+        let mut headers = headers.to_vec();
+        let length = body.len().to_string();
+        headers.push(("content-length", &length));
+        exchange(self.addr, "POST", "/v1/logs", &headers, body)
+    }
+
+    fn post_valid(&self, body: &[u8]) -> Response {
+        self.post(&[AUTH, PROTO], body)
+    }
+
+    fn expect_ok(&self) {
+        let response = self.post_valid(&timonier_batch(&[&unique_id()]));
+        assert_eq!(response.status, 200);
+    }
+
+    fn stored_files(&self) -> usize {
+        fs::read_dir(self.data_dir.join("logs")).unwrap().count()
+    }
+
+    fn stored(mut self) -> Vec<storage::LogRecord> {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        SqliteStore::open(&self.data_dir)
+            .unwrap()
+            .scan(0..i64::MAX as u64)
+            .unwrap()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn status_message(&self) -> Status {
+        Status::decode(self.body.as_slice()).unwrap()
+    }
+}
+
+fn head(method: &str, path: &str, headers: &[(&str, &str)]) -> String {
+    let mut head =
+        format!("{method} {path} HTTP/1.1\r\nhost: tinyobserve\r\nconnection: close\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
+}
+
+fn exchange(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Response {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let _ = stream
+        .write_all(head(method, path, headers).as_bytes())
+        .and_then(|_| stream.write_all(body));
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    parse(&raw)
+}
+
+fn parse(raw: &[u8]) -> Response {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("response has no header block");
+    let text = std::str::from_utf8(&raw[..split]).unwrap();
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .map(|line| {
+            let (name, value) = line.split_once(':').unwrap();
+            (name.to_ascii_lowercase(), value.trim().to_owned())
+        })
+        .collect();
+    Response {
+        status,
+        headers,
+        body: raw[split + 4..].to_vec(),
+    }
+}
+
+fn unique_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{n}", std::process::id())
+}
+
+fn string(value: &str) -> Option<AnyValue> {
+    Some(AnyValue {
+        value: Some(Value::StringValue(value.into())),
+    })
+}
+
+fn now_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+}
+
+fn timonier_record(index: usize, id: &str, time: u64, observed: u64) -> LogRecord {
+    LogRecord {
+        time_unix_nano: time,
+        observed_time_unix_nano: observed,
+        severity_number: if index.is_multiple_of(2) { 9 } else { 13 },
+        body: string(&format!("GET /health {id}")),
+        attributes: vec![
+            KeyValue {
+                key: "correlation_id".into(),
+                value: string(id),
+            },
+            KeyValue {
+                key: "http.status_code".into(),
+                value: Some(AnyValue {
+                    value: Some(Value::IntValue(200)),
+                }),
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn timonier_batch(correlation_ids: &[&str]) -> Vec<u8> {
+    let now = now_nanos();
+    let records = correlation_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| timonier_record(index, id, now, 0))
+        .collect();
+    export(records)
+}
+
+fn export(records: Vec<LogRecord>) -> Vec<u8> {
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![
+                    KeyValue {
+                        key: "service.name".into(),
+                        value: string("timonier"),
+                    },
+                    KeyValue {
+                        key: "service.version".into(),
+                        value: string("1.0.0"),
+                    },
+                ],
+            }),
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    name: "timonier::http".into(),
+                    version: String::new(),
+                }),
+                log_records: records,
+            }],
+        }],
+    }
+    .encode_to_vec()
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn correlation_ids(records: &[storage::LogRecord]) -> Vec<String> {
+    records
+        .iter()
+        .map(|record| {
+            let attribute = record
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key == "correlation_id")
+                .unwrap();
+            match attribute.value.as_ref().unwrap().value.as_ref().unwrap() {
+                Value::StringValue(id) => id.clone(),
+                other => panic!("unexpected correlation_id {other:?}"),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn valid_token_is_accepted_and_stored() {
+    let server = Server::start("valid_token");
+    let id = unique_id();
+    let response = server.post_valid(&timonier_batch(&[&id]));
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.header("content-type"),
+        Some("application/x-protobuf")
+    );
+    assert!(response.body.is_empty());
+
+    let records = server.stored();
+    assert_eq!(correlation_ids(&records), [id]);
+    let service = &records[0].resource_attributes[0];
+    assert_eq!(service.key, "service.name");
+    assert_eq!(
+        service.value.as_ref().unwrap().value,
+        Some(Value::StringValue("timonier".into()))
+    );
+}
+
+#[test]
+fn every_configured_token_is_accepted() {
+    let server = Server::start("two_tokens");
+    let body = timonier_batch(&[&unique_id()]);
+    for token in ["Bearer secret", "Bearer other"] {
+        let response = server.post(&[("authorization", token), PROTO], &body);
+        assert_eq!(response.status, 200);
+    }
+    assert_eq!(server.stored().len(), 2);
+}
+
+#[test]
+fn gzip_body_is_accepted_and_stored() {
+    let server = Server::start("gzip");
+    let id = unique_id();
+    let body = gzip(&timonier_batch(&[&id]));
+    let response = server.post(&[AUTH, PROTO, ("content-encoding", "gzip")], &body);
+    assert_eq!(response.status, 200);
+    assert_eq!(correlation_ids(&server.stored()), [id]);
+}
+
+#[test]
+fn empty_body_is_accepted_and_writes_nothing() {
+    let server = Server::start("empty_body");
+    let response = server.post_valid(&[]);
+    assert_eq!(response.status, 200);
+    assert_eq!(server.stored_files(), 0);
+}
+
+#[test]
+fn content_type_parameters_are_ignored() {
+    let server = Server::start("charset");
+    let body = timonier_batch(&[&unique_id()]);
+    let headers = [
+        AUTH,
+        ("content-type", "Application/X-Protobuf; charset=binary"),
+    ];
+    assert_eq!(server.post(&headers, &body).status, 200);
+}
+
+#[test]
+fn wrong_or_missing_token_is_unauthorized() {
+    let server = Server::start("unauthorized");
+    let body = timonier_batch(&[&unique_id()]);
+    for headers in [vec![("authorization", "Bearer nope"), PROTO], vec![PROTO]] {
+        let response = server.post(&headers, &body);
+        assert_eq!(response.status, 401);
+        assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+    }
+    assert_eq!(server.stored_files(), 0);
+    server.expect_ok();
+}
+
+#[test]
+fn get_is_method_not_allowed() {
+    let server = Server::start("get");
+    let response = exchange(server.addr, "GET", "/v1/logs", &[AUTH], &[]);
+    assert_eq!(response.status, 405);
+    assert_eq!(response.status_message().code, 12);
+    server.expect_ok();
+}
+
+#[test]
+fn other_signal_paths_are_not_found() {
+    let server = Server::start("traces");
+    let response = exchange(server.addr, "POST", "/v1/traces", &[AUTH, PROTO], &[]);
+    assert_eq!(response.status, 404);
+    assert_eq!(response.status_message().code, 5);
+    server.expect_ok();
+}
+
+#[test]
+fn json_is_unsupported() {
+    let server = Server::start("json");
+    let response = server.post(&[AUTH, ("content-type", "application/json")], b"{}");
+    assert_eq!(response.status, 415);
+    server.expect_ok();
+}
+
+#[test]
+fn unknown_content_encoding_is_unsupported() {
+    let server = Server::start("brotli");
+    let response = server.post(&[AUTH, PROTO, ("content-encoding", "br")], b"x");
+    assert_eq!(response.status, 415);
+    server.expect_ok();
+}
+
+#[test]
+fn garbage_body_is_bad_request() {
+    let server = Server::start("garbage");
+    let response = server.post_valid(&[0xFF; 8]);
+    assert_eq!(response.status, 400);
+    let status = response.status_message();
+    assert_eq!(status.code, 3);
+    assert!(!status.message.is_empty());
+    server.expect_ok();
+}
+
+#[test]
+fn declared_length_over_the_limit_is_refused_before_reading() {
+    let server = Server::start("declared_length");
+    let length = (MAX_BODY_BYTES + 1).to_string();
+    let response = exchange(
+        server.addr,
+        "POST",
+        "/v1/logs",
+        &[AUTH, PROTO, ("content-length", &length)],
+        &[],
+    );
+    assert_eq!(response.status, 413);
+    assert_eq!(response.status_message().code, 8);
+    server.expect_ok();
+}
+
+#[test]
+fn chunked_body_over_the_limit_is_refused() {
+    let server = Server::start("chunked");
+    let mut body = Vec::new();
+    let chunk = vec![0u8; 64 * 1024];
+    let mut remaining = MAX_BODY_BYTES + 1;
+    while remaining > 0 {
+        let size = remaining.min(chunk.len());
+        body.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+        body.extend_from_slice(&chunk[..size]);
+        body.extend_from_slice(b"\r\n");
+        remaining -= size;
+    }
+    body.extend_from_slice(b"0\r\n\r\n");
+    let response = exchange(
+        server.addr,
+        "POST",
+        "/v1/logs",
+        &[AUTH, PROTO, ("transfer-encoding", "chunked")],
+        &body,
+    );
+    assert_eq!(response.status, 413);
+    server.expect_ok();
+}
+
+#[test]
+fn too_many_nested_messages_are_refused() {
+    let server = Server::start("many_items");
+    let body = [0x0A, 0x00].repeat(MAX_ITEMS + 50_000);
+    let response = server.post_valid(&body);
+    assert_eq!(response.status, 413);
+    server.expect_ok();
+}
+
+#[test]
+fn too_many_log_records_are_refused() {
+    let server = Server::start("many_records");
+    let body = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: None,
+            scope_logs: vec![ScopeLogs {
+                scope: None,
+                log_records: vec![LogRecord::default(); MAX_RECORDS + 1],
+            }],
+        }],
+    }
+    .encode_to_vec();
+    assert_eq!(server.post_valid(&body).status, 413);
+    server.expect_ok();
+}
+
+#[test]
+fn per_record_copies_of_scope_data_are_bounded() {
+    let server = Server::start("scope_copies");
+    let body = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: None,
+            scope_logs: vec![ScopeLogs {
+                scope: Some(InstrumentationScope {
+                    name: "x".repeat(1 << 20),
+                    version: String::new(),
+                }),
+                log_records: vec![LogRecord::default(); 100],
+            }],
+        }],
+    }
+    .encode_to_vec();
+    assert_eq!(server.post_valid(&body).status, 413);
+    server.expect_ok();
+}
+
+#[test]
+fn gzip_bomb_is_refused() {
+    let server = Server::start("bomb");
+    let body = gzip(&vec![0u8; MAX_DECODED_BYTES + 1]);
+    let response = server.post(&[AUTH, PROTO, ("content-encoding", "gzip")], &body);
+    assert_eq!(response.status, 413);
+    server.expect_ok();
+}
+
+fn stall_mid_body(server: &Server, count: usize) -> Vec<TcpStream> {
+    let stalled_head = head(
+        "POST",
+        "/v1/logs",
+        &[AUTH, PROTO, ("content-length", "1000")],
+    );
+    (0..count)
+        .map(|_| {
+            let mut stream = TcpStream::connect(server.addr).unwrap();
+            stream.write_all(stalled_head.as_bytes()).unwrap();
+            stream.write_all(&[0u8; 10]).unwrap();
+            stream.flush().unwrap();
+            stream
+        })
+        .collect()
+}
+
+// The server must close the connection, optionally after answering 408.
+fn assert_closed_by_server(mut stream: TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut raw = Vec::new();
+    if let Err(err) = stream.read_to_end(&mut raw) {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        assert!(
+            matches!(err.kind(), ConnectionReset | ConnectionAborted | BrokenPipe),
+            "connection still open: {err}"
+        );
+    }
+    if !raw.is_empty() {
+        assert_eq!(parse(&raw).status, 408);
+    }
+}
+
+#[test]
+fn stalled_bodies_release_their_permits_after_the_read_timeout() {
+    let server = Server::start_with_timeout("stalled_bodies", 1);
+    let mut stalled = stall_mid_body(&server, 4);
+
+    let body = timonier_batch(&[&unique_id()]);
+    eventually(|| (server.post_valid(&body).status == 503).then_some(()));
+    eventually(|| (server.post_valid(&body).status == 200).then_some(()));
+    assert_closed_by_server(stalled.remove(0));
+}
+
+#[test]
+fn stalled_headers_are_closed_after_the_read_timeout() {
+    let server = Server::start_with_timeout("stalled_headers", 1);
+    let mut stalled = TcpStream::connect(server.addr).unwrap();
+    stalled
+        .write_all(b"POST /v1/logs HTTP/1.1\r\nhost: tinyobserve\r\n")
+        .unwrap();
+
+    server.expect_ok();
+    assert_closed_by_server(stalled);
+}
+
+#[test]
+fn requests_beyond_the_in_flight_limit_get_service_unavailable() {
+    let server = Server::start("no_permit");
+    let mut stalled = stall_mid_body(&server, 4);
+
+    let body = timonier_batch(&[&unique_id()]);
+    let refused = eventually(|| {
+        let response = server.post_valid(&body);
+        (response.status == 503).then_some(response)
+    });
+    assert_eq!(refused.header("retry-after"), Some("1"));
+    assert_eq!(refused.status_message().code, 14);
+
+    stalled.clear();
+    let accepted = eventually(|| {
+        let response = server.post_valid(&body);
+        (response.status == 200).then_some(response)
+    });
+    assert_eq!(accepted.status, 200);
+}
+
+#[test]
+fn confirmed_logs_survive_kill_and_restart() {
+    const TEST: &str = "survive_kill";
+    const OBSERVED: u64 = 1_700_000_000_000_000_000;
+    let server = Server::start(TEST);
+    let mut confirmed = Vec::new();
+
+    let ids = [unique_id(), unique_id()];
+    let plain = timonier_batch(&[&ids[0], &ids[1]]);
+    assert_eq!(server.post_valid(&plain).status, 200);
+    confirmed.extend(ids.clone());
+
+    let observed_only = [unique_id(), unique_id()];
+    let records = observed_only
+        .iter()
+        .enumerate()
+        .map(|(index, id)| timonier_record(index, id, 0, OBSERVED))
+        .collect();
+    assert_eq!(server.post_valid(&export(records)).status, 200);
+    confirmed.extend(observed_only.clone());
+
+    let both_zero = unique_id();
+    let before = now_nanos();
+    let records = vec![timonier_record(0, &both_zero, 0, 0)];
+    assert_eq!(server.post_valid(&export(records)).status, 200);
+    let after = now_nanos();
+    confirmed.push(both_zero.clone());
+
+    let server = server.restart(TEST);
+    let last = unique_id();
+    assert_eq!(server.post_valid(&timonier_batch(&[&last])).status, 200);
+    confirmed.push(last);
+
+    let records = server.stored();
+    let mut found = correlation_ids(&records);
+    found.sort();
+    confirmed.sort();
+    assert_eq!(found, confirmed);
+
+    for (id, record) in correlation_ids(&records).iter().zip(&records) {
+        if observed_only.contains(id) {
+            assert_eq!(record.time_unix_nano, OBSERVED);
+            assert_eq!(record.observed_time_unix_nano, OBSERVED);
+        } else if *id == both_zero {
+            assert!((before..=after).contains(&record.time_unix_nano));
+            assert_eq!(record.observed_time_unix_nano, 0);
+        }
+    }
+}
+
+fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "condition not reached in time");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
