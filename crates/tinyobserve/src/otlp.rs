@@ -255,7 +255,6 @@ fn count_items(
 
 pub fn into_records(
     req: ExportLogsServiceRequest,
-    received_unix_nano: u64,
 ) -> Result<Vec<telemetry::LogRecord>, DecodeError> {
     let mut out = Vec::new();
     let mut expanded = 0usize;
@@ -275,15 +274,8 @@ pub fn into_records(
                 return Err(DecodeError::TooLarge);
             }
             for record in scope_logs.log_records {
-                let time = [record.time_unix_nano, record.observed_time_unix_nano]
-                    .into_iter()
-                    .find(|time| *time != 0)
-                    .unwrap_or(received_unix_nano);
-                if time > i64::MAX as u64 {
-                    return Err(DecodeError::Malformed("timestamp out of range".into()));
-                }
                 out.push(telemetry::LogRecord {
-                    time_unix_nano: time,
+                    time_unix_nano: record.time_unix_nano,
                     observed_time_unix_nano: record.observed_time_unix_nano,
                     severity_number: record.severity_number,
                     severity_text: record.severity_text,
@@ -507,7 +499,7 @@ mod tests {
                 log_records: vec![LogRecord::default(); 100],
             }],
         }]);
-        assert!(matches!(into_records(req, 1), Err(DecodeError::TooLarge)));
+        assert!(matches!(into_records(req), Err(DecodeError::TooLarge)));
     }
 
     #[test]
@@ -580,27 +572,13 @@ mod tests {
     }
 
     #[test]
-    fn event_time_wins() {
+    fn translation_keeps_times_and_scope() {
         let req = request(vec![resource_logs("svc", vec![log(5, 6)])]);
-        let records = into_records(req, 9).unwrap();
+        let records = into_records(req).unwrap();
         assert_eq!(records[0].time_unix_nano, 5);
         assert_eq!(records[0].observed_time_unix_nano, 6);
         assert_eq!(&*records[0].scope_name, "lib");
         assert_eq!(&*records[0].scope_version, "1.0");
-    }
-
-    #[test]
-    fn observed_time_is_the_fallback() {
-        let req = request(vec![resource_logs("svc", vec![log(0, 6)])]);
-        assert_eq!(into_records(req, 9).unwrap()[0].time_unix_nano, 6);
-    }
-
-    #[test]
-    fn received_time_is_the_last_fallback() {
-        let req = request(vec![resource_logs("svc", vec![log(0, 0)])]);
-        let records = into_records(req, 9).unwrap();
-        assert_eq!(records[0].time_unix_nano, 9);
-        assert_eq!(records[0].observed_time_unix_nano, 0);
     }
 
     #[test]
@@ -609,7 +587,7 @@ mod tests {
             resource_logs("a", vec![log(1, 0), log(2, 0)]),
             resource_logs("b", vec![log(3, 0)]),
         ]);
-        let records = into_records(req, 9).unwrap();
+        let records = into_records(req).unwrap();
         let services: Vec<_> = records
             .iter()
             .map(|r| r.resource_attributes[0].clone())
@@ -627,7 +605,7 @@ mod tests {
             resource_logs("a", vec![log(1, 0), log(2, 0)]),
             resource_logs("b", vec![log(3, 0)]),
         ]);
-        let records = into_records(req, 9).unwrap();
+        let records = into_records(req).unwrap();
         assert!(Arc::ptr_eq(
             &records[0].resource_attributes,
             &records[1].resource_attributes
@@ -641,7 +619,7 @@ mod tests {
     #[test]
     fn records_of_one_scope_share_the_scope_strings() {
         let req = request(vec![resource_logs("a", vec![log(1, 0), log(2, 0)])]);
-        let records = into_records(req, 9).unwrap();
+        let records = into_records(req).unwrap();
         assert!(Arc::ptr_eq(&records[0].scope_name, &records[1].scope_name));
         assert!(Arc::ptr_eq(
             &records[0].scope_version,
@@ -674,7 +652,7 @@ mod tests {
             ..Default::default()
         };
         let req = request(vec![resource_logs("svc", vec![record])]);
-        let found = into_records(req, 9).unwrap().remove(0);
+        let found = into_records(req).unwrap().remove(0);
 
         assert_eq!(found.body, Some(telemetry::AnyValue::Empty));
         assert_eq!(
@@ -697,17 +675,5 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn timestamp_above_i64_max_is_rejected() {
-        let req = request(vec![resource_logs(
-            "svc",
-            vec![log(i64::MAX as u64 + 1, 0)],
-        )]);
-        assert!(matches!(
-            into_records(req, 9),
-            Err(DecodeError::Malformed(_))
-        ));
     }
 }

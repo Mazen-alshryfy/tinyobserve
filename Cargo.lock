@@ -452,6 +452,9 @@ dependencies = [
 [[package]]
 name = "tinyobserve-telemetry"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "tinyobserve-telemetry-sqlite"
@@ -462,6 +465,7 @@ dependencies = [
  "serde",
  "thiserror",
  "tinyobserve-telemetry",
+ "tokio",
 ]
 
 [[package]]

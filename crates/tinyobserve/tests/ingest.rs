@@ -504,6 +504,39 @@ fn per_record_copies_of_scope_data_are_bounded() {
     server.expect_ok();
 }
 
+// Translation checks the budget for every scope before ingestion looks at timestamps.
+#[test]
+fn oversized_scope_copies_win_over_a_bad_timestamp() {
+    let server = Server::start("scope_copies_before_time");
+    let bad_time = LogRecord {
+        time_unix_nano: u64::MAX,
+        ..Default::default()
+    };
+    let body = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: None,
+            scope_logs: vec![
+                ScopeLogs {
+                    scope: None,
+                    log_records: vec![bad_time],
+                },
+                ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "x".repeat(1 << 20),
+                        version: String::new(),
+                    }),
+                    log_records: vec![LogRecord::default(); 100],
+                },
+            ],
+        }],
+    }
+    .encode_to_vec();
+    let response = server.post_valid(&body);
+    assert_eq!(response.status, 413);
+    assert_eq!(response.status_message().code, 8);
+    server.expect_ok();
+}
+
 #[test]
 fn gzip_bomb_is_refused() {
     let server = Server::start("bomb");

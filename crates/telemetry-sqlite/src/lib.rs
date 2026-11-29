@@ -3,12 +3,14 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 
 use prost::Message;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot};
 
-use tinyobserve_telemetry::{AnyValue, KeyValue, LogRecord, Signal};
+use tinyobserve_telemetry::{self as telemetry, AnyValue, KeyValue, LogRecord, Signal};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +32,8 @@ pub enum Error {
 
 const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 const MAX_CACHED_FILES: usize = 4;
+// Must stay at least the ingest in-flight limit, or accepted requests could be refused here.
+const QUEUE_DEPTH: usize = 4;
 
 // Stored blobs use the OTLP wire layout, so the tags here must never change.
 mod wire {
@@ -99,6 +103,43 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS logs(
     flags INTEGER NOT NULL
 ) STRICT";
 
+type Job = (Vec<LogRecord>, oneshot::Sender<Result<(), String>>);
+
+pub struct SqliteLogStore {
+    jobs: mpsc::Sender<Job>,
+}
+
+impl SqliteLogStore {
+    pub fn start(data_dir: &Path) -> Result<Self, Error> {
+        let mut store = SqliteStore::open(data_dir)?;
+        let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
+        thread::spawn(move || {
+            while let Some((records, reply)) = queue.blocking_recv() {
+                let result = store.append(&records).map_err(|err| err.to_string());
+                if let Err(err) = &result {
+                    eprintln!("write failed: {err}");
+                }
+                let _ = reply.send(result);
+            }
+        });
+        Ok(Self { jobs })
+    }
+}
+
+impl telemetry::LogStore for SqliteLogStore {
+    async fn append(&self, records: Vec<LogRecord>) -> Result<(), telemetry::Error> {
+        let (reply, committed) = oneshot::channel();
+        self.jobs
+            .try_send((records, reply))
+            .map_err(|_| telemetry::Error::StorageUnavailable)?;
+        match committed.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
+        }
+    }
+}
+
 pub struct SqliteStore {
     dir: PathBuf,
     // ponytail: bounded by clearing the whole cache past MAX_CACHED_FILES, use an LRU if reopen cost shows up
@@ -131,8 +172,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Returns only after the records are committed.
-    pub fn append(&mut self, records: &[LogRecord]) -> Result<(), Error> {
+    fn append(&mut self, records: &[LogRecord]) -> Result<(), Error> {
         if self.connections.len() > MAX_CACHED_FILES {
             self.connections.clear();
         }
@@ -600,5 +640,38 @@ mod tests {
                 .unwrap();
             assert_eq!(rows, 0);
         }
+    }
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn dead_writer_is_unavailable() {
+        let (jobs, queue) = mpsc::channel(1);
+        drop(queue);
+        let store = SqliteLogStore { jobs };
+        let resource = attrs("svc");
+        let result = block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(1, &resource)],
+        ));
+        assert!(matches!(result, Err(telemetry::Error::StorageUnavailable)));
+    }
+
+    #[test]
+    fn write_error_is_reported() {
+        let dir = temp_dir("write_error");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        fs::create_dir(dir.join("logs/1970-01-01.sqlite")).unwrap();
+        let resource = attrs("svc");
+        let result = block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(1, &resource)],
+        ));
+        assert!(matches!(result, Err(telemetry::Error::WriteFailed(_))));
     }
 }
