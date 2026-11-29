@@ -424,9 +424,14 @@ dependencies = [
  "rusqlite",
  "serde",
  "subtle",
+ "tinyobserve-telemetry",
  "tokio",
  "toml",
 ]
+
+[[package]]
+name = "tinyobserve-telemetry"
+version = "0.1.0"
 
 [[package]]
 name = "tokio"

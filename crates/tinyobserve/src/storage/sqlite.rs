@@ -8,8 +8,8 @@ use prost::Message;
 use rusqlite::{Connection, OpenFlags, params};
 
 use super::{Error, LogRecord, LogStore};
-use crate::Signal;
 use crate::otlp::{AnyValue, KeyValue, KeyValueList};
+use tinyobserve_telemetry::Signal;
 
 const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 const MAX_CACHED_FILES: usize = 4;
