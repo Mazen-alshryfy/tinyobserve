@@ -10,3 +10,6 @@ repository.workspace = true
 flate2 = "1.1.11"
 prost = "0.14.6"
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+subtle = "2.6.1"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
