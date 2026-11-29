@@ -37,6 +37,9 @@ const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 const MAX_CACHED_FILES: usize = 4;
 // Must stay at least the ingest in-flight limit, or accepted requests could be refused here.
 const QUEUE_DEPTH: usize = 4;
+// Bounds how long an abandoned search can hold the reader thread, so it must stay
+// at or below the API search timeout minimum of 1s.
+const SEARCH_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 // Must stay at least the API in-flight limit, or accepted searches could be refused here.
 const READ_QUEUE_DEPTH: usize = 4;
 
@@ -148,9 +151,6 @@ impl SqliteLogStore {
         let (reads, mut read_queue) = mpsc::channel::<ReadJob>(READ_QUEUE_DEPTH);
         thread::spawn(move || {
             while let Some((query, limit, after, reply)) = read_queue.blocking_recv() {
-                if reply.is_closed() {
-                    continue;
-                }
                 let result = reader
                     .search(&query, limit, after, DEFAULT_BUDGET, || reply.is_closed())
                     .map_err(|err| err.to_string());
@@ -365,7 +365,7 @@ impl SqliteStore {
                 continue;
             }
             let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            conn.busy_timeout(Duration::from_secs(5))?;
+            conn.busy_timeout(SEARCH_BUSY_TIMEOUT)?;
             let mut select = conn.prepare(
                 "SELECT time, observed, severity_number, severity_text, scope_name, scope_version,
                     body, attributes, resource_attributes, trace_id, span_id, flags, rowid,
