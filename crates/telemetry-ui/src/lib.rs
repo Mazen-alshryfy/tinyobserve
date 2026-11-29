@@ -49,6 +49,21 @@ mod tests {
     }
 
     #[test]
+    fn script_uses_no_html_parsing_sink() {
+        let script = String::from_utf8_lossy(JS);
+        for sink in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+        ] {
+            assert!(!script.contains(sink), "found {sink}");
+        }
+    }
+
+    #[test]
     fn assets_stay_within_budget() {
         assert!(INDEX.len() + CSS.len() + JS.len() < 30 * 1024);
     }
