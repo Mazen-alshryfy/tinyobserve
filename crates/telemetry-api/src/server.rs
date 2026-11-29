@@ -5,7 +5,8 @@ use std::time::Duration;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -18,10 +19,12 @@ use tokio::time::timeout;
 use tinyobserve_telemetry::{LogStore, QueryError, Search};
 
 use crate::config::Config;
-use crate::{MAX_BODY_BYTES, encode_page, parse_request};
+use crate::{Assets, MAX_BODY_BYTES, encode_page, parse_request};
 
 const MAX_IN_FLIGHT: usize = 4;
 const JSON: &str = "application/json";
+const ASSET_CSP: &str =
+    "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 type Reply = Response<Full<Bytes>>;
 
@@ -29,27 +32,31 @@ struct State<S> {
     config: Config,
     search: Search<S>,
     permits: Arc<Semaphore>,
+    assets: Option<Assets>,
 }
 
 pub async fn serve<S: LogStore + 'static>(
     config: Config,
     search: Search<S>,
+    assets: Option<Assets>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     eprintln!("api listening on {}", listener.local_addr()?);
-    run(listener, config, search).await
+    run(listener, config, search, assets).await
 }
 
 pub async fn run<S: LogStore + 'static>(
     listener: TcpListener,
     config: Config,
     search: Search<S>,
+    assets: Option<Assets>,
 ) -> std::io::Result<()> {
     let read_timeout = Duration::from_secs(config.read_timeout_secs);
     let state = Arc::new(State {
         config,
         search,
         permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+        assets,
     });
     loop {
         let stream = match listener.accept().await {
@@ -79,6 +86,12 @@ pub async fn run<S: LogStore + 'static>(
 
 async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
     if request.uri().path() != "/api/logs/search" {
+        if request.method() == Method::GET
+            && let Some((body, content_type)) =
+                state.assets.and_then(|lookup| lookup(request.uri().path()))
+        {
+            return asset_reply(body, content_type);
+        }
         return error(StatusCode::NOT_FOUND, "unknown path");
     }
     if request.method() != Method::POST {
@@ -152,6 +165,16 @@ fn json(status: StatusCode, body: Vec<u8>) -> Reply {
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+    response
+}
+
+fn asset_reply(body: &'static [u8], content_type: &'static str) -> Reply {
+    let mut response = Response::new(Full::new(Bytes::from_static(body)));
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(ASSET_CSP));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
 }
 

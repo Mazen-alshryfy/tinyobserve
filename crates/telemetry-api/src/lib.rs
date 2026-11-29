@@ -11,6 +11,9 @@ mod server;
 pub use config::{Config, ConfigError};
 pub use server::{run, serve};
 
+/// Looks up a static asset by exact path: its body and content type.
+pub type Assets = fn(&str) -> Option<(&'static [u8], &'static str)>;
+
 pub const MAX_BODY_BYTES: usize = 64 << 10;
 
 #[derive(Deserialize)]

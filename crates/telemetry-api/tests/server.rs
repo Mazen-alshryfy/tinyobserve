@@ -9,7 +9,7 @@ use serde_json::Value;
 use tinyobserve_telemetry::{
     AnyValue, Cursor, Error, KeyValue, LogRecord, LogStore, Page, Query, QueryError, Search,
 };
-use tinyobserve_telemetry_api::{Config, MAX_BODY_BYTES, run};
+use tinyobserve_telemetry_api::{Assets, Config, MAX_BODY_BYTES, run};
 
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const JSON: (&str, &str) = ("content-type", "application/json");
@@ -62,7 +62,19 @@ impl LogStore for Fake {
     }
 }
 
+fn fake_asset(path: &str) -> Option<(&'static [u8], &'static str)> {
+    (path == "/").then_some((b"<p>hi</p>", "text/html; charset=utf-8"))
+}
+
 fn start(read_timeout_secs: u64, search_timeout_secs: u64) -> SocketAddr {
+    start_with(read_timeout_secs, search_timeout_secs, None)
+}
+
+fn start_with(
+    read_timeout_secs: u64,
+    search_timeout_secs: u64,
+    assets: Option<Assets>,
+) -> SocketAddr {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
@@ -78,7 +90,7 @@ fn start(read_timeout_secs: u64, search_timeout_secs: u64) -> SocketAddr {
                     read_timeout_secs,
                     search_timeout_secs,
                 };
-                let _ = run(listener, config, Search::new(Fake)).await;
+                let _ = run(listener, config, Search::new(Fake), assets).await;
             });
     });
     receiver.recv().unwrap()
@@ -209,6 +221,51 @@ fn unknown_path_wins_over_a_missing_token() {
     let response = exchange(addr, "POST", "/api/other", &[], b"");
     assert_eq!(response.status, 404);
     assert_eq!(response.error(), "unknown path");
+}
+
+#[test]
+fn serves_an_asset_without_auth() {
+    let addr = start_with(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS, Some(fake_asset));
+    let response = exchange(addr, "GET", "/", &[], b"");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"<p>hi</p>");
+    assert_eq!(
+        response.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(response.header("cache-control"), Some("no-cache"));
+    assert!(
+        response
+            .header("content-security-policy")
+            .unwrap()
+            .contains("default-src 'self'")
+    );
+}
+
+#[test]
+fn unknown_asset_path_is_404() {
+    let addr = start_with(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS, Some(fake_asset));
+    let response = exchange(addr, "GET", "/missing", &[], b"");
+    assert_eq!(response.status, 404);
+    assert_eq!(response.error(), "unknown path");
+}
+
+#[test]
+fn without_a_lookup_root_is_404() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = exchange(addr, "GET", "/", &[], b"");
+    assert_eq!(response.status, 404);
+    assert_eq!(response.error(), "unknown path");
+}
+
+#[test]
+fn only_get_serves_assets() {
+    let addr = start_with(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS, Some(fake_asset));
+    for method in ["POST", "HEAD", "DELETE"] {
+        let response = exchange(addr, method, "/", &[("content-length", "0")], b"");
+        assert_eq!(response.status, 404, "{method}");
+    }
 }
 
 #[test]

@@ -34,7 +34,7 @@ fn run(config: Config) -> anyhow::Result<()> {
     let ingest = tinyobserve_telemetry_otlp::serve(config.ingest, Ingest::new(store.clone()));
     match config.api {
         Some(api) => {
-            let search = tinyobserve_telemetry_api::serve(api, Search::new(store));
+            let search = tinyobserve_telemetry_api::serve(api, Search::new(store), None);
             runtime.block_on(async { tokio::try_join!(ingest, search) })?;
         }
         None => runtime.block_on(ingest)?,
