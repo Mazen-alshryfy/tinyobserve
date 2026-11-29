@@ -461,3 +461,201 @@ fn storage_errors_map_to_503_and_500() {
     assert_eq!(broken.status, 500);
     assert_eq!(broken.error(), "search failed");
 }
+
+fn session_post(addr: SocketAddr, headers: &[(&str, &str)], body: &str) -> Response {
+    let mut headers = headers.to_vec();
+    let length = body.len().to_string();
+    headers.push(("content-length", &length));
+    exchange(addr, "POST", "/api/session", &headers, body.as_bytes())
+}
+
+fn login(addr: SocketAddr, token: &str) -> Response {
+    session_post(addr, &[JSON], &format!(r#"{{"token":"{token}"}}"#))
+}
+
+fn session_cookie(response: &Response) -> String {
+    let set_cookie = response.header("set-cookie").unwrap();
+    set_cookie.split(';').next().unwrap().to_owned()
+}
+
+fn search_with_cookies(addr: SocketAddr, cookies: &[&str]) -> Response {
+    let mut headers = vec![JSON];
+    headers.extend(cookies.iter().map(|cookie| ("cookie", *cookie)));
+    post(addr, &headers, VALID)
+}
+
+#[test]
+fn login_sets_a_strict_http_only_cookie() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = login(addr, "secret");
+    assert_eq!(response.status, 204);
+    let cookie = response.header("set-cookie").unwrap();
+    for part in [
+        "HttpOnly",
+        "SameSite=Strict",
+        "Path=/api",
+        "Max-Age=2592000",
+    ] {
+        assert!(cookie.contains(part), "{cookie}");
+    }
+    assert!(!cookie.contains("Secure"));
+}
+
+#[test]
+fn login_behind_https_proxy_adds_secure() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = session_post(
+        addr,
+        &[JSON, ("x-forwarded-proto", "HTTPS")],
+        r#"{"token":"secret"}"#,
+    );
+    assert_eq!(response.status, 204);
+    assert!(response.header("set-cookie").unwrap().ends_with("; Secure"));
+}
+
+#[test]
+fn login_with_a_wrong_token_is_refused() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = login(addr, "wrong");
+    assert_eq!(response.status, 401);
+    assert!(response.header("set-cookie").is_none());
+}
+
+#[test]
+fn login_requires_a_json_body() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for content_type in ["text/plain", "application/x-www-form-urlencoded"] {
+        let response = session_post(
+            addr,
+            &[("content-type", content_type)],
+            r#"{"token":"secret"}"#,
+        );
+        assert_eq!(response.status, 415, "{content_type}");
+    }
+    for body in [r#"{"token":"secret","extra":1}"#, "not json", "{}"] {
+        assert_eq!(session_post(addr, &[JSON], body).status, 400, "{body}");
+    }
+}
+
+#[test]
+fn login_body_is_limited() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let body = format!(r#"{{"token":"{}"}}"#, "a".repeat(MAX_BODY_BYTES));
+    assert_eq!(session_post(addr, &[JSON], &body).status, 413);
+}
+
+#[test]
+fn session_only_allows_post_and_delete() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for method in ["GET", "PUT", "OPTIONS"] {
+        let response = exchange(addr, method, "/api/session", &[], b"");
+        assert_eq!(response.status, 405, "{method}");
+    }
+}
+
+#[test]
+fn logout_clears_the_cookie() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = exchange(addr, "DELETE", "/api/session", &[], b"");
+    assert_eq!(response.status, 204);
+    let cookie = response.header("set-cookie").unwrap();
+    assert!(cookie.contains("Max-Age=0") && cookie.contains("Path=/api"));
+    assert!(!cookie.contains("Secure"));
+    let response = exchange(
+        addr,
+        "DELETE",
+        "/api/session",
+        &[("x-forwarded-proto", "https")],
+        b"",
+    );
+    assert!(response.header("set-cookie").unwrap().contains("Secure"));
+}
+
+#[test]
+fn the_login_cookie_authorizes_search() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for token in ["secret", "other"] {
+        let cookie = session_cookie(&login(addr, token));
+        assert_eq!(search_with_cookies(addr, &[&cookie]).status, 200, "{token}");
+    }
+}
+
+#[test]
+fn bad_cookies_are_unauthorized() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let good = session_cookie(&login(addr, "secret"));
+    let revoked = "tinyobserve_session=72656d6f766564";
+    let cases: [&[&str]; 7] = [
+        &["tinyobserve_session=77726f6e67"],
+        &["tinyobserve_session=zz"],
+        &["tinyobserve_session=abc"],
+        &["tinyobserve_session="],
+        &[&good, &good],
+        &[revoked],
+        &[],
+    ];
+    for cookies in cases {
+        let response = search_with_cookies(addr, cookies);
+        assert_eq!(response.status, 401, "{cookies:?}");
+        assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+    }
+}
+
+#[test]
+fn bearer_wins_over_a_bad_cookie() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = post(
+        addr,
+        &[AUTH, JSON, ("cookie", "tinyobserve_session=zz")],
+        VALID,
+    );
+    assert_eq!(response.status, 200);
+}
+
+#[test]
+fn cookie_search_still_needs_a_json_content_type() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let cookie = session_cookie(&login(addr, "secret"));
+    let response = post(
+        addr,
+        &[("content-type", "text/plain"), ("cookie", &cookie)],
+        VALID,
+    );
+    assert_eq!(response.status, 415);
+}
+
+#[test]
+fn the_server_never_sends_cors_headers() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for path in ["/api/logs/search", "/api/session"] {
+        let response = exchange(
+            addr,
+            "OPTIONS",
+            path,
+            &[("origin", "http://evil.test")],
+            b"",
+        );
+        assert!(
+            response
+                .headers
+                .iter()
+                .all(|(name, _)| !name.starts_with("access-control-")),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn search_and_session_replies_are_not_cached() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let replies = [
+        search(addr, VALID),
+        post(addr, &[JSON], VALID),
+        login(addr, "secret"),
+        login(addr, "wrong"),
+        exchange(addr, "DELETE", "/api/session", &[], b""),
+    ];
+    for response in replies {
+        assert_eq!(response.header("cache-control"), Some("no-store"));
+    }
+}

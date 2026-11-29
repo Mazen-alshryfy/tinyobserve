@@ -7,6 +7,7 @@ use tinyobserve_telemetry::{AnyValue, Cursor, KeyValue, LogRecord, Page, Query};
 
 mod config;
 mod server;
+mod session;
 
 pub use config::{Config, ConfigError};
 pub use server::{run, serve};
@@ -116,7 +117,7 @@ fn parse_request(body: &[u8]) -> Result<(Query, Option<usize>, Option<Cursor>), 
     Ok((query, request.limit, after))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut out, byte| {
         let _ = write!(out, "{byte:02x}");
         out
