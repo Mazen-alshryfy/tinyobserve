@@ -139,8 +139,15 @@ impl Config {
             if !names.insert(c.name.as_str()) {
                 return Err(refuse(at("name"), format!("{:?} is duplicated", c.name)));
             }
-            if !(c.server.starts_with("http://") || c.server.starts_with("https://")) {
-                return Err(refuse(at("server"), "must start with http:// or https://"));
+            let host = c
+                .server
+                .strip_prefix("https://")
+                .or_else(|| c.server.strip_prefix("http://"));
+            if host.is_none_or(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#'])) {
+                return Err(refuse(
+                    at("server"),
+                    "must be an http:// or https:// URL with a host",
+                ));
             }
             if c.topic.is_empty() {
                 return Err(refuse(at("topic"), "must not be empty"));
@@ -174,6 +181,9 @@ impl Config {
             }
             if m.query.step_secs == 0 {
                 return Err(refuse(at("query.step_secs"), "must be at least 1"));
+            }
+            if m.query.step_secs.checked_mul(1_000_000_000).is_none() {
+                return Err(refuse(at("query.step_secs"), "is too large"));
             }
             if m.query.metric.is_empty() {
                 return Err(refuse(at("query.metric"), "must not be empty"));
@@ -319,7 +329,7 @@ threshold = 1.5
     #[test]
     fn refuses_invalid_settings() {
         type Case = (&'static str, fn(&mut Config), &'static str);
-        let cases: [Case; 15] = [
+        let cases: [Case; 18] = [
             (
                 "monitor name",
                 |c| c.monitors[0].name.clear(),
@@ -385,6 +395,21 @@ threshold = 1.5
                 "server",
                 |c| c.connectors[0].server = "ntfy.sh".into(),
                 "connectors[0].server",
+            ),
+            (
+                "server without host",
+                |c| c.connectors[0].server = "https://".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with path only",
+                |c| c.connectors[0].server = "http:///x".into(),
+                "connectors[0].server",
+            ),
+            (
+                "step overflow",
+                |c| c.monitors[0].query.step_secs = u64::MAX,
+                "monitors[0].query.step_secs",
             ),
             (
                 "topic",
