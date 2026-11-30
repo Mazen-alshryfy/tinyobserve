@@ -45,7 +45,7 @@ echo "ingest: $INGEST_TOKEN"
 echo "api:    $API_TOKEN"
 ```
 
-Keep both values. The collector needs the ingest token, and the UI and search API need the API token. To edit the config, run `sudo $EDITOR /etc/tinyobserve/config.toml`, then `sudo systemctl restart tinyobserve`. Continue with section 3.
+Keep both values. The collector needs the ingest token, and the UI and query API need the API token. To edit the config, run `sudo $EDITOR /etc/tinyobserve/config.toml`, then `sudo systemctl restart tinyobserve`. Continue with section 3.
 
 The unit runs under a dynamic user and stores data in `/var/lib/private/tinyobserve`, also reachable as `/var/lib/tinyobserve`. It reads the config as a credential, so the root-owned file stays unreadable to other users.
 
@@ -88,7 +88,7 @@ echo "ingest: $INGEST_TOKEN"
 echo "api:    $API_TOKEN"
 ```
 
-Keep both values. The collector needs the ingest token, and the UI and search API need the API token. The two tokens must differ, and tinyobserve refuses to start otherwise.
+Keep both values. The collector needs the ingest token, and the UI and query API need the API token. The two tokens must differ, and tinyobserve refuses to start otherwise.
 
 ### Install and start the unit
 
@@ -266,6 +266,87 @@ Check that the collector exports without failures. The counters for failed log r
 curl -s http://127.0.0.1:8888/metrics | grep -E 'send_failed_(log_records|metric_points|spans)'
 ```
 
+### Check timonier's metrics
+
+Metrics are queried with `POST /api/metrics/query`, with the API token and a JSON body. This example shows the 95th percentile of a request duration histogram for each route over the last day, in one-hour steps:
+
+```sh
+NOW="$(date +%s)"
+STEP=3600
+END=$(( NOW / STEP * STEP ))
+START=$(( END - 86400 ))
+curl -s -X POST http://127.0.0.1:8080/api/metrics/query \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\": \"http.server.request.duration\", \"start_unix_nano\": \"$(( START * 1000000000 ))\", \"end_unix_nano\": \"$(( END * 1000000000 ))\", \"step_nanos\": \"$(( STEP * 1000000000 ))\", \"aggregation\": \"p95\", \"attributes\": {\"service.name\": \"timonier\"}, \"by\": [\"http.route\"]}"
+```
+
+Replace the name with a metric that timonier exports. To list the names that were stored over the same period, run:
+
+```sh
+curl -s -X POST http://127.0.0.1:8080/api/metrics/names \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"start_unix_nano\": \"$(( START * 1000000000 ))\", \"end_unix_nano\": \"$(( END * 1000000000 ))\"}"
+```
+
+The names response is `{"names": [...], "truncated": false}`. It lists at most 1000 names in ascending order, and `truncated` is `true` when more exist. Names have day file granularity: a name is listed when a series with that name is stored in any UTC day file that overlaps the range, even if no point falls inside the range.
+
+#### Request fields
+
+| Field | Meaning |
+| --- | --- |
+| `name` | The metric name. Required, matched exactly. |
+| `start_unix_nano`, `end_unix_nano` | The range in nanoseconds since the Unix epoch, start included and end excluded. Required. |
+| `step_nanos` | The width of each step in nanoseconds. Required, at least 1. |
+| `aggregation` | One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`. Required. |
+| `attributes` | An object of attribute filters. A series matches when every key has that exact value in its point attributes or its resource attributes. Optional. |
+| `by` | A list of attribute keys. The result has one group for each combination of values. Optional, without it the result is one group. |
+
+The timestamps and the step accept a JSON integer or a decimal string. Use strings in tools that read JSON numbers as floating point, because nanosecond timestamps are larger than 2^53.
+
+#### Response
+
+```json
+{
+  "timestamps_unix_nano": ["1760000000000000000", "1760003600000000000"],
+  "groups": [
+    {"labels": {"http.route": "/health"}, "values": [0.25, null]}
+  ]
+}
+```
+
+`timestamps_unix_nano` holds the start of each step as a decimal string. Each group has one entry in `values` for each step, in the same order. A label comes from the point attributes, or from the resource attributes when the point has no such key, and it is `null` when neither has it. Groups appear in the order they were first found, and a group with no value in any step is left out. Labels in a group object are sorted by key.
+
+#### How steps and values work
+
+- Steps are aligned on `start_unix_nano`, not on the wall clock. Pick a start that is a multiple of the step, as the example does, to get hour or minute boundaries. A point belongs to the step that holds its timestamp. The last step is shorter when the range is not a multiple of the step.
+- A step without any usable point is `null`. Nothing is interpolated.
+- `sum`, `avg`, `min` and `max` combine every usable point of every series in the group that falls in the step. `last` takes the latest point of each series in the step and adds those values together across the series.
+- Gauges and Sums are read as plain values for these five aggregations, so an UpDownCounter that goes down simply gives a lower value.
+- A point is skipped, and does not count in any way, when it has the no-recorded-value flag, when its value is NaN or infinite, when a histogram is malformed (bucket counts that do not match the bounds, bounds that are not finite or not increasing), or when a series already has a point with the same timestamp or a later one. For equal timestamps the first stored point wins.
+- `rate` works on Sums only and gives increase per second. The increase between two consecutive points of a series is counted in the step of the later point, and the sum of the increases of the group is divided by the step width in seconds. Increases are not spread over several steps, so use a step at least as long as the collection interval, or some steps are `null` and their neighbours are high. A Delta Sum counts its own value as the increase.
+- For a monotonic cumulative Sum, a counter reset happens when the start time changes or the value goes down. The increase is then the new value, so a restart never gives a negative rate or a spike. A start time of 0 means unknown and never causes a reset by itself.
+- A cumulative UpDownCounter (a Sum that is not monotonic) never resets on a decrease: the rate is the signed difference, so it can be negative. When its start time changes, the point only becomes the new reference and adds nothing.
+- The first point of a series has no earlier point to compare with. tinyobserve looks for one in the day file that holds `start_unix_nano` and in the day file before it, so a reference can be about two days old at most. Without one, the first point in the range is the reference and adds nothing.
+- `p50`, `p95` and `p99` work on histograms with explicit buckets only. For each series, the count added in each bucket during a step is computed from consecutive cumulative histograms, with the same reset rules as `rate` (a changed start time or a smaller bucket count is a reset, and changed bounds start a new reference). Delta histograms count as they are. The counts of all series in the group are added, and the percentile is estimated like Prometheus `histogram_quantile`: linear inside the bucket that holds the rank, starting at 0 for the first bucket when its bound is positive. A rank in the last bucket, which has no upper bound, gives the highest finite bound. A step without any count is `null`. The `min`, `max` and `sum` of a histogram are not used.
+- Mixing is checked when series are found. `rate` needs Sums, the percentiles need histograms, and the other aggregations refuse histograms. A mismatch is a 400 error, for example `rate needs a sum metric`.
+
+#### Limits and errors
+
+A request that breaks a limit gets a 400 response with a message in `error`:
+
+| Limit | Message |
+| --- | --- |
+| Range longer than 31 days | `range must not exceed 31 days` |
+| More than 1000 steps | `too many steps, use a larger step` |
+| More than 100 groups | `query produces too many groups, add filters or fewer by labels` |
+| More than 10000 matching series | `query matches too many series, add filters` |
+| More than about 16 MiB of working memory | `query needs too much memory, narrow the range or the filters` |
+| More than 2,000,000 points read | `query reads too many points, narrow the range or the filters` |
+
+A query that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A storage failure gets a 500 response.
+
 ## 7. Change the config or the memory limit
 
 Edit `/etc/tinyobserve/config.toml`, then restart:
@@ -274,7 +355,7 @@ Edit `/etc/tinyobserve/config.toml`, then restart:
 sudo systemctl restart tinyobserve
 ```
 
-The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal, but there is no way to query them yet. Traces follow `traces_retention_days` and cannot be queried yet either. A day file holds the spans that started that day, so a trace that crosses midnight lives in two day files, and the older one can be deleted first.
+The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal. Traces follow `traces_retention_days` and cannot be queried yet either. A day file holds the spans that started that day, so a trace that crosses midnight lives in two day files, and the older one can be deleted first.
 
 `disk_cap_percent` (80 by default, 1 to 99) is the share of the filesystem holding `storage.data_dir` that may be used. It is measured like `df`, so it is not a limit on the bytes tinyobserve itself writes. tinyobserve checks it at startup and every 10 seconds. Above the cap, it deletes the oldest UTC day of any signal first, with that day's files for all signals, until use is back under the cap. It never deletes today's data, even for a signal whose other days are gone. If only today's data is left and the disk is still above the cap, collectors get 503 with `Retry-After: 10` and nothing is written. The collector exporter retries from its sending queue, and ingest resumes by itself once space is freed. Ingest is also refused until the first measurement succeeds. Use can pass the cap by up to 10 seconds of ingest, so leave margin.
 
