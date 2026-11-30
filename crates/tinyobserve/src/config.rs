@@ -163,6 +163,20 @@ mod tests {
     }
 
     #[test]
+    fn zero_disk_cap_is_refused() {
+        let text = with_telemetry("disk_cap_percent = 0");
+        assert!(parse_err(&text).contains("telemetry.disk_cap_percent"));
+    }
+
+    #[test]
+    fn omitted_disk_cap_defaults_to_80() {
+        let telemetry = Config::parse(&with_telemetry("metrics_retention_days = 90"))
+            .unwrap()
+            .telemetry;
+        assert_eq!(telemetry.disk_cap_percent, 80);
+    }
+
+    #[test]
     fn missing_telemetry_section_gives_defaults() {
         assert_eq!(
             config("[\"a\"]").telemetry,

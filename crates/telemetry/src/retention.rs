@@ -10,6 +10,7 @@ pub struct Config {
     pub logs_retention_days: u32,
     pub metrics_retention_days: u32,
     pub traces_retention_days: u32,
+    pub disk_cap_percent: u8,
 }
 
 impl Default for Config {
@@ -18,6 +19,7 @@ impl Default for Config {
             logs_retention_days: 7,
             metrics_retention_days: 30,
             traces_retention_days: 7,
+            disk_cap_percent: 80,
         }
     }
 }
@@ -37,6 +39,9 @@ impl Config {
                 return Err(ConfigError::ZeroRetention(signal.as_str()));
             }
         }
+        if !(1..=99).contains(&self.disk_cap_percent) {
+            return Err(ConfigError::DiskCapOutOfRange);
+        }
         Ok(())
     }
 }
@@ -45,6 +50,8 @@ impl Config {
 pub enum ConfigError {
     #[error("telemetry.{0}_retention_days must be at least 1")]
     ZeroRetention(&'static str),
+    #[error("telemetry.disk_cap_percent must be between 1 and 99")]
+    DiskCapOutOfRange,
 }
 
 pub struct Retention<S> {
@@ -181,6 +188,7 @@ mod tests {
         assert_eq!(config.logs_retention_days, 7);
         assert_eq!(config.metrics_retention_days, 30);
         assert_eq!(config.traces_retention_days, 7);
+        assert_eq!(config.disk_cap_percent, 80);
         config.validate().unwrap();
     }
 
@@ -203,6 +211,29 @@ mod tests {
             }
             let message = config.validate().unwrap_err().to_string();
             assert!(message.contains(&format!("telemetry.{}_retention_days", signal.as_str())));
+        }
+    }
+
+    #[test]
+    fn disk_cap_outside_1_to_99_is_refused() {
+        for percent in [0, 100] {
+            let config = Config {
+                disk_cap_percent: percent,
+                ..Config::default()
+            };
+            let message = config.validate().unwrap_err().to_string();
+            assert!(message.contains("telemetry.disk_cap_percent"));
+        }
+    }
+
+    #[test]
+    fn disk_cap_bounds_are_accepted() {
+        for percent in [1, 99] {
+            let config = Config {
+                disk_cap_percent: percent,
+                ..Config::default()
+            };
+            config.validate().unwrap();
         }
     }
 }
