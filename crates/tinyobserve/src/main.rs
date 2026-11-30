@@ -5,10 +5,11 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
-use tinyobserve_telemetry::{Ingest, PartitionStore, Retention, Search};
+use tinyobserve_telemetry::{DiskCap, DiskSpace, Ingest, PartitionStore, Retention, Search};
 use tinyobserve_telemetry_sqlite::SqliteLogStore;
 
 const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
+const DISK_CAP_INTERVAL: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -37,6 +38,7 @@ fn run(config: Config) -> anyhow::Result<()> {
         .enable_io()
         .enable_time()
         .build()?;
+    let cap_percent = config.telemetry.disk_cap_percent;
     let retention = Retention::new(store.clone(), config.telemetry);
     runtime.block_on(apply_retention(&retention));
     runtime.spawn(async move {
@@ -47,8 +49,20 @@ fn run(config: Config) -> anyhow::Result<()> {
             apply_retention(&retention).await;
         }
     });
+    let cap = DiskCap::new(store.clone(), store.clone(), cap_percent);
+    let gate = cap.gate();
+    let mut was_full = false;
+    runtime.block_on(enforce_cap(&cap, &mut was_full));
+    runtime.spawn(async move {
+        let start = tokio::time::Instant::now() + DISK_CAP_INTERVAL;
+        let mut ticks = tokio::time::interval_at(start, DISK_CAP_INTERVAL);
+        loop {
+            ticks.tick().await;
+            enforce_cap(&cap, &mut was_full).await;
+        }
+    });
     let ingest_addr = config.ingest.listen;
-    let ingest_service = Ingest::new(store.clone());
+    let ingest_service = Ingest::new(store.clone(), gate);
     let ingest = async move {
         tinyobserve_telemetry_otlp::serve(config.ingest, ingest_service)
             .await
@@ -69,12 +83,31 @@ fn run(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn apply_retention<S: PartitionStore>(retention: &Retention<S>) {
-    let now = SystemTime::now()
+fn now_nanos() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_nanos()).unwrap_or(0));
-    if let Err(err) = retention.run(now).await {
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_nanos()).unwrap_or(0))
+}
+
+async fn apply_retention<S: PartitionStore>(retention: &Retention<S>) {
+    if let Err(err) = retention.run(now_nanos()).await {
         eprintln!("retention failed: {err}");
+    }
+}
+
+// ponytail: ingest can pass the cap by up to one tick, add a headroom margin if that matters
+async fn enforce_cap<S: PartitionStore, D: DiskSpace>(cap: &DiskCap<S, D>, was_full: &mut bool) {
+    if let Err(err) = cap.enforce(now_nanos()).await {
+        eprintln!("disk cap failed: {err}");
+    }
+    let full = cap.gate().is_full();
+    if full != *was_full {
+        *was_full = full;
+        if full {
+            eprintln!("disk above cap with only today's data left, refusing ingest");
+        } else {
+            eprintln!("disk back under cap, accepting ingest");
+        }
     }
 }
 

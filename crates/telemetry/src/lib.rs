@@ -69,6 +69,8 @@ pub enum Error {
     StorageUnavailable,
     #[error("write failed: {0}")]
     WriteFailed(String),
+    #[error("disk is above its cap")]
+    DiskFull,
 }
 
 pub trait LogStore: Send + Sync {
@@ -104,11 +106,12 @@ pub trait PartitionStore: Send + Sync {
 
 pub struct Ingest<S> {
     store: S,
+    gate: DiskGate,
 }
 
 impl<S: LogStore> Ingest<S> {
-    pub fn new(store: S) -> Self {
-        Self { store }
+    pub fn new(store: S, gate: DiskGate) -> Self {
+        Self { store, gate }
     }
 
     pub async fn logs(
@@ -128,6 +131,9 @@ impl<S: LogStore> Ingest<S> {
                 return Err(Error::TimestampOutOfRange);
             }
             record.time_unix_nano = time;
+        }
+        if self.gate.is_full() {
+            return Err(Error::DiskFull);
         }
         self.store.append(records).await
     }
@@ -270,7 +276,15 @@ mod tests {
     }
 
     fn ingest(records: Vec<LogRecord>, received: u64) -> (Result<(), Error>, Vec<LogRecord>) {
-        let ingest = Ingest::new(Fake::default());
+        ingest_with(DiskGate::open(), records, received)
+    }
+
+    fn ingest_with(
+        gate: DiskGate,
+        records: Vec<LogRecord>,
+        received: u64,
+    ) -> (Result<(), Error>, Vec<LogRecord>) {
+        let ingest = Ingest::new(Fake::default(), gate);
         let result = {
             let mut future = std::pin::pin!(ingest.logs(records, received));
             let Poll::Ready(result) = future
@@ -319,5 +333,25 @@ mod tests {
         let (result, stored) = ingest(Vec::new(), 9);
         result.unwrap();
         assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn closed_gate_refuses_without_calling_the_store() {
+        let (result, stored) = ingest_with(DiskGate::default(), vec![log(1, 0)], 9);
+        assert!(matches!(result, Err(Error::DiskFull)));
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn closed_gate_accepts_an_empty_batch() {
+        let (result, _) = ingest_with(DiskGate::default(), Vec::new(), 9);
+        result.unwrap();
+    }
+
+    #[test]
+    fn closed_gate_does_not_mask_a_bad_timestamp() {
+        let records = vec![log(i64::MAX as u64 + 1, 0)];
+        let (result, _) = ingest_with(DiskGate::default(), records, 9);
+        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
     }
 }

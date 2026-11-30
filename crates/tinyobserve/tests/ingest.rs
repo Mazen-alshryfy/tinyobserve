@@ -21,6 +21,7 @@ const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
 const LONG_TIMEOUT_SECS: u64 = 60;
 const DAY: u64 = 86_400_000_000_000;
+const TEST_DISK_CAP_PERCENT: u8 = 99;
 
 struct Server {
     child: Child,
@@ -35,16 +36,16 @@ impl Server {
 
     fn start_with_timeout(test: &str, read_timeout_secs: u64) -> Server {
         let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
-        Server::launch(test, read_timeout_secs)
+        Server::launch(test, read_timeout_secs, TEST_DISK_CAP_PERCENT)
     }
 
     fn restart(mut self, test: &str) -> Server {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        Server::launch(test, LONG_TIMEOUT_SECS)
+        Server::launch(test, LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT)
     }
 
-    fn launch(test: &str, read_timeout_secs: u64) -> Server {
+    fn launch(test: &str, read_timeout_secs: u64, disk_cap_percent: u8) -> Server {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
         fs::create_dir_all(&dir).unwrap();
         let data_dir = dir.join("data");
@@ -52,7 +53,7 @@ impl Server {
         fs::write(
             &config,
             format!(
-                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n\n[storage]\ndata_dir = {:?}\n",
+                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = {disk_cap_percent}\n",
                 data_dir.display().to_string()
             ),
         )
