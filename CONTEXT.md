@@ -87,3 +87,7 @@ _Avoid_: transaction, request
 **Span**:
 One timed operation of a Trace, with its attributes, events, links and status.
 _Avoid_: segment
+
+**Root**:
+The Span of a Trace without a parent. A Trace whose older day file was deleted can have none, and is then reported incomplete.
+_Avoid_: entry span, top span
