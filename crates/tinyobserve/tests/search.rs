@@ -10,8 +10,10 @@ use prost::Message;
 use serde_json::{Value, json};
 use tinyobserve_telemetry_otlp::any_value::Value as Wire;
 use tinyobserve_telemetry_otlp::{
-    AnyValue, ExportLogsServiceRequest, InstrumentationScope, KeyValue, LogRecord, Resource,
-    ResourceLogs, ScopeLogs,
+    AnyValue, ExportLogsServiceRequest, ExportMetricsServiceRequest, Gauge, Histogram,
+    HistogramDataPoint, InstrumentationScope, KeyValue, LogRecord, Metric, NumberDataPoint,
+    Resource, ResourceLogs, ResourceMetrics, ScopeLogs, ScopeMetrics, Sum, metric,
+    number_data_point,
 };
 
 const DAY: u64 = 86_400_000_000_000;
@@ -432,4 +434,350 @@ fn bad_request_gets_400() {
     );
     assert_eq!(response.status, 400);
     assert!(response.text().contains("start must be before end"));
+}
+
+const SEC: u64 = 1_000_000_000;
+const CUMULATIVE: i32 = 2;
+
+impl Server {
+    fn ingest_metrics(&self, service: &str, metrics: Vec<Metric>) {
+        let body = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![attr("service.name", string(service))],
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: None,
+                    metrics,
+                }],
+            }],
+        }
+        .encode_to_vec();
+        let length = body.len().to_string();
+        let response = exchange(
+            self.ingest,
+            "/v1/metrics",
+            &[
+                INGEST_AUTH,
+                ("content-type", "application/x-protobuf"),
+                ("content-length", &length),
+            ],
+            &body,
+        );
+        assert_eq!(response.status, 200);
+    }
+
+    fn api_post(&self, path: &str, headers: &[(&str, &str)], body: &Value) -> Response {
+        let body = body.to_string();
+        let length = body.len().to_string();
+        let mut headers = headers.to_vec();
+        headers.push(("content-type", "application/json"));
+        headers.push(("content-length", &length));
+        exchange(self.api, path, &headers, body.as_bytes())
+    }
+
+    fn metric_query(&self, body: Value) -> Value {
+        let response = self.api_post("/api/metrics/query", &[READER_AUTH], &body);
+        assert_eq!(response.status, 200, "{}", response.text());
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
+    fn metric_names(&self, start: u64, end: u64) -> Vec<String> {
+        let body = json!({
+            "start_unix_nano": start.to_string(),
+            "end_unix_nano": end.to_string(),
+        });
+        let response = self.api_post("/api/metrics/names", &[READER_AUTH], &body);
+        assert_eq!(response.status, 200, "{}", response.text());
+        let json: Value = serde_json::from_slice(&response.body).unwrap();
+        json["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+/// Midnight UTC of the day before today, so every test point is in the past.
+fn yesterday() -> u64 {
+    now_nanos() / DAY * DAY - DAY
+}
+
+fn route(value: &str) -> Vec<KeyValue> {
+    vec![attr("http.route", string(value))]
+}
+
+fn number(time: u64, start: u64, value: i64, attributes: Vec<KeyValue>) -> NumberDataPoint {
+    NumberDataPoint {
+        start_time_unix_nano: start,
+        time_unix_nano: time,
+        value: Some(number_data_point::Value::AsInt(value)),
+        attributes,
+        ..Default::default()
+    }
+}
+
+fn gauge_of(name: &str, points: Vec<NumberDataPoint>) -> Metric {
+    Metric {
+        name: name.into(),
+        unit: "1".into(),
+        data: Some(metric::Data::Gauge(Gauge {
+            data_points: points,
+        })),
+    }
+}
+
+fn sum_of(name: &str, monotonic: bool, points: Vec<NumberDataPoint>) -> Metric {
+    Metric {
+        name: name.into(),
+        unit: "1".into(),
+        data: Some(metric::Data::Sum(Sum {
+            data_points: points,
+            aggregation_temporality: CUMULATIVE,
+            is_monotonic: monotonic,
+        })),
+    }
+}
+
+fn histogram_point(time: u64, start: u64, counts: [u64; 4], path: &str) -> HistogramDataPoint {
+    HistogramDataPoint {
+        start_time_unix_nano: start,
+        time_unix_nano: time,
+        count: counts.iter().sum(),
+        bucket_counts: counts.to_vec(),
+        explicit_bounds: vec![0.1, 0.5, 1.0],
+        attributes: route(path),
+        ..Default::default()
+    }
+}
+
+fn histogram_of(name: &str, points: Vec<HistogramDataPoint>) -> Metric {
+    Metric {
+        name: name.into(),
+        unit: "s".into(),
+        data: Some(metric::Data::Histogram(Histogram {
+            data_points: points,
+            aggregation_temporality: CUMULATIVE,
+        })),
+    }
+}
+
+fn query_body(name: &str, start: u64, end: u64, step: u64, aggregation: &str) -> Value {
+    json!({
+        "name": name,
+        "start_unix_nano": start.to_string(),
+        "end_unix_nano": end.to_string(),
+        "step_nanos": step.to_string(),
+        "aggregation": aggregation,
+    })
+}
+
+fn values(group: &Value) -> Vec<Option<f64>> {
+    group["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(Value::as_f64)
+        .collect()
+}
+
+fn single_group(result: &Value) -> Vec<Option<f64>> {
+    assert_eq!(result["groups"].as_array().unwrap().len(), 1, "{result}");
+    values(&result["groups"][0])
+}
+
+fn assert_values(actual: &[Option<f64>], expected: &[Option<f64>]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?} vs {expected:?}");
+    for (actual, expected) in actual.iter().zip(expected) {
+        match (actual, expected) {
+            (Some(a), Some(e)) => assert!((a - e).abs() < 1e-9, "{actual:?} vs {expected:?}"),
+            (None, None) => {}
+            _ => panic!("{actual:?} vs {expected:?}"),
+        }
+    }
+}
+
+#[test]
+fn p95_latency_per_route_for_one_service() {
+    let server = Server::start("metrics_p95_routes");
+    let base = yesterday();
+    let latency = "http.server.request.duration";
+    let at = |seconds: u64| base + seconds * SEC;
+    server.ingest_metrics(
+        "timonier",
+        vec![histogram_of(
+            latency,
+            vec![
+                histogram_point(at(30), base, [0, 0, 0, 0], "/a"),
+                histogram_point(at(90), base, [10, 80, 10, 0], "/a"),
+                histogram_point(at(150), base, [10, 80, 10, 10], "/a"),
+                histogram_point(at(30), base, [0, 0, 0, 0], "/b"),
+                histogram_point(at(90), base, [100, 0, 0, 0], "/b"),
+                histogram_point(at(150), base, [100, 50, 0, 0], "/b"),
+            ],
+        )],
+    );
+    server.ingest_metrics(
+        "other",
+        vec![histogram_of(
+            latency,
+            vec![
+                histogram_point(at(30), base, [0, 0, 0, 0], "/a"),
+                histogram_point(at(90), base, [0, 0, 0, 1000], "/a"),
+            ],
+        )],
+    );
+    let mut body = query_body(latency, at(60), at(180), 60 * SEC, "p95");
+    body["by"] = json!(["http.route"]);
+    body["attributes"] = json!({"service.name": "timonier"});
+    let result = server.metric_query(body);
+
+    assert_eq!(
+        result["timestamps_unix_nano"],
+        json!([at(60).to_string(), at(120).to_string()])
+    );
+    let groups = result["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    for group in groups {
+        let expected: &[Option<f64>] = match group["labels"]["http.route"].as_str().unwrap() {
+            "/a" => &[Some(0.75), Some(1.0)],
+            "/b" => &[Some(0.095), Some(0.48)],
+            other => panic!("unexpected route {other}"),
+        };
+        assert_values(&values(group), expected);
+    }
+}
+
+#[test]
+fn counter_restart_gives_no_negative_rate_and_no_spike() {
+    let server = Server::start("metrics_counter_restart");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    let point = |seconds, start, value| number(at(seconds), at(start), value, Vec::new());
+    server.ingest_metrics(
+        "svc",
+        vec![sum_of(
+            "requests",
+            true,
+            vec![
+                point(30, 0, 1000),
+                point(90, 0, 1600),
+                point(150, 120, 100),
+                point(210, 120, 700),
+            ],
+        )],
+    );
+    let result = server.metric_query(query_body("requests", at(60), at(240), 60 * SEC, "rate"));
+    assert_values(
+        &single_group(&result),
+        &[Some(10.0), Some(100.0 / 60.0), Some(10.0)],
+    );
+}
+
+#[test]
+fn up_down_counter_decrease_is_a_value_and_a_negative_rate() {
+    let server = Server::start("metrics_up_down");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    let point = |seconds, start, value| number(at(seconds), at(start), value, Vec::new());
+    server.ingest_metrics(
+        "svc",
+        vec![sum_of(
+            "queue.depth",
+            false,
+            vec![
+                point(30, 0, 100),
+                point(90, 0, 60),
+                point(150, 0, 80),
+                point(210, 200, 5),
+            ],
+        )],
+    );
+    let last = server.metric_query(query_body("queue.depth", at(60), at(240), 60 * SEC, "last"));
+    assert_values(&single_group(&last), &[Some(60.0), Some(80.0), Some(5.0)]);
+    let rate = server.metric_query(query_body("queue.depth", at(60), at(240), 60 * SEC, "rate"));
+    assert_values(
+        &single_group(&rate),
+        &[Some(-40.0 / 60.0), Some(20.0 / 60.0), None],
+    );
+}
+
+#[test]
+fn sparse_counter_uses_a_baseline_older_than_a_step() {
+    let server = Server::start("metrics_sparse");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    server.ingest_metrics(
+        "svc",
+        vec![sum_of(
+            "jobs",
+            true,
+            vec![
+                number(at(10), base, 100, Vec::new()),
+                number(at(3570), base, 700, Vec::new()),
+            ],
+        )],
+    );
+    let result = server.metric_query(query_body("jobs", at(3540), at(3660), 60 * SEC, "rate"));
+    assert_values(&single_group(&result), &[Some(10.0), None]);
+}
+
+#[test]
+fn names_are_sorted_and_have_day_granularity() {
+    let server = Server::start("metrics_names");
+    let base = yesterday();
+    let point = |time| number(time, base, 1, Vec::new());
+    server.ingest_metrics(
+        "svc",
+        vec![
+            gauge_of("zeta", vec![point(base - 10 * SEC)]),
+            gauge_of("mid", vec![point(base - 10 * SEC), point(base + 10 * SEC)]),
+            gauge_of("alpha", vec![point(base + 10 * SEC)]),
+        ],
+    );
+    assert_eq!(
+        server.metric_names(base - DAY, base + DAY),
+        ["alpha", "mid", "zeta"]
+    );
+    assert_eq!(server.metric_names(base, base + DAY), ["alpha", "mid"]);
+}
+
+#[test]
+fn the_ingest_token_cannot_query_metrics() {
+    let server = Server::start("metrics_ingest_token");
+    let base = yesterday();
+    let query = query_body("m", base, base + 60 * SEC, 60 * SEC, "sum");
+    let names = json!({
+        "start_unix_nano": base.to_string(),
+        "end_unix_nano": (base + 60 * SEC).to_string(),
+    });
+    for (path, body) in [("/api/metrics/query", query), ("/api/metrics/names", names)] {
+        let response = server.api_post(path, &[INGEST_AUTH], &body);
+        assert_eq!(response.status, 401, "{path}");
+    }
+}
+
+#[test]
+fn one_series_across_two_days_is_one_group() {
+    let server = Server::start("metrics_two_days");
+    let base = yesterday();
+    server.ingest_metrics(
+        "svc",
+        vec![gauge_of(
+            "temperature",
+            vec![
+                number(base - 30 * SEC, base - DAY, 3, Vec::new()),
+                number(base + 30 * SEC, base - DAY, 4, Vec::new()),
+            ],
+        )],
+    );
+    let result = server.metric_query(query_body(
+        "temperature",
+        base - 60 * SEC,
+        base + 60 * SEC,
+        120 * SEC,
+        "sum",
+    ));
+    assert_values(&single_group(&result), &[Some(7.0)]);
 }
