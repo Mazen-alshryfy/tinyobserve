@@ -250,10 +250,10 @@ sudo journalctl -u tinyobserve --no-pager | grep -E 'write failed|accept failed|
 
 The command prints nothing when all is well.
 
-Check that the collector exports without failures. The failure counter must be 0:
+Check that the collector exports without failures. The counters for failed log records and metric points must stay at 0:
 
 ```sh
-curl -s http://127.0.0.1:8888/metrics | grep send_failed_log_records
+curl -s http://127.0.0.1:8888/metrics | grep -E 'send_failed_(log_records|metric_points)'
 ```
 
 ## 7. Change the config or the memory limit
