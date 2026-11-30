@@ -38,6 +38,9 @@ const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 const MAX_CACHED_FILES: usize = 4;
 // Must stay at least the ingest in-flight limit, or accepted requests could be refused here.
 const QUEUE_DEPTH: usize = 4;
+// One executing job plus QUEUE_DEPTH queued jobs can all fail from one
+// transient fault, so the limit sits above that.
+const MAX_WRITE_FAILURES: usize = 6;
 // Bounds how long an abandoned search can hold the reader thread, so it must stay
 // at or below the API search timeout minimum of 1s.
 const SEARCH_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -233,6 +236,29 @@ const KIND_HISTOGRAM: i64 = 3;
 
 type Reply = oneshot::Sender<Result<(), String>>;
 
+fn reply_write(result: Result<(), Error>, failures: &mut usize, reply: Reply) -> bool {
+    let keep_going = match &result {
+        Ok(()) => {
+            *failures = 0;
+            true
+        }
+        Err(err) => {
+            *failures += 1;
+            if *failures < MAX_WRITE_FAILURES {
+                eprintln!("write failed: {err}");
+                true
+            } else {
+                eprintln!(
+                    "storage writer stopped: {failures} consecutive write failures, last: {err}"
+                );
+                false
+            }
+        }
+    };
+    let _ = reply.send(result.map_err(|err| err.to_string()));
+    keep_going
+}
+
 enum Job {
     Append(Vec<LogRecord>, Reply),
     AppendMetrics(Vec<Point>, Reply),
@@ -272,28 +298,23 @@ impl SqliteLogStore {
             })?;
         let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
         thread::Builder::new().name("storage-writer".into()).spawn(move || {
+            let mut failures = 0;
             while let Some(job) = queue.blocking_recv() {
                 match job {
                     Job::Append(records, reply) => {
-                        let result = store.append(&records).map_err(|err| err.to_string());
-                        if let Err(err) = &result {
-                            eprintln!("write failed: {err}");
+                        if !reply_write(store.append(&records), &mut failures, reply) {
+                            break;
                         }
-                        let _ = reply.send(result);
                     }
                     Job::AppendMetrics(points, reply) => {
-                        let result = store.append_metrics(&points).map_err(|err| err.to_string());
-                        if let Err(err) = &result {
-                            eprintln!("write failed: {err}");
+                        if !reply_write(store.append_metrics(&points), &mut failures, reply) {
+                            break;
                         }
-                        let _ = reply.send(result);
                     }
                     Job::AppendTraces(spans, reply) => {
-                        let result = store.append_traces(&spans).map_err(|err| err.to_string());
-                        if let Err(err) = &result {
-                            eprintln!("write failed: {err}");
+                        if !reply_write(store.append_traces(&spans), &mut failures, reply) {
+                            break;
                         }
-                        let _ = reply.send(result);
                     }
                     Job::Drop(signal, cutoff, now, reply) => {
                         let result = match store.drop_before(signal, cutoff, now) {
@@ -1763,6 +1784,29 @@ mod tests {
                 .poll(&mut cx)
                 .is_pending()
         );
+    }
+
+    #[test]
+    fn reply_write_stops_at_the_threshold() {
+        let fail = || Err(Error::Io(std::io::Error::other("x")));
+        let mut failures = 0;
+        let mut run = |result| {
+            let (reply, mut receiver) = oneshot::channel();
+            let keep_going = reply_write(result, &mut failures, reply);
+            (keep_going, receiver.try_recv().unwrap())
+        };
+        for _ in 1..MAX_WRITE_FAILURES - 1 {
+            let (keep_going, reply) = run(fail());
+            assert!(keep_going && reply.is_err());
+        }
+        let (keep_going, reply) = run(Ok(()));
+        assert!(keep_going && reply.is_ok());
+        for _ in 1..MAX_WRITE_FAILURES {
+            let (keep_going, reply) = run(fail());
+            assert!(keep_going && reply.is_err());
+        }
+        let (keep_going, reply) = run(fail());
+        assert!(!keep_going && reply.is_err());
     }
 
     fn scan_all(store: &SqliteLogStore) -> Result<Page, QueryError> {
