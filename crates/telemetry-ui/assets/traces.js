@@ -20,7 +20,7 @@ window.routeTraces = (() => {
   const NOT_FOUND = "No spans are stored for this trace ID. It may be older than the retention period, or the ID may be wrong.";
   const SLOW = "Opening the trace took too long. Try again in a moment.";
 
-  const plural = (n) => `${n} span${n === 1 ? "" : "s"}`;
+  const plural = (n) => `${n.toLocaleString("en-US")} span${n === 1 ? "" : "s"}`;
   const cap = () => Number(getComputedStyle(document.documentElement).getPropertyValue("--indent-cap"));
 
   function fmtDuration(value) {
@@ -413,7 +413,9 @@ window.routeTraces = (() => {
       name.append(el("span", "sn", s.name));
       const svc = service(n);
       if (svc !== undefined && (!n.parent || svc !== service(n.parent))) name.append(" ", el("span", "rsvc", String(svc)));
-      line.append(name, el("span", "dur", fmtDuration(span)), el("span", "visually-hidden", ", starts at " + fmtDuration(begin)));
+      const dur = el("span", "dur", fmtDuration(span));
+      dur.append(el("span", "visually-hidden", ", starts at " + fmtDuration(begin)));
+      line.append(name, dur);
       const bar = el("div", s.status_code === 2 ? "bar bar-error" : "bar");
       const start = fraction(begin);
       bar.style.setProperty("--start", start);
@@ -438,9 +440,9 @@ window.routeTraces = (() => {
       n.li.setAttribute("aria-expanded", n.open);
       sync();
     };
-    const g = (title, pairs) => {
+    const g = (title, pairs, tag = "h3") => {
       const box = group(title, pairs);
-      box.firstChild.replaceWith(el("h3", "", title));
+      box.firstChild.replaceWith(el(tag, "", title));
       return box;
     };
     const list = (title, items, make) => {
@@ -451,7 +453,7 @@ window.routeTraces = (() => {
       box.append(items.length ? ol : el("p", "muted", "None"));
       return box;
     };
-    const attrs = (object) => (entries(object).length ? g("Attributes", entries(object)) : "");
+    const attrs = (object) => (entries(object).length ? g("Attributes", entries(object), "h4") : "");
     const showDetail = (n) => {
       const s = n.span;
       const at = (nanos) => {
@@ -556,6 +558,8 @@ window.routeTraces = (() => {
       }
       tree.replaceChildren(...visible(tops).map(rowOf));
       sync();
+      const status = $("trace-status");
+      status.textContent = status.textContent.replace("Levels 3 and deeper are collapsed. ", "");
       sel.li.focus();
     });
 
@@ -665,6 +669,7 @@ window.routeTraces = (() => {
 
   function traceFail(sentence, retry) {
     $("trace-title").textContent = "Trace";
+    document.title = (sentence === NOT_FOUND ? "Trace not found" : "Traces") + " · tinyobserve";
     $("trace-head").replaceChildren();
     $("trace-body").replaceChildren();
     $("trace-error-text").textContent = sentence;
@@ -694,7 +699,7 @@ window.routeTraces = (() => {
     $("trace-title").textContent = "Loading trace";
     $("trace-head").replaceChildren();
     $("trace-body").replaceChildren();
-    document.title = `Trace ${id.slice(0, 8)} · tinyobserve`;
+    document.title = "Traces · tinyobserve";
     if (!/^[0-9a-f]{32}$/.test(id)) return traceFail(BAD_ID, false);
     $("trace-status").textContent = "Loading trace…";
     const mine = (controller = new AbortController());
