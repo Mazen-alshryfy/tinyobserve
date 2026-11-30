@@ -72,7 +72,10 @@ jobs:
           sudo install -m0755 "$bin" /usr/bin/tinyobserve
           systemd-analyze verify deploy/tinyobserve.service
           sudo install -d -m0700 /etc/tinyobserve
-          sudo install -m0600 deploy/config.example.toml /etc/tinyobserve/config.toml
+          ingest="$(openssl rand -hex 32)"
+          api="$(openssl rand -hex 32)"
+          sed -e "s/replace-with-ingest-token/$ingest/" -e "s/replace-with-api-token/$api/" \
+            deploy/config.example.toml | sudo install -m0600 /dev/stdin /etc/tinyobserve/config.toml
           sudo install -m0644 deploy/tinyobserve.service /etc/systemd/system/
           sudo systemctl daemon-reload
           sudo systemctl start tinyobserve
@@ -85,7 +88,7 @@ jobs:
           post_record() {
             curl --silent --show-error --fail --output /dev/null \
               --retry 10 --retry-delay 1 --retry-connrefused \
-              --header 'Authorization: Bearer replace-with-ingest-token' \
+              --header "Authorization: Bearer $ingest" \
               --header 'Content-Type: application/x-protobuf' \
               --data-binary @rec.bin \
               http://127.0.0.1:4318/v1/logs
