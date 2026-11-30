@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn assets_stay_within_budget() {
         assert!(INDEX.len() + CSS.len() + JS.len() + FAVICON.len() < 60 * 1024);
-        assert!(TRACES_JS.len() + TRACES_CSS.len() < 32 * 1024);
+        assert!(TRACES_JS.len() + TRACES_CSS.len() < 40 * 1024);
         assert!(UPLOT.len() < 56 * 1024);
         assert!(UPLOT.starts_with(b"/*! uPlot 1.6.32"));
     }

@@ -145,18 +145,75 @@
 
 .trace-view,
 .trace-head,
-.trace-body {
+.waterfall {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+}
+
+.trace-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+  align-items: start;
 }
 
 .trace-view > .button {
   align-self: flex-start;
 }
 
-.trace-body > .button {
+.waterfall > .button {
   align-self: flex-end;
+}
+
+.detail h3 {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--text-small);
+  font-weight: var(--weight-bold);
+  overflow-wrap: anywhere;
+}
+
+.detail #span-title {
+  margin-top: 0;
+  font-size: var(--text-base);
+}
+
+.detail ol {
+  margin: 0;
+  padding-left: var(--space-4);
+}
+
+.detail li {
+  margin-bottom: var(--space-2);
+}
+
+.detail .mono {
+  font-family: var(--font-mono);
+}
+
+.detail .button {
+  margin-top: var(--space-2);
+}
+
+@media (min-width: 48rem) {
+  .trace-body {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  }
+
+  .trace-body .detail {
+    position: sticky;
+    top: 0;
+    max-height: 100vh;
+    overflow-y: auto;
+  }
+
+  .trace-body .detail dl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .trace-body .detail dd {
+    margin: 0 0 var(--space-2);
+  }
 }
 
 #trace-title {

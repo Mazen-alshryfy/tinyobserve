@@ -14,6 +14,7 @@ window.routeTraces = (() => {
   let opener = null;
   let current = "";
   let controller = null;
+  let pickSpan = null;
   const BAD_ID = "This link does not hold a valid trace ID. A trace ID is 32 hexadecimal characters.";
   const NOT_FOUND = "No spans are stored for this trace ID. It may be older than the retention period, or the ID may be wrong.";
   const SLOW = "Opening the trace took too long. Try again in a moment.";
@@ -367,7 +368,7 @@ window.routeTraces = (() => {
     return out;
   }
 
-  function drawTree({ rows, tops }, t0, total) {
+  function drawTree({ rows, tops }, t0, total, panel) {
     const tree = el("ul");
     tree.setAttribute("role", "tree");
     tree.setAttribute("aria-labelledby", "trace-title");
@@ -378,15 +379,18 @@ window.routeTraces = (() => {
     const fraction = (value) => (total ? Number((value * 1000000n) / total) / 1e6 : 0);
     const service = (n) => n.span.resource_attributes?.["service.name"];
 
+    const after = (nanos, from) => {
+      const gap = BigInt(nanos) - from;
+      return gap > 0n ? gap : 0n;
+    };
     const makeRow = (n) => {
       const s = n.span;
       const begin = n.start - t0;
-      const length = BigInt(s.end_time_unix_nano) - n.start;
-      const span = length > 0n ? length : 0n;
+      const span = after(s.end_time_unix_nano, n.start);
       const li = el("li");
       li.node = n;
       li.style.setProperty("--depth", n.depth);
-      for (const [key, value] of [["role", "treeitem"], ["aria-level", n.depth + 1], ["aria-setsize", n.size], ["aria-posinset", n.pos], ["aria-selected", n === tops[0]], ["tabindex", n === tops[0] ? 0 : -1]]) {
+      for (const [key, value] of [["role", "treeitem"], ["aria-level", n.depth + 1], ["aria-setsize", n.size], ["aria-posinset", n.pos], ["aria-selected", "false"], ["tabindex", -1]]) {
         li.setAttribute(key, value);
       }
       if (n.children.length) li.setAttribute("aria-expanded", Boolean(n.open));
@@ -429,9 +433,115 @@ window.routeTraces = (() => {
       n.li.setAttribute("aria-expanded", n.open);
       sync();
     };
+    const g = (title, pairs) => {
+      const box = group(title, pairs);
+      box.firstChild.replaceWith(el("h3", "", title));
+      return box;
+    };
+    const list = (title, items, make) => {
+      const box = el("div");
+      box.append(el("h3", "", `${title} (${items.length})`));
+      const ol = el("ol");
+      ol.append(...items.map(make));
+      box.append(items.length ? ol : el("p", "muted", "None"));
+      return box;
+    };
+    const attrs = (object) => (entries(object).length ? g("Attributes", entries(object)) : "");
+    const showDetail = (n) => {
+      const s = n.span;
+      const at = (nanos) => {
+        const date = new Date(millis(nanos));
+        return `${day(date)} ${clock(date)} (${utc(nanos)})`;
+      };
+      const svc = service(n);
+      const status = ["Unset", "OK", "Error"][s.status_code] ?? s.status_code;
+      const pairs = [
+        ["Service", svc === undefined ? "(no service)" : svc],
+        ["Status", status + (s.status_message ? ": " + s.status_message : "")],
+        ["Kind", ["Unspecified", "Internal", "Server", "Client", "Producer", "Consumer"][s.kind] ?? s.kind],
+        ["Start", at(s.start_time_unix_nano)],
+        ["Offset", `${fmtDuration(n.start - t0)} after the trace start`],
+        ["Duration", fmtDuration(after(s.end_time_unix_nano, n.start))],
+        ["Span ID", s.span_id],
+        ["Parent span ID", /^0*$/.test(s.parent_span_id) ? "None" : s.parent_span_id + (n.orphan ? " (not stored)" : "")],
+      ];
+      if (s.trace_state) pairs.push(["Trace state", s.trace_state]);
+      if (s.flags) pairs.push(["Flags", s.flags]);
+      if (s.scope_name || s.scope_version) pairs.push(["Scope", `${s.scope_name} ${s.scope_version}`.trim()]);
+      const back = Object.assign(el("button", "button", "Back to the waterfall"), { type: "button" });
+      back.addEventListener("click", () => sel.li.focus());
+      panel.replaceChildren(
+        Object.assign(el("h3", "", s.name), { id: "span-title", tabIndex: -1 }),
+        back,
+        g("Span", pairs),
+        g("Span attributes", entries(s.attributes)),
+        g("Resource attributes", entries(s.resource_attributes)),
+        list("Events", s.events, (event) => {
+          const li = el("li");
+          li.append(el("span", "mono", `+${fmtDuration(after(event.time_unix_nano, n.start))} ${event.name}`), attrs(event.attributes));
+          return li;
+        }),
+        list("Links", s.links, (link) => {
+          const li = el("li");
+          const to = Object.assign(el("a", "", link.trace_id), { href: `#trace=${link.trace_id}&span=${link.span_id}` });
+          li.append("Trace ID ", to, `, span ${link.span_id}${link.trace_state ? `, state ${link.trace_state}` : ""}`, attrs(link.attributes));
+          return li;
+        }),
+      );
+    };
+
+    let sel = null;
+    const select = (n, write) => {
+      const chain = [];
+      for (let p = n.parent; p; p = p.parent) chain.unshift(p);
+      for (const p of chain) if (!p.open) toggle(p);
+      if (sel) {
+        sel.li.setAttribute("aria-selected", "false");
+        sel.li.tabIndex = -1;
+      }
+      sel = n;
+      const li = rowOf(n);
+      li.setAttribute("aria-selected", "true");
+      li.tabIndex = 0;
+      showDetail(n);
+      if (write) history.replaceState(null, "", `#trace=${current}&span=${n.span.span_id}`);
+      li.scrollIntoView({ block: "nearest" });
+    };
     tree.addEventListener("click", (event) => {
-      const n = event.target.closest(".twisty")?.closest("li").node;
-      if (n?.children.length) toggle(n);
+      const n = event.target.closest("li")?.node;
+      if (!n) return;
+      if (event.target.closest(".twisty") && n.children.length) {
+        const closing = n.open;
+        toggle(n);
+        for (let p = sel; closing && p; p = p.parent) if (p === n) return select(n, true);
+      } else {
+        select(n, true);
+        if (!window.matchMedia("(min-width: 48rem)").matches) $("span-title").focus();
+      }
+    });
+    tree.addEventListener("keydown", (event) => {
+      const n = event.target.node;
+      if (!n) return;
+      const shown = visible(tops);
+      const at = shown.indexOf(n);
+      let to = null;
+      if (event.key === "ArrowDown") to = shown[at + 1];
+      else if (event.key === "ArrowUp") to = shown[at - 1];
+      else if (event.key === "Home") to = shown[0];
+      else if (event.key === "End") to = shown[shown.length - 1];
+      else if (event.key === "ArrowRight" && n.children.length) {
+        if (n.open) to = n.children[0];
+        else toggle(n);
+      } else if (event.key === "ArrowLeft") {
+        if (n.open) toggle(n);
+        else to = n.parent;
+      } else if (event.key === "Enter" || event.key === " ") $("span-title").focus();
+      else return;
+      event.preventDefault();
+      if (to) {
+        select(to, true);
+        to.li.focus();
+      }
     });
     expand.addEventListener("click", () => {
       for (const n of rows) {
@@ -447,7 +557,13 @@ window.routeTraces = (() => {
     for (const n of rows) n.open = n.children.length > 0 && (!deep || n.depth < 1);
     tree.append(...visible(tops).map(rowOf));
     sync();
-    return { tree, expand, deep };
+    const first = tops.find((n) => !n.orphan) || rows[0];
+    const pick = (id, write) => {
+      const hit = id && rows.find((n) => n.span.span_id === id);
+      select(hit || first, write);
+      return hit;
+    };
+    return { tree, expand, deep, pick };
   }
 
   function drawAxis(total) {
@@ -479,7 +595,9 @@ window.routeTraces = (() => {
     t0 ??= 0n;
     const total = end > t0 ? end - t0 : 0n;
     const root = data.root;
-    const tree = drawTree(buildTree(spans), t0, total);
+    const panel = el("section", "detail");
+    panel.setAttribute("aria-labelledby", "span-title");
+    const tree = drawTree(buildTree(spans), t0, total, panel);
     const title = root ? root.name : "Trace without a root span";
     document.title = `Trace ${root ? root.name : data.trace_id.slice(0, 8)} · tinyobserve`;
     $("trace-title").textContent = title;
@@ -517,9 +635,16 @@ window.routeTraces = (() => {
     const note = data.truncated
       ? `Showing ${returned} of ${data.span_count.toLocaleString("en-US")} spans.`
       : plural(data.span_count) + ".";
-    $("trace-status").textContent = `${note} ${tree.deep ? "Levels 3 and deeper are collapsed. " : ""}Times are in ${TZ}.`;
-    $("trace-body").replaceChildren(tree.expand, drawAxis(total), tree.tree);
-    $("trace-title").focus();
+    const waterfall = el("div", "waterfall");
+    waterfall.append(tree.expand, drawAxis(total), tree.tree);
+    $("trace-body").replaceChildren(waterfall, panel);
+    const want = new URLSearchParams(location.hash.slice(1)).get("span")?.toLowerCase();
+    const hit = tree.pick(want, false);
+    pickSpan = tree.pick;
+    $("trace-status").textContent =
+      `${note} ${tree.deep ? "Levels 3 and deeper are collapsed. " : ""}Times are in ${TZ}.` +
+      (want && !hit ? " The linked span is not in this trace." : "");
+    (hit ? hit.li : $("trace-title")).focus();
   }
 
   async function traceFailure(response) {
@@ -557,6 +682,7 @@ window.routeTraces = (() => {
     controller?.abort();
     showView(true);
     current = id;
+    pickSpan = null;
     $("trace-error").hidden = true;
     $("trace-title").textContent = "Loading trace";
     $("trace-head").replaceChildren();
@@ -588,9 +714,15 @@ window.routeTraces = (() => {
   }
 
   function route() {
-    const id = new URLSearchParams(location.hash.slice(1)).get("trace");
-    if (id !== null) return open(id.toLowerCase());
+    const params = new URLSearchParams(location.hash.slice(1));
+    const id = params.get("trace")?.toLowerCase();
+    if (id !== undefined) {
+      if (id === current && pickSpan) pickSpan(params.get("span")?.toLowerCase(), false)?.li.focus();
+      else open(id);
+      return;
+    }
     controller?.abort();
+    pickSpan = null;
     showView(false);
     if (!searched) run();
   }
