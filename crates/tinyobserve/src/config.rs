@@ -47,8 +47,27 @@ impl Config {
                 anyhow::bail!("api.tokens must not reuse an ingest token");
             }
         }
+        refuse_example_tokens("ingest", &config.ingest.tokens)?;
+        if let Some(api) = &config.api {
+            refuse_example_tokens("api", &api.tokens)?;
+        }
         Ok(config)
     }
+}
+
+/// Tokens shipped in deploy/config.example.toml, refused at startup.
+const EXAMPLE_TOKENS: [&str; 2] = ["replace-with-ingest-token", "replace-with-api-token"];
+
+fn refuse_example_tokens(section: &str, tokens: &[String]) -> anyhow::Result<()> {
+    if let Some(index) = tokens
+        .iter()
+        .position(|token| EXAMPLE_TOKENS.contains(&token.as_str()))
+    {
+        anyhow::bail!(
+            "{section}.tokens[{index}] is the example token from config.example.toml, replace it with your own secret"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -144,9 +163,43 @@ mod tests {
         assert_eq!(api.search_timeout_secs, 10);
     }
 
+    const EXAMPLE: &str = include_str!("../../../deploy/config.example.toml");
+
+    #[test]
+    fn example_config_is_refused_as_is() {
+        assert!(parse_err(EXAMPLE).contains("ingest.tokens[0]"));
+    }
+
+    #[test]
+    fn example_token_is_refused_with_its_index() {
+        let text =
+            "[ingest]\ntokens = [\"a\", \"replace-with-api-token\"]\n[storage]\ndata_dir = \"/d\"";
+        assert!(parse_err(text).contains("ingest.tokens[1]"));
+    }
+
+    #[test]
+    fn example_api_token_is_refused() {
+        let message = parse_err(&with_api("tokens = [\"r\", \"replace-with-api-token\"]"));
+        assert!(message.contains("api.tokens[1]"), "{message}");
+    }
+
+    #[test]
+    fn example_tokens_list_matches_the_example_file() {
+        let table: toml::Table = toml::from_str(EXAMPLE).unwrap();
+        let mut found: Vec<&str> = ["ingest", "api"]
+            .iter()
+            .flat_map(|section| table[*section]["tokens"].as_array().unwrap())
+            .map(|token| token.as_str().unwrap())
+            .collect();
+        found.sort_unstable();
+        let mut listed = EXAMPLE_TOKENS.to_vec();
+        listed.sort_unstable();
+        assert_eq!(found, listed);
+    }
+
     #[test]
     fn example_config_parses() {
-        let config = Config::parse(include_str!("../../../deploy/config.example.toml")).unwrap();
+        let config = Config::parse(&EXAMPLE.replace("replace-with-", "own-")).unwrap();
         assert_eq!(
             config.storage.data_dir,
             PathBuf::from("/var/lib/tinyobserve")
