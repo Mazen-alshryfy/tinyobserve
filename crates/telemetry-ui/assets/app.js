@@ -16,6 +16,8 @@ const BUSY_SENTENCES = {
 const $ = (id) => document.getElementById(id);
 const MAX_RANGE = 31 * 86400 * 1000;
 const ROW_CAP = 5000;
+const PAGE = location.pathname === "/metrics" ? "metrics" : "logs";
+const TITLES = { signin: "Sign in", logs: "Logs", metrics: "Metrics" };
 const state = { controller: null, services: new Set(), query: null, last: null, cursor: null, count: 0, loading: false };
 
 function el(tag, className, text) {
@@ -38,7 +40,8 @@ function flag(value) {
 function showView(name) {
   $("signin-view").hidden = name !== "signin";
   $("logs-view").hidden = name !== "logs";
-  document.title = (name === "signin" ? "Sign in" : "Logs") + " · tinyobserve";
+  $("metrics-view").hidden = name !== "metrics";
+  document.title = TITLES[name] + " · tinyobserve";
 }
 
 function showSignin(notice) {
@@ -88,9 +91,9 @@ async function signIn(event) {
     } else {
       flag(true);
       input.value = "";
-      showView("logs");
-      $("logs-title").focus();
-      search();
+      showView(PAGE);
+      $(PAGE + "-title").focus();
+      if (PAGE === "logs") search();
     }
   } catch (err) {
     fail("Error: " + NETWORK_ERROR);
@@ -318,12 +321,37 @@ function readFilters() {
   return body;
 }
 
-function snapshot() {
-  const params = new URLSearchParams({ range: $("range").value });
-  if ($("range").value === "custom") {
-    params.set("from", $("from").value);
-    params.set("to", $("to").value);
+function rangeParams(range, from, to) {
+  const params = new URLSearchParams({ range });
+  if (range === "custom") {
+    params.set("from", from);
+    params.set("to", to);
   }
+  return params;
+}
+
+function customOk(from, to) {
+  const [start, end] = [new Date(from).getTime(), new Date(to).getTime()];
+  return start < end && end - start <= MAX_RANGE;
+}
+
+function urlRange() {
+  const params = new URLSearchParams(location.search);
+  const [range, from, to] = [params.get("range"), params.get("from") || "", params.get("to") || ""];
+  if (range === "custom" && customOk(from, to)) return rangeParams(range, from, to);
+  return rangeParams(Object.hasOwn(RANGES, range) ? range : "1h");
+}
+
+function updateNav() {
+  const params = PAGE === "logs" ? rangeParams($("range").value, $("from").value, $("to").value) : urlRange();
+  for (const link of document.querySelectorAll(".pages a")) {
+    if (link.dataset.page === PAGE) link.setAttribute("aria-current", "page");
+    else link.href = (PAGE === "logs" ? "/metrics?" : "/?") + params;
+  }
+}
+
+function snapshot() {
+  const params = rangeParams($("range").value, $("from").value, $("to").value);
   for (const id of ["service", "severity", "text"]) {
     const value = id === "service" ? $(id).value.trim() : $(id).value;
     if (value) params.set(id, value);
@@ -341,8 +369,7 @@ function readUrl() {
     if ($(id).value !== value) $(id).value = fallback;
   }
   if ($("range").value === "custom") {
-    const [start, end] = [new Date($("from").value).getTime(), new Date($("to").value).getTime()];
-    if (!(start < end && end - start <= MAX_RANGE)) {
+    if (!customOk($("from").value, $("to").value)) {
       $("range").value = "1h";
       $("from").value = $("to").value = "";
     }
@@ -353,7 +380,7 @@ function readUrl() {
 }
 
 function setStatus(text) {
-  $("status").textContent = text;
+  $(PAGE === "logs" ? "status" : "metrics-status").textContent = text;
 }
 
 function showError(sentence, more) {
@@ -475,6 +502,7 @@ async function search(more = false) {
       state.query = body;
       state.last = [millis(body.start_unix_nano), millis(body.end_unix_nano)];
       history.replaceState(null, "", "?" + url);
+      updateNav();
     }
     render(data, body, more);
   } catch (err) {
@@ -495,16 +523,25 @@ window.matchMedia("(min-width: 48rem)").addEventListener("change", () => {
 $("tz-name").textContent = TZ;
 $("signin-form").addEventListener("submit", signIn);
 $("signout-button").addEventListener("click", signOut);
+$("metrics-signout-button").addEventListener("click", signOut);
 $("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   search();
 });
 $("range").addEventListener("change", syncRange);
+for (const id of ["range", "from", "to"]) $(id).addEventListener("change", updateNav);
 $("attributes").addEventListener("input", updateSummary);
 $("retry-button").addEventListener("click", () => search());
 $("load-button").addEventListener("click", () => search(true));
 $("more-retry-button").addEventListener("click", () => search(true));
-readUrl();
-syncRange();
-updateSummary();
-search();
+if (PAGE === "logs") {
+  readUrl();
+  syncRange();
+  updateSummary();
+  updateNav();
+  search();
+} else {
+  updateNav();
+  if (flag()) showView("metrics");
+  else showSignin("");
+}

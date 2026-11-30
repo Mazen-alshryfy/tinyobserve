@@ -31,10 +31,11 @@
 <a class="skip-link" href="#status">Skip to results</a>
 <header class="bar"><div class="bar-inner">
 <span class="brand">tinyobserve</span>
-<h1 id="logs-title" tabindex="-1">Logs</h1>
+<nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a></nav>
 <button type="button" class="button" id="signout-button">Sign out</button>
 </div></header>
 <main class="page">
+<h1 id="logs-title" class="visually-hidden" tabindex="-1">Logs</h1>
 <form id="search-form" class="filters" novalidate>
 <div class="field field-range">
 <label for="range">Time range</label>
@@ -116,6 +117,18 @@
 <button type="button" class="button" id="more-retry-button">Try again</button>
 </div>
 </div>
+</main>
+</div>
+
+<div id="metrics-view" hidden>
+<header class="bar"><div class="bar-inner">
+<span class="brand">tinyobserve</span>
+<nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a></nav>
+<button type="button" class="button" id="metrics-signout-button">Sign out</button>
+</div></header>
+<main class="page">
+<h1 id="metrics-title" class="visually-hidden" tabindex="-1">Metrics</h1>
+<p class="status" id="metrics-status" role="status"></p>
 </main>
 </div>
 

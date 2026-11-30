@@ -89,6 +89,7 @@ h2 {
   font-size: var(--text-base);
 }
 
+.visually-hidden,
 .skip-link:not(:focus) {
   position: absolute;
   width: 1px;
@@ -119,6 +120,7 @@ h2 {
 
 .bar-inner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
   max-width: var(--content-max);
@@ -132,6 +134,32 @@ h2 {
 
 .bar-inner .button {
   margin-left: auto;
+}
+
+.pages {
+  display: flex;
+  flex-wrap: wrap;
+  order: 1;
+  flex-basis: 100%;
+}
+
+.pages a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--target);
+  padding: 0 var(--space-3);
+  border-bottom: var(--focus-width) solid transparent;
+  color: var(--color-text);
+  text-decoration: none;
+}
+
+.pages a:hover {
+  border-bottom-color: var(--color-border);
+}
+
+.pages a[aria-current="page"] {
+  border-bottom-color: var(--color-accent);
+  font-weight: var(--weight-bold);
 }
 
 .card {
@@ -451,6 +479,11 @@ h2 {
 @media (min-width: 48rem) {
   .card {
     padding: var(--space-6);
+  }
+
+  .pages {
+    order: 0;
+    flex-basis: auto;
   }
 
   .filters {
