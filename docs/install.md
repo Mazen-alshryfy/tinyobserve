@@ -429,7 +429,7 @@ The summary covers the whole trace, not only the spans that match:
 - The `next_cursor` has the form `<start_time>.<rowid>`, like the logs cursor. Pass it back unchanged to get the next page. It is `null` after the last page. A page can hold fewer traces than `limit`, or none, and still have a `next_cursor`: the page stops when it has read its share of the data, so keep following the cursor.
 - A span that is stored above the cursor between two pages can hide its trace from the later page, because tinyobserve then treats the trace as already shown.
 - There is no index on the span start time. Each page sorts a day file in memory, so a busy day is slower to search. Narrow the range or add filters to speed it up.
-- A single statement that runs longer than 10 seconds is stopped and the request fails with a 500 response.
+- A single database statement that runs longer than 10 seconds is stopped, and the request gets a 503 response with `Retry-After: 1`.
 - Get returns the earliest spans first. It returns at most 10000 spans, or about 2 MiB of stored span data, and then sets `truncated` to `true`. The `span_count` still holds the full count.
 
 #### Limits and errors

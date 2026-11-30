@@ -161,6 +161,7 @@ impl TraceStore for Fake {
             }
             Some("down") => Err(QueryError::StorageUnavailable),
             Some("broken") => Err(QueryError::ReadFailed("boom".into())),
+            Some("timeout") => Err(QueryError::TimedOut),
             _ => Ok(TracePage {
                 traces: vec![summary(0xaa)],
                 next: Some(Cursor {
@@ -180,6 +181,7 @@ impl TraceStore for Fake {
             }
             0xcc => Err(QueryError::StorageUnavailable),
             0xdd => Err(QueryError::ReadFailed("boom".into())),
+            0xee => Err(QueryError::TimedOut),
             _ => Ok(None),
         }
     }
@@ -1090,6 +1092,17 @@ fn slow_trace_requests_time_out_and_free_their_permits() {
             200,
             "{path}"
         );
+    }
+}
+
+#[test]
+fn a_storage_timeout_is_a_503_with_retry_after() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for (path, body) in [(TRACES, traces_body("timeout")), (TRACE, trace_body("ee"))] {
+        let response = post_to(path, addr, &[AUTH, JSON], &body);
+        assert_eq!(response.status, 503, "{path}");
+        assert_eq!(response.header("retry-after"), Some("1"));
+        assert_eq!(response.error(), "storage read timed out");
     }
 }
 

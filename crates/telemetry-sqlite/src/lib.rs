@@ -326,6 +326,11 @@ enum Read {
 fn query_error(err: Error) -> QueryError {
     match err {
         Error::Query(err) => err,
+        Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
+            if failure.code == rusqlite::ErrorCode::OperationInterrupted =>
+        {
+            QueryError::TimedOut
+        }
         err => QueryError::ReadFailed(err.to_string()),
     }
 }
@@ -339,7 +344,12 @@ pub struct SqliteLogStore {
 
 impl SqliteLogStore {
     pub fn start(data_dir: &Path) -> Result<Self, Error> {
+        Self::start_with(data_dir, STATEMENT_DEADLINE)
+    }
+
+    fn start_with(data_dir: &Path, statement_deadline: Duration) -> Result<Self, Error> {
         let mut store = SqliteStore::open(data_dir)?;
+        store.statement_deadline = statement_deadline;
         let reader = store.reader();
         let (reads, mut read_queue) = mpsc::channel::<Read>(READ_QUEUE_DEPTH);
         thread::Builder::new()
@@ -707,6 +717,7 @@ pub struct SqliteStore {
     root: PathBuf,
     // Held while files are opened, read or deleted, so a reader never sees a half-dropped day.
     files: Arc<Mutex<()>>,
+    statement_deadline: Duration,
     // ponytail: bounded by clearing the whole cache past MAX_CACHED_FILES, use an LRU if reopen cost shows up
     connections: HashMap<(Signal, String), Connection>,
 }
@@ -720,6 +731,7 @@ impl SqliteStore {
         Ok(Self {
             root,
             files: Arc::default(),
+            statement_deadline: STATEMENT_DEADLINE,
             connections: HashMap::new(),
         })
     }
@@ -728,6 +740,7 @@ impl SqliteStore {
         Self {
             root: self.root.clone(),
             files: Arc::clone(&self.files),
+            statement_deadline: self.statement_deadline,
             connections: HashMap::new(),
         }
     }
@@ -1082,7 +1095,11 @@ impl SqliteStore {
 
     /// Read-only connections to every traces day file, ascending. `None` when cancelled.
     // ponytail: one open file per retained day; reopen per use if retention grows past the fd limit
-    fn trace_days(&self, cancelled: &impl Fn() -> bool) -> Result<Option<Vec<Connection>>, Error> {
+    fn trace_days(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        deadline: &Deadline,
+    ) -> Result<Option<Vec<Connection>>, Error> {
         let dir = self.root.join(Signal::Traces.as_str());
         let mut conns = Vec::new();
         for (index, owned) in owned_days(&dir, u64::MAX)? {
@@ -1093,7 +1110,7 @@ impl SqliteStore {
                 return Ok(None);
             }
             let path = self.path(Signal::Traces, &day_name(index));
-            conns.push(open_read_only(&path, STATEMENT_DEADLINE)?);
+            conns.push(open_read_only(&path, deadline)?);
         }
         Ok(Some(conns))
     }
@@ -1121,11 +1138,11 @@ impl SqliteStore {
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<Trace>, Error> {
         let _guard = lock(&self.files);
-        let Some(conns) = self.trace_days(&cancelled)? else {
+        let mut work = Work::new(self.statement_deadline);
+        let Some(conns) = self.trace_days(&cancelled, &work.deadline)? else {
             return Ok(None);
         };
-        let Some(summary) = summarize(&conns, trace_id, &cancelled, &mut Examined::default())?
-        else {
+        let Some(summary) = summarize(&conns, trace_id, &cancelled, &mut work)? else {
             return Ok(None);
         };
         let mut spans = Vec::new();
@@ -1134,12 +1151,16 @@ impl SqliteStore {
             if cancelled() {
                 return Ok(None);
             }
+            work.deadline.arm();
             let mut select = conn.prepare(&format!(
                 "SELECT {SPAN_COLUMNS}, {SPAN_SIZE} FROM spans
                  WHERE trace_id = ?1 ORDER BY start_time, rowid"
             ))?;
             let mut rows = select.query(params![trace_id])?;
-            while let Some(row) = rows.next()? {
+            while let Some(row) = {
+                work.deadline.arm();
+                rows.next()?
+            } {
                 if cancelled() {
                     return Ok(None);
                 }
@@ -1503,7 +1524,7 @@ impl SqliteStore {
         last: u64,
         cursor: Cursor,
         cancelled: &impl Fn() -> bool,
-        examined: &mut Examined,
+        work: &mut Work,
     ) -> Result<Option<bool>, Error> {
         let (cursor_time, cursor_rowid) = (
             i64::try_from(cursor.time_unix_nano).unwrap_or(i64::MAX),
@@ -1518,7 +1539,8 @@ impl SqliteStore {
             if !path.exists() {
                 continue;
             }
-            let conn = open_read_only(&path, STATEMENT_DEADLINE)?;
+            let conn = open_read_only(&path, &work.deadline)?;
+            work.deadline.arm();
             let mut select = conn.prepare(
                 "SELECT start_time, end_time, name, resource_attributes,
                     length(CAST(name AS BLOB)) + length(resource_attributes) + length(trace_id)
@@ -1532,12 +1554,15 @@ impl SqliteStore {
                 cursor_time,
                 cursor_rowid
             ])?;
-            while let Some(row) = rows.next()? {
+            while let Some(row) = {
+                work.deadline.arm();
+                rows.next()?
+            } {
                 if cancelled() {
                     return Ok(None);
                 }
-                examined.rows += 1;
-                examined.bytes += usize::try_from(row.get::<_, i64>(4)?)?;
+                work.rows += 1;
+                work.bytes += usize::try_from(row.get::<_, i64>(4)?)?;
                 let resource = decode_attributes(&row.get::<_, Vec<u8>>(3)?)?;
                 if query.matches_span(
                     u64::try_from(row.get::<_, i64>(0)?)?,
@@ -1583,7 +1608,7 @@ impl SqliteStore {
         let mut traces = Vec::new();
         let mut last_returned = None;
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
-        let mut examined = Examined::default();
+        let mut work = Work::new(self.statement_deadline);
         for day_index in (query.start_unix_nano / NANOS_PER_DAY..=top / NANOS_PER_DAY).rev() {
             if cancelled() {
                 return Ok(empty);
@@ -1592,7 +1617,8 @@ impl SqliteStore {
             if !path.exists() {
                 continue;
             }
-            let conn = open_read_only(&path, STATEMENT_DEADLINE)?;
+            let conn = open_read_only(&path, &work.deadline)?;
+            work.deadline.arm();
             // ponytail: the per-day sort is not cancellable inside the statement and is only
             // bounded by one day file; the upgrade is a start_time index via a new ADR.
             let mut select = conn.prepare(
@@ -1609,7 +1635,10 @@ impl SqliteStore {
                 cursor_time,
                 cursor_rowid
             ])?;
-            while let Some(row) = rows.next()? {
+            while let Some(row) = {
+                work.deadline.arm();
+                rows.next()?
+            } {
                 if cancelled() {
                     return Ok(empty);
                 }
@@ -1618,8 +1647,8 @@ impl SqliteStore {
                     time_unix_nano: span_start,
                     sequence: u64::try_from(row.get::<_, i64>(1)?)?,
                 };
-                examined.rows += 1;
-                examined.bytes += usize::try_from(row.get::<_, i64>(6)?)?;
+                work.rows += 1;
+                work.bytes += usize::try_from(row.get::<_, i64>(6)?)?;
                 let resource = decode_attributes(&row.get::<_, Vec<u8>>(4)?)?;
                 let trace_id = row.get::<_, Vec<u8>>(5)?;
                 let candidate = query.matches_span(
@@ -1634,12 +1663,7 @@ impl SqliteStore {
                         None => false,
                         Some(cursor) => {
                             match self.handled_above(
-                                query,
-                                &trace_id,
-                                last,
-                                cursor,
-                                &cancelled,
-                                &mut examined,
+                                query, &trace_id, last, cursor, &cancelled, &mut work,
                             )? {
                                 Some(handled) => handled,
                                 None => return Ok(empty),
@@ -1647,11 +1671,10 @@ impl SqliteStore {
                         }
                     };
                     if !handled {
-                        let Some(conns) = self.trace_days(&cancelled)? else {
+                        let Some(conns) = self.trace_days(&cancelled, &work.deadline)? else {
                             return Ok(empty);
                         };
-                        let Some(summary) =
-                            summarize(&conns, &trace_id, &cancelled, &mut examined)?
+                        let Some(summary) = summarize(&conns, &trace_id, &cancelled, &mut work)?
                         else {
                             return Ok(empty);
                         };
@@ -1668,7 +1691,7 @@ impl SqliteStore {
                     }
                 }
                 // ponytail: one candidate may overshoot the budget by the size of its trace
-                if examined.rows >= budget.rows || examined.bytes >= budget.examined_bytes {
+                if work.rows >= budget.rows || work.bytes >= budget.examined_bytes {
                     return Ok(TracePage {
                         traces,
                         next: Some(here),
@@ -1958,21 +1981,54 @@ fn read_point(row: &rusqlite::Row<'_>) -> Result<Point, Error> {
     })
 }
 
-/// Opens a day file read-only. A statement still running at `deadline` is interrupted and
-/// fails with `rusqlite::ErrorCode::OperationInterrupted`.
-fn open_read_only(path: &Path, deadline: Duration) -> Result<Connection, Error> {
+/// The time window of the statement being run, shared by every connection of one read.
+/// Call `arm` before each statement and each row step.
+struct Deadline {
+    end: Arc<Mutex<Instant>>,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn new(limit: Duration) -> Self {
+        Self {
+            end: Arc::new(Mutex::new(Instant::now() + limit)),
+            limit,
+        }
+    }
+
+    fn arm(&self) {
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now() + self.limit;
+    }
+}
+
+/// Opens a day file read-only. A statement still running when its deadline passes is
+/// interrupted and fails with `rusqlite::ErrorCode::OperationInterrupted`.
+fn open_read_only(path: &Path, deadline: &Deadline) -> Result<Connection, Error> {
     let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(SEARCH_BUSY_TIMEOUT)?;
-    let end = Instant::now() + deadline;
-    conn.progress_handler(1000, Some(move || Instant::now() >= end))?;
+    let end = Arc::clone(&deadline.end);
+    conn.progress_handler(
+        1000,
+        Some(move || Instant::now() >= *end.lock().unwrap_or_else(PoisonError::into_inner)),
+    )?;
     Ok(conn)
 }
 
-/// Rows and stored bytes read so far by one search page.
-#[derive(Default)]
-struct Examined {
+/// Rows and stored bytes read so far by one read, and its statement deadline.
+struct Work {
     rows: usize,
     bytes: usize,
+    deadline: Deadline,
+}
+
+impl Work {
+    fn new(limit: Duration) -> Self {
+        Self {
+            rows: 0,
+            bytes: 0,
+            deadline: Deadline::new(limit),
+        }
+    }
 }
 
 /// Exact summary of a trace over every day file. `None` when it has no span or the read
@@ -1982,7 +2038,7 @@ fn summarize(
     conns: &[Connection],
     trace_id: &[u8],
     cancelled: &impl Fn() -> bool,
-    examined: &mut Examined,
+    work: &mut Work,
 ) -> Result<Option<TraceSummary>, Error> {
     let (mut span_count, mut error) = (0u64, false);
     let (mut first, mut last) = (i64::MAX, 0i64);
@@ -1993,6 +2049,7 @@ fn summarize(
         if cancelled() {
             return Ok(None);
         }
+        work.deadline.arm();
         let (count, min, max, failed) = conn.query_row(
             "SELECT count(*), min(start_time), max(end_time), ifnull(max(status_code = 2), 0)
              FROM spans WHERE trace_id = ?1",
@@ -2010,7 +2067,7 @@ fn summarize(
             continue;
         };
         span_count += u64::try_from(count)?;
-        examined.rows += usize::try_from(count)?;
+        work.rows += usize::try_from(count)?;
         first = first.min(min);
         last = last.max(max);
         error |= failed != 0;
@@ -2018,6 +2075,7 @@ fn summarize(
         if cancelled() {
             return Ok(None);
         }
+        work.deadline.arm();
         let found = conn.query_row(
             &format!(
                 "SELECT start_time, name, resource_attributes FROM spans
@@ -2034,8 +2092,8 @@ fn summarize(
         );
         match found {
             Ok((start, name, resource)) => {
-                examined.rows += 1;
-                examined.bytes += resource.len();
+                work.rows += 1;
+                work.bytes += resource.len();
                 if root.as_ref().is_none_or(|(best, _)| start < *best) {
                     let service = decode_attributes(&resource)?.into_iter().find_map(|kv| {
                         match (kv.key.as_str(), kv.value) {
@@ -2050,18 +2108,22 @@ fn summarize(
             Err(err) => return Err(err.into()),
         }
 
+        work.deadline.arm();
         let mut select = conn.prepare(&format!(
             "SELECT span_id, parent_span_id, {IS_ROOT} FROM spans WHERE trace_id = ?1"
         ))?;
         let mut rows = select.query(params![trace_id])?;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = {
+            work.deadline.arm();
+            rows.next()?
+        } {
             if cancelled() {
                 return Ok(None);
             }
             let id = row.get::<_, Vec<u8>>(0)?;
             let parent = row.get::<_, Vec<u8>>(1)?;
-            examined.rows += 1;
-            examined.bytes += id.len() + parent.len();
+            work.rows += 1;
+            work.bytes += id.len() + parent.len();
             ids.insert(id);
             if !row.get::<_, bool>(2)? {
                 parents.push(parent);
@@ -4204,7 +4266,7 @@ mod tests {
         let path = dir.join("traces").join(format!("{}.sqlite", day_name(0)));
         let sql = "SELECT count(*) FROM spans WHERE name LIKE '%zzz%'";
 
-        let late = open_read_only(&path, Duration::ZERO).unwrap();
+        let late = open_read_only(&path, &Deadline::new(Duration::ZERO)).unwrap();
         let err = late.query_row(sql, [], |row| row.get::<_, i64>(0));
         assert!(matches!(
             err,
@@ -4212,7 +4274,7 @@ mod tests {
                 if failure.code == rusqlite::ErrorCode::OperationInterrupted
         ));
 
-        let ok = open_read_only(&path, Duration::from_secs(60)).unwrap();
+        let ok = open_read_only(&path, &Deadline::new(Duration::from_secs(60))).unwrap();
         assert_eq!(
             ok.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
             0
@@ -4549,12 +4611,33 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_statement_is_a_read_failure() {
+    fn interrupted_statement_is_a_timeout() {
         let err = Error::Sqlite(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
             None,
         ));
-        assert!(matches!(query_error(err), QueryError::ReadFailed(_)));
+        assert!(matches!(query_error(err), QueryError::TimedOut));
+    }
+
+    #[test]
+    fn an_interrupted_trace_read_times_out_and_the_reader_survives() {
+        let r = attrs("svc");
+        let dir = temp_dir("trace_reader_timeout");
+        let store = SqliteLogStore::start_with(&dir, Duration::ZERO).unwrap();
+        let big = (0..3000).map(|n| node(1, 0, n, n + 1, &r));
+        let small = tspan(2, 1, 10, 11, 0, &r);
+        write_spans(&store, big.chain([small]).collect());
+        let big_trace = block_on(telemetry::TraceStore::trace(&store, vec![1; 16]));
+        assert!(matches!(big_trace, Err(QueryError::TimedOut)));
+        let search = block_on(telemetry::TraceStore::search_traces(
+            &store,
+            tquery(0, 100_000),
+            10,
+            None,
+        ));
+        assert!(matches!(search, Err(QueryError::TimedOut)));
+        let small_trace = block_on(telemetry::TraceStore::trace(&store, vec![2; 16]));
+        assert_eq!(small_trace.unwrap().unwrap().spans.len(), 1);
     }
 
     #[test]
