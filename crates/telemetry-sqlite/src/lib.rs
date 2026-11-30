@@ -751,9 +751,9 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         let start = i64::try_from(range.start).unwrap_or(i64::MAX);
-        let end = i64::try_from(range.end).unwrap_or(i64::MAX);
+        let last = i64::try_from(range.end - 1).unwrap_or(i64::MAX);
         let mut out = Vec::new();
-        for day_index in range.start / NANOS_PER_DAY..=(range.end - 1) / NANOS_PER_DAY {
+        for day_index in range.start / NANOS_PER_DAY..=last as u64 / NANOS_PER_DAY {
             let path = self.path(Signal::Metrics, &day_name(day_index));
             if !path.exists() {
                 continue;
@@ -763,9 +763,9 @@ impl SqliteStore {
                 "SELECT s.name, s.unit, s.kind, s.monotonic, s.temporality, s.resource_attributes,
                     s.attributes, p.start_time, p.time, p.flags, p.value
                  FROM points p JOIN series s ON s.id = p.series
-                 WHERE p.time >= ?1 AND p.time < ?2 ORDER BY p.time, p.rowid",
+                 WHERE p.time >= ?1 AND p.time <= ?2 ORDER BY p.time, p.rowid",
             )?;
-            let mut rows = select.query(params![start, end])?;
+            let mut rows = select.query(params![start, last])?;
             while let Some(row) = rows.next()? {
                 out.push(read_point(row)?);
             }
@@ -2774,5 +2774,21 @@ mod tests {
             reader.scan_metrics(0..100).unwrap(),
             [gauge("m", 10, &resource)]
         );
+    }
+
+    #[test]
+    fn metric_scan_end_is_exclusive_up_to_i64_max() {
+        let dir = temp_dir("metric_scan_bounds");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        let max = i64::MAX as u64;
+        write_points(
+            &store,
+            vec![gauge("m", 10, &resource), gauge("m", max, &resource)],
+        );
+        let reader = SqliteStore::open(&dir).unwrap();
+        assert_eq!(reader.scan_metrics(0..max + 1).unwrap().len(), 2);
+        assert!(reader.scan_metrics(0..10).unwrap().is_empty());
+        assert_eq!(reader.scan_metrics(0..11).unwrap().len(), 1);
     }
 }
