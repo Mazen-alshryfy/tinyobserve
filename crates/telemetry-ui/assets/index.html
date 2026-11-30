@@ -37,7 +37,7 @@
 <main class="page">
 <h1 id="logs-title" class="visually-hidden" tabindex="-1">Logs</h1>
 <form id="search-form" class="filters" novalidate>
-<div class="field field-range">
+<div class="field field-range" id="range-field">
 <label for="range">Time range</label>
 <select id="range" name="range" aria-describedby="range-hint">
 <option value="15m">Last 15 minutes</option>
@@ -121,6 +121,7 @@
 </div>
 
 <div id="metrics-view" hidden>
+<a class="skip-link" href="#metrics-status">Skip to results</a>
 <header class="bar"><div class="bar-inner">
 <span class="brand">tinyobserve</span>
 <nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a></nav>
@@ -128,7 +129,54 @@
 </div></header>
 <main class="page">
 <h1 id="metrics-title" class="visually-hidden" tabindex="-1">Metrics</h1>
-<p class="status" id="metrics-status" role="status"></p>
+<form id="metrics-form" class="filters" novalidate>
+<div class="field field-name">
+<label for="name">Metric</label>
+<input type="text" id="name" name="name" list="metric-names" autocomplete="off" autocapitalize="off" spellcheck="false">
+<datalist id="metric-names"></datalist>
+<p class="hint" id="name-hint" hidden></p>
+<p class="field-error" id="name-error" hidden></p>
+</div>
+<div class="field field-agg">
+<label for="agg">Aggregation</label>
+<select id="agg" name="agg"></select>
+<p class="field-error" id="agg-error" hidden></p>
+</div>
+<div class="field field-step">
+<label for="step">Step</label>
+<select id="step" name="step">
+<option value="0">Auto</option>
+<option value="10">10 seconds</option>
+<option value="30">30 seconds</option>
+<option value="60">1 minute</option>
+<option value="300">5 minutes</option>
+<option value="900">15 minutes</option>
+<option value="3600">1 hour</option>
+<option value="21600">6 hours</option>
+<option value="86400">1 day</option>
+</select>
+<p class="hint" id="step-hint" hidden></p>
+<p class="field-error" id="step-error" hidden></p>
+</div>
+<div class="field field-by">
+<label for="by">Group by</label>
+<input type="text" id="by" name="by" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="by-hint">
+<p class="hint" id="by-hint">Attribute keys separated by commas, for example http.route, service.name. The chart draws one line per combination of values.</p>
+<p class="field-error" id="by-error" hidden></p>
+</div>
+<button type="submit" class="button-primary" id="show-button">Show chart</button>
+</form>
+
+<p class="status" id="metrics-status" role="status" tabindex="-1"></p>
+<div class="notice" id="metrics-notice" hidden>
+<h2 id="notice-heading"></h2>
+<p id="notice-text"></p>
+</div>
+<div class="error-panel" id="metrics-error" role="alert" hidden>
+<h2 id="metrics-error-heading" tabindex="-1">Can't load the chart</h2>
+<p id="metrics-error-text"></p>
+<button type="button" class="button" id="metrics-retry">Try again</button>
+</div>
 </main>
 </div>
 

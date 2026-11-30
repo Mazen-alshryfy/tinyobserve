@@ -260,8 +260,13 @@ h2 {
 .field-service { order: 3; }
 .field-severity { order: 4; }
 .field-text { order: 5; }
+.field-name,
+.field-agg,
+.field-step,
+.field-by { order: 3; }
 .more-filters { order: 6; }
-#search-button {
+#search-button,
+#show-button {
   order: 7;
   width: 100%;
 }
@@ -495,8 +500,13 @@ h2 {
   .field-range,
   .field-service,
   .field-severity,
-  .field-text { order: 1; }
-  #search-button { order: 2; }
+  .field-text,
+  .field-name,
+  .field-agg,
+  .field-step,
+  .field-by { order: 1; }
+  #search-button,
+  #show-button { order: 2; }
   .custom-range { order: 3; }
   .more-filters { order: 4; }
 
@@ -509,8 +519,18 @@ h2 {
     flex: 0 0 10rem;
   }
 
-  .field-text {
+  .field-text,
+  .field-name {
     flex: 1 1 16rem;
+  }
+
+  .field-agg,
+  .field-step {
+    flex: 0 0 10rem;
+  }
+
+  .field-by {
+    flex: 1 1 12rem;
   }
 
   .custom-range {
