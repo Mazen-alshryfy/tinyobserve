@@ -1,0 +1,416 @@
+# Metrics page
+
+Design spec for story #15, "Chart a metric in the web page". It uses the tokens, components and rules in `README.md` and reuses the sign-in, header, filter form, status line, notice and error panel of `logs-page.md`. Anything not said here works as on the logs page.
+
+## Job
+
+When a service in my homelab looks slow or busy, I want to chart one of its metrics over the same time range I was reading logs for, so I can see when it changed and for which route, host or service.
+
+## What the API gives us
+
+- `POST /api/metrics/query`: `name`, `start_unix_nano`, `end_unix_nano`, `step_nanos`, `aggregation` (`sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95`, `p99`), optional `attributes` (exact match on point or resource attributes) and `by` (attribute keys). The answer is `timestamps_unix_nano` (step starts, decimal strings) and `groups` (`labels`, `values` with `null` for a step without data). Groups with no value at all are left out.
+- Limits, all `400` with `{"error"}`: range over 31 days, more than 1000 steps, more than 100 groups, more than 10000 series, memory, points read. A kind mismatch is also `400`: `rate needs a sum metric`, `p50, p95 and p99 need a histogram metric`, `histograms support only p50, p95 and p99`.
+- `503` with `Retry-After: 1` and `query timed out`, `too many requests in flight` or `storage is not available`. `500` with `search failed`. `401` when signed out.
+- `rate` does not prorate: an increase counts in the step of the later point, so a step shorter than the collection interval gives `null` steps next to high ones.
+- `POST /api/metrics/names`: range in, `{"names": [...], "truncated": bool}` out, at most 1000, day-file granularity.
+
+### `/names` must be extended with kind and unit
+
+The page needs the metric kind to offer only the aggregations that work, and the unit to label the axis. `/names` returns names only today, but the `series` table already stores `unit`, `kind` and `monotonic` for every series (`METRICS_SCHEMA` in `telemetry-sqlite`). The change is a wider `SELECT DISTINCT` in `metric_names` and a new response shape:
+
+```json
+{
+  "metrics": [
+    {"name": "http.server.request.duration", "kind": "histogram", "unit": "s"},
+    {"name": "process.cpu.time", "kind": "counter", "unit": "s"}
+  ],
+  "truncated": false
+}
+```
+
+- `kind` is `gauge`, `counter` (monotonic Sum), `updowncounter` (Sum that is not monotonic) or `histogram`. Temporality is not exposed: the page does not need it.
+- One entry per distinct (name, kind, unit), sorted by name. A name stored with two kinds or units appears twice. The 1000 cap counts entries.
+- This replaces `names`. The only consumers are this page and `docs/install.md`, both changed in this story. See open decision 1.
+
+## Flow
+
+1. The operator follows the "Metrics" link in the header, or opens `/metrics` directly. Signed out, they see the sign-in view and land on the metrics view after signing in.
+2. The page reads the URL. The time range comes from the same `range`, `from` and `to` parameters as the logs page, so the range carries over.
+3. The page loads metric names for the range into the Metric suggestions.
+4. Decision: the URL has a `name`. Yes: the chart runs at once (step 6). No: the "Pick a metric" notice shows and the operator fills the form.
+5. The operator types or picks a metric. The aggregation list narrows to what that kind supports and preselects its default. They may set Step, Group by and attribute filters, then select "Show chart".
+6. The page checks the form, sends the query, and draws the chart, the legend and the status line. The URL is updated.
+7. Exits:
+   - Success: lines drawn, status gives the line and step count.
+   - Partial: more than 8 groups (8 drawn, the rest in the legend, off), or names truncated, or some steps `null` (gaps).
+   - Empty: no group has data in the range.
+   - Blocked: a field error (client check, or a `400` mapped to a field), an error panel (`400` not mapped, `503` after one retry, `500`, network), or the sign-in view (`401`).
+8. The "Logs" link in the header goes back to the logs page with the same time range.
+
+## Navigation and the shared time range
+
+- The metrics page lives at `/metrics`, served with the same `index.html` as `/`. The script picks the view from `location.pathname`. A path keeps bookmarks readable and needs one more entry in the asset allowlist.
+- The header gets a `<nav aria-label="Pages">` with two plain links, "Logs" (`/`) and "Metrics" (`/metrics`). Following one is a normal page load, so Back, Forward, reload and "open in new tab" work with no history code.
+- The time range is carried in the URL query string, with the parameter names the logs page already writes: `range` (`15m`, `1h`, `6h`, `24h`, `7d`, `31d`, `custom`), and `from` and `to` for custom. Each page keeps the `href` of the other page's link set to `<path>?range=…[&from=…&to=…]`, refreshed when the time range fields change and on load.
+- Why the URL and not `sessionStorage` or the hash: the logs page already restores its range from the query string, so no new mechanism is needed. A URL also survives reload, bookmarks and new tabs, and it shows the operator what is shared. `sessionStorage` is per tab and invisible, and the hash is free but would be a second format next to the query string.
+- Only the time range is shared. The other filters of a page are not carried, so going Logs to Metrics to Logs keeps the range but resets the logs filters to their defaults. See open decision 3.
+- A relative range stays relative: `range=1h` is "the last hour" at the moment the other page runs its query.
+
+## Layout
+
+### Header (both pages)
+
+```
+wide:   | tinyobserve   Logs   Metrics                          [Sign out] |
+narrow: | tinyobserve                [Sign out] |
+        | Logs   Metrics                        |
+```
+
+- Brand, then the nav, then Sign out pushed right. In the narrow layout the nav wraps to its own row (`flex-wrap: wrap`, nav `order: 1; flex-basis: 100%`), because brand, two links and Sign out do not fit in 320 px.
+- Nav links: `min-height: var(--target)`, inline-flex, padding `0 var(--space-3)`, `--color-text`, no underline. The current page link has `aria-current="page"`, `--weight-bold` and a 2 px bottom border in `--color-accent`. Weight and the border are the non-colour cue. Hover adds the same bottom border in `--color-border`.
+- The visible page name now comes from the current nav link, so each view's `<h1>` ("Logs", "Metrics") moves to the top of `<main>` with `.visually-hidden`. It keeps `tabindex="-1"` for focus after sign-in. This changes the logs page header too.
+
+### Metrics view, wide (48rem and up)
+
+```
++---------------------------------------------------------------------------+
+| tinyobserve   Logs   Metrics                                  [Sign out]  |
++---------------------------------------------------------------------------+
+| Time range     Metric                        Aggregation   Step           |
+| [Last 1 hour v][http.server.request.duration][p95       v][Auto (1 min) v]|
+| Group by                                                                  |
+| [http.route                ]                                [Show chart]  |
+| > More filters                                                            |
+|                                                                           |
+| 4 lines, 60 steps of 1 minute. Times are in Europe/Paris.     status line |
+|                                                                           |
+| s                                                                         |
+| 1.2 |        ___/\                                                        |
+| 0.8 |   ____/     \______         ___                                     |  chart
+| 0.4 |__/                 \____   /   \_____                               |
+|   0 +-------------------------------------------------------------        |
+|      13:10    13:20    13:30    13:40    13:50    14:00                   |
+|                                                                           |
+| At 13:42                                                    readout line  |
+| [x] ---- http.route=/api/orders                    1.18 s                 |  legend
+| [x] - -  http.route=/api/users                     0.42 s                 |
+| [x] .... http.route=/health                        no value               |
+| [x] ---- http.route=/metrics                       0.01 s                 |
+|                                                                           |
+| > Show data as a table                                                    |
++---------------------------------------------------------------------------+
+```
+
+- Form: same flex-wrap row as the logs filters, gap `--space-4`, fields aligned on their bottom edge. Widths: Time range `12rem`, Metric `flex: 1 1 16rem`, Aggregation `10rem`, Step `10rem`, Group by `flex: 1 1 12rem`. Show chart is the primary button at the end of the row. Custom From and To get their own full row under it, as on the logs page. More filters is a `<details>` on the last row.
+- On tablet widths (48rem to about 70rem) the row wraps into two or three lines. That is expected; field order stays the same.
+- Chart: full main-column width, height `--chart-height`. No border, `--color-bg` behind the plot.
+- Readout line: `--text-small`, `--color-text-muted`, above the legend. "At 13:42" while the cursor is on the chart, "Latest values" otherwise.
+- Legend: a `<ul>` with one `<li>` per drawn line. Each item is a label holding a checkbox, a 24 px wide line sample (the series colour and dash), the group name in `--font-mono` `--text-small`, and the value right-aligned. Item `min-height: var(--target)`, gap `--space-2`.
+- When more than 8 groups came back, a `<details>` under the legend, styled like More filters, holds the other groups as the same kind of item, unchecked, with no colour sample until checked.
+- "Show data as a table" is a `<details>` after the legend.
+
+### Metrics view, narrow (below 48rem)
+
+```
++------------------------------+
+| tinyobserve       [Sign out] |
+| Logs   Metrics               |
++------------------------------+
+| Time range                   |
+| [Last 1 hour             v]  |
+| Metric                       |
+| [http.server.request.dur…  ] |
+| Aggregation                  |
+| [p95                     v]  |
+| Step                         |
+| [Auto (1 minute)         v]  |
+| Group by                     |
+| [http.route               ]  |
+| > More filters               |
+| [        Show chart        ] |
+|                              |
+| 4 lines, 60 steps of 1 min…  |
+| s                            |
+| 1.2|     /\                  |
+| 0.6|  __/  \___   _          |  chart, --chart-height
+|   0+-----------------------  |
+|    13:15   13:30   13:45     |
+| Latest values                |
+| [x] ---- /api/orders         |
+|          1.18 s              |
+| [x] - -  /api/users          |
+|          0.42 s              |
+| > Show data as a table       |
++------------------------------+
+```
+
+- Fields stack full width, gap `--space-3`. Show chart is full width at the end, as Search is on logs.
+- The chart is full width and `--chart-height` tall (15rem in narrow, 20rem in wide). uPlot picks fewer ticks when space is short. A `ResizeObserver` on the chart box calls `setSize` so rotation and zoom redraw.
+- Legend items wrap: line sample and group name on line 1, value on line 2, indented under the name. Group names wrap with `overflow-wrap: anywhere`.
+- The data table sits in a scroll box (`overflow-x: auto`) so a wide table scrolls inside itself and the page never scrolls sideways. Data tables are allowed to scroll in two directions under WCAG 1.4.10.
+- At 200% zoom on desktop the narrow layout applies, as on the logs page.
+
+## Fields
+
+| Field | Control | Maps to | Notes |
+|---|---|---|---|
+| Time range | Same `<select>` as logs: Last 15 minutes, Last 1 hour (default), Last 6 hours, Last 24 hours, Last 7 days, Last 31 days, Custom | `start_unix_nano`, `end_unix_nano` | Shared through the URL. Custom shows From and To, same checks as logs. |
+| Metric | `<input type="text" list="metric-names" autocomplete="off" spellcheck="false">` with a `<datalist>` | `name` | Required. Suggestions from `/names` for the current range, reloaded when the range changes. A typed name that is not in the list is allowed, because the list can be truncated. Trimmed. |
+| Aggregation | `<select>` | `aggregation` | Options depend on the kind, see below. When the metric changes and the current choice is not valid for the new kind, it resets to that kind's default. |
+| Step | `<select>`: Auto (default, label shows the value it picked), 10 seconds, 30 seconds, 1 minute, 5 minutes, 15 minutes, 1 hour, 6 hours, 1 day | `step_nanos` | See "Step". |
+| Group by | `<input type="text" autocomplete="off" spellcheck="false">` | `by` | Comma-separated attribute keys, trimmed, empty items dropped. Empty sends nothing (one line). No suggestions: no endpoint lists attribute keys. |
+| Attributes (in More filters) | Same textarea and parser as logs (`parseAttrs`) | `attributes` | Same hint, plus the example `service.name=api`, because a service filter is an attribute filter here. |
+
+There is no separate Service field: `attributes` matches resource attributes, so `service.name=api` covers it with one control less.
+
+### Aggregations by kind
+
+| Kind | Offered, in order (default first) |
+|---|---|
+| `gauge` | Average, Min, Max, Last value, Sum |
+| `counter` | Rate per second, Last value |
+| `updowncounter` | Last value, Average, Min, Max, Sum, Rate per second |
+| `histogram` | p95, p50 (median), p99 |
+| unknown (typed name not in the list, or one name with several kinds) | all nine, default Average |
+
+Option values are the API names (`avg`, `min`, `max`, `last`, `sum`, `rate`, `p50`, `p95`, `p99`).
+
+### Step
+
+- Auto picks the smallest step from this ladder that is at least `max(60 s, range / 200)`: 1 m, 2 m, 5 m, 10 m, 15 m, 30 m, 1 h, 2 h, 3 h, 6 h, 12 h, 1 d. Examples: 15 minutes and 1 hour give 1 minute, 6 hours gives 2 minutes, 24 hours gives 10 minutes, 7 days gives 1 hour, 31 days gives 6 hours. That is 15 to 180 points, far under the 1000-step limit.
+- The 60 s floor exists because `rate` needs a step at least as long as the collection interval. OpenTelemetry SDKs export every 60 s by default. An operator with a faster interval can pick 10 or 30 seconds by hand.
+- The Auto option label updates with the range: "Auto (1 minute)".
+- Alignment: the start is rounded down to a multiple of the step, so ticks fall on round times. For the 31-day preset (and any custom range where rounding down would pass 31 days) it is rounded up instead. The end stays at "now" or the custom To, so the last step can be partial.
+- In the readout and the table, the last step is marked "(in progress)" when its full width reaches past the end of the range, because a partial step can read low, especially for `rate`.
+
+## Chart
+
+### Library: uPlot 1.6.32, MIT
+
+- Package `uplot` 1.6.32 (latest release), MIT licence, copyright Leon Sorokin. Vendor `dist/uPlot.iife.min.js` as `crates/telemetry-ui/assets/uplot.js`, served at `/uplot.js`, loaded by `<script src="/uplot.js" defer>` before `app.js`.
+- Size measured from the npm tarball: 51,081 bytes minified, 22,021 bytes gzip. Its CSS file (1,857 bytes) is not shipped: about 10 of its rules are needed (positioning of `.u-wrap`, `.u-over`, `.u-under`, `.u-axis`, canvas, cursor lines, `.u-off`), and they go into `app.css` with tokens instead of raw colours.
+- Why uPlot: it draws time series on canvas, keeps `null` as a gap by default, has a cursor with per-series values, handles thousands of points, has no dependencies, and is the smallest maintained library that does this. The bundle uses no HTML parsing sink (`innerHTML`, `eval` and the rest of the `script_uses_no_html_parsing_sink` list are absent) and only sets styles through the CSSOM, which the asset CSP allows.
+- Two existing tests must be adapted:
+  - `assets_reference_no_external_host`: the file's first line is the banner `/*! https://github.com/leeoniya/uPlot (v1.6.32) */`, the only `https:` in the bundle. Replace that line with a comment holding "uPlot 1.6.32" and the MIT copyright and permission notice (the licence requires it in copies). Keep the rest byte for byte.
+  - `assets_stay_within_budget` (under 40 KB today): keep it for the project's own files, raised to fit this story (target under 48 KB), and add a separate size check on `uplot.js` (under 56 KB) so an accidental swap is caught.
+- Whole UI after the story: about 32 KB of own assets plus about 8 to 10 KB for this page, plus 51 KB of uPlot. Assets are served uncompressed with `Cache-Control: no-cache`, so a page load fetches about 95 KB. That is acceptable over loopback, an SSH tunnel or a LAN.
+- Alternative considered: a hand-written SVG chart in `app.js`, about 6 to 10 KB. It would need its own time ticks, number ticks, cursor, resize and gap handling, which is the code uPlot already tests. Rejected for this story; reconsider only if the budget becomes a hard limit. See open decision 2.
+
+### Configuration
+
+- Time axis in local time (uPlot default), timestamps converted from nanosecond strings to seconds. Y axis title is the unit (see "Units"), drawn at the top left.
+- Y range: from 0 when every value is 0 or more, otherwise uPlot's auto range. This avoids small changes looking large.
+- uPlot's own legend is off (`legend: { show: false }`); the page draws its own HTML legend. Drag to zoom is off (`cursor.drag.x: false`); the time range field is the one way to change the range.
+- Lines 2 CSS px wide (`--chart-line`). Points are hidden except for a value whose neighbours on both sides are `null` or missing: it gets a 5 px dot, otherwise it would not show at all.
+- Gaps: `null` steps break the line (`spanGaps: false`, the default). Nothing is interpolated or drawn as 0.
+- Canvas colours and fonts cannot read CSS custom properties, so the script reads the computed values of the tokens below when it builds the chart and rebuilds the chart when `(prefers-color-scheme: dark)` changes. Axis text uses `--text-small` in px and `--font-sans`.
+
+### Units
+
+- `unit` from `/names`. Empty or `1` shows no unit. A curly-brace annotation like `{requests}` shows as `requests`. Anything else shows as is (`s`, `ms`, `By`).
+- With `rate`, `/s` is appended: `requests/s`, `By/s`, or `per second` when there is no unit.
+- Values in the legend, readout and table: 3 significant digits, with `k`, `M`, `G` above 10,000, then the unit: `1.18 s`, `12.4 k requests/s`.
+
+### Groups, colours and the 8-line cap
+
+- Group name: the labels joined as `key=value` with ", ", keys in API order (sorted). A `null` label shows as `key=(none)`. A non-string label shows as its JSON. Without `by`, the one group is named after the metric.
+- Groups are sorted by their highest value, descending, ties in API order. The first 8 are drawn and checked in the legend. The rest go in the "N more lines" list, unchecked.
+- Each drawn line takes a free slot 1 to 8. A slot gives a colour and a dash pattern, so neighbours differ by more than colour:
+
+| Slot | Token | Light | Dark | Dash |
+|---|---|---|---|---|
+| 1 | `--color-series-1` | `#0b57d0` | `#8ab4f8` | solid |
+| 2 | `--color-series-2` | `#b45309` | `#f0b45a` | dashed `[8, 4]` |
+| 3 | `--color-series-3` | `#0f766e` | `#2dd4bf` | dotted `[2, 4]` |
+| 4 | `--color-series-4` | `#a21caf` | `#f0abfc` | solid |
+| 5 | `--color-series-5` | `#6d28d9` | `#c4b5fd` | dashed |
+| 6 | `--color-series-6` | `#4d7c0f` | `#a3e635` | dotted |
+| 7 | `--color-series-7` | `#b91c1c` | `#ff8a80` | solid |
+| 8 | `--color-series-8` | `#57534e` | `#d6d3d1` | dashed |
+
+Measured contrast against `--color-bg` / `--color-surface`:
+
+| Slot | Light | Dark |
+|---|---|---|
+| 1 | 6.4 / 5.8 | 8.7 / 7.7 |
+| 2 | 5.0 / 4.6 | 10.0 / 8.8 |
+| 3 | 5.5 / 5.0 | 9.9 / 8.8 |
+| 4 | 6.3 / 5.7 | 10.5 / 9.3 |
+| 5 | 7.1 / 6.5 | 10.0 / 8.8 |
+| 6 | 5.0 / 4.5 | 12.2 / 10.8 |
+| 7 | 6.5 / 5.9 | 8.1 / 7.1 |
+| 8 | 7.6 / 6.9 | 12.4 / 11.0 |
+
+Every colour passes 3:1 for graphics and 4.5:1 for text, so the legend can print the value in the series colour if wanted. Red is slot 7 so it rarely shows and is not read as "error".
+
+- Checking a group in the "more" list when 8 are already drawn does not check it. The status line says "Up to 8 lines at once. Uncheck one first." The checkbox is never disabled (README: avoid disabled controls).
+- Unchecking frees the slot. The next checked group takes the lowest free slot.
+- Non-colour cues: the dash pattern, the group name in the legend next to its value, the readout, and the data table. Colour is never the only way to tell lines apart.
+
+### Hover and the readout
+
+- Moving a pointer over the chart (or tapping it on touch) moves uPlot's cursor to the nearest step. A vertical line in `--color-border` marks it, and a dot in the series colour marks each drawn value.
+- The readout line says "At 13:42" (date added when the range spans more than one day: "At 11-28 13:42"), and each legend item shows its value at that step, or "no value" for a `null`.
+- When the pointer leaves, the readout says "Latest values" and each legend item shows its last non-null value.
+- There is no floating tooltip: it would cover the lines on a phone, and the legend already holds one value per line.
+- The readout and legend values are not live regions, so hovering does not flood a screen reader.
+
+### Data table
+
+- `<details class="data-table">` with summary "Show data as a table". The table is built when the details opens and rebuilt on each new result while it is open.
+- `<table>` with `<caption>` (same text as the chart's accessible name), a "Time" column (`<th scope="row">`, local time, "(in progress)" on a partial last step), then one column per drawn line (`<th scope="col">` with the group name). At most 8 value columns and 1000 rows.
+- A `null` cell shows "no value" in `--color-text-muted`.
+- Cells in `--font-mono` `--text-small`, numbers right-aligned. The scroll box is `role="region"`, `aria-label="Data table"`, `tabindex="0"` so keyboard users can scroll it.
+
+## Tokens
+
+New tokens, added to `README.md` before use:
+
+| Token | Light | Dark | Use |
+|---|---|---|---|
+| `--color-series-1` to `--color-series-8` | see table above | see table above | Chart lines, legend line samples |
+| `--color-grid` | `#d9dce1` | `#30343c` | Chart grid lines (decorative, 1.4:1 and 1.5:1 on bg, exempt from contrast) |
+| `--chart-height` | `15rem`, `20rem` from `48rem` up | same | Plot height |
+| `--chart-line` | `2px` | same | Line width |
+
+Existing tokens used: `--color-bg` (plot background), `--color-text-muted` (axis labels, readout, "no value"), `--color-border` (axis lines, cursor line, table row lines), `--color-accent` (current nav link border, focus), `--font-mono`, `--font-sans`, `--text-small`, `--space-1` to `--space-5`, `--radius`, `--target`.
+
+## States
+
+| State | What the user sees | Status line | Focus |
+|---|---|---|---|
+| Signed out | Sign-in view, then the metrics view after sign-in | none | token input, then the `<h1>` |
+| No metric picked (first visit, no `name` in URL) | Notice: "Pick a metric" / "Choose a metric and select Show chart." No chart, legend or table. | empty | unchanged |
+| No metric stored in the range (`/names` returned none) | The same notice with the text "No metrics were stored in this time range. Check that the collector sends metrics, or pick a wider range." | empty | unchanged |
+| Names truncated | Hint under Metric: "Showing the first 1,000 names. Type the full name if yours is missing." | | |
+| Names failed (any error) | Hint under Metric: "Suggestions are not available right now. You can still type a metric name." No panel: the chart still works. `401` goes to sign-in. | | |
+| Loading | Previous chart, legend and table stay, at `opacity: 0.6`, region `aria-busy="true"`. Show chart stays enabled; a second submit aborts the first request, as on logs. | "Loading chart…" | unchanged |
+| Success | Chart, readout "Latest values", legend, table toggle | "4 lines, 60 steps of 1 minute. Times are in Europe/Paris." (1 line: "1 line, …") | unchanged |
+| Partial: more than 8 groups | 8 lines, the rest in "15 more lines" | "Showing 8 of 23 lines, 60 steps of 1 minute. Times are in Europe/Paris." | unchanged |
+| Partial: gaps | Lines break at `null` steps, isolated values as dots, "no value" in legend and table | as success | |
+| No data in range (`groups` empty) | Notice "No data" / "Nothing recorded for http.server.request.duration between 13:05 and 14:05 today. Try a wider time range or remove a filter." Chart, legend and table removed. Range text built as on the logs page. | "No data found." | unchanged |
+| Client check failed | Field error under the field, `aria-invalid`, no request | unchanged | first invalid field |
+| `400` mapped to a field | Field error, see "Error copy" | "The chart did not load." | that field |
+| `400` other, `500`, network | Error panel with heading "Can't load the chart", the sentence, and "Try again". Chart, legend and table removed. | "The chart did not load." | panel heading |
+| `503` | Retried once after `Retry-After` (at most 5 s, the logs `post` helper). If it fails again, the error panel with the busy sentence. | "Loading chart…" during the retry | panel heading |
+| `401` | Sign-in view with "Your session has ended. Enter the token again." | | token input |
+
+Focus and disabled: every control has the README focus outline. Nothing is disabled. Legend checkboxes use the native checkbox with `accent-color: var(--color-accent)`.
+
+## Error copy
+
+Client checks:
+
+| Check | Field | Message |
+|---|---|---|
+| Metric empty | Metric | "Error: Enter a metric name." |
+| Range checks | From, To | Same messages as logs |
+| Step gives more than 1000 steps for the range | Step | "Error: This step gives more than 1,000 points for this range. Pick a larger step." |
+| Attribute line without `=` | Attributes | Same message as logs |
+
+Server `400` messages mapped to a field (match by substring of `error`):
+
+| `error` contains | Field | Message |
+|---|---|---|
+| `needs a sum metric`, `need a histogram metric`, `support only p50` | Aggregation | "Error: This metric can't use this aggregation (server said: {error}). Pick another one." |
+| `too many steps` | Step | "Error: Too many points. Pick a larger step." |
+| `too many groups` | Group by | "Error: More than 100 groups. Remove a key or add an attribute filter." |
+
+Any other `400`: panel, "The server refused the query: {error}." The server texts for series, memory and points already say what to narrow.
+
+`503`: `query timed out` gives "The query took too long. Try a shorter time range, a larger step or a filter." `too many requests in flight` and `storage is not available` reuse the logs sentences. `500` and unknown: "The server could not run the query. Check the tinyobserve logs, then try again." Network: the logs `NETWORK_ERROR` sentence.
+
+## URL state
+
+After each successful chart, `history.replaceState` writes `range`, `from`, `to` (shared with logs), `name`, `agg`, `step` (only when not Auto, in seconds), `by` (the comma-separated text), and one `attr` per attribute line. Unknown or invalid values fall back to the defaults without an error, as on logs. The nav links are refreshed at the same time.
+
+## Accessibility
+
+- Focus order: Skip to results, Logs, Metrics, Sign out, Time range, (From, To), Metric, Aggregation, Step, Group by, More filters, (Attributes), Show chart, each legend checkbox, the "more lines" summary and its checkboxes, "Show data as a table", the table scroll box. "Skip to results" moves focus to the status line.
+- `<h1>` "Metrics" (visually hidden), document title "Metrics · tinyobserve". Logs keeps "Logs · tinyobserve".
+- The chart box is `role="img"` with an `aria-label` that summarises it: "Chart of http.server.request.duration, p95, by http.route, last 1 hour, 4 lines. Values are in the data table below." The canvases inside are `aria-hidden="true"`. The pointer cursor is a visual extra; the keyboard and screen-reader path to the values is the legend (latest value per line) and the data table.
+- Legend checkboxes: the label is the group name, and the value is in the label too ("http.route=/health, 0.25 s"), so a screen reader reads both. The line sample is `aria-hidden`.
+- The status line stays the only `role="status"` region. Error panels use `role="alert"`.
+- Metric field hint: none by default. The truncation or failure hint attaches through `aria-describedby`.
+- Step hint (shown only when the aggregation is Rate per second): "Use a step at least as long as the collection interval, often 1 minute." Linked with `aria-describedby`.
+- Touch targets: nav links, checkboxes' labels, summaries and buttons are at least `--target` high.
+- At 320 px and at 200% zoom nothing scrolls sideways except inside the table scroll box.
+
+## Copy
+
+| Element | Text |
+|---|---|
+| Nav | Logs, Metrics |
+| Heading (hidden) | Metrics |
+| Field labels | Time range, From, To, Metric, Aggregation, Step, Group by, Attributes |
+| Group by hint | Attribute keys separated by commas, for example http.route, service.name. The chart draws one line per combination of values. |
+| Attributes hint | One key=value per line, for example service.name=api. Put a value in quotes to match it as text. |
+| Aggregation options | Average, Min, Max, Last value, Sum, Rate per second, p50 (median), p95, p99 |
+| Step options | Auto (1 minute), 10 seconds, 30 seconds, 1 minute, 5 minutes, 15 minutes, 1 hour, 6 hours, 1 day |
+| Button | Show chart |
+| Readout | At 13:42 / Latest values |
+| More lines summary | 15 more lines |
+| Table toggle | Show data as a table |
+| Missing value | no value |
+| Partial step | (in progress) |
+| Error panel heading | Can't load the chart |
+| Retry | Try again |
+
+All other copy is in the tables above.
+
+## Affected surfaces
+
+Hints for the architect to verify:
+
+- `telemetry-sqlite` `metric_names` and the names port in `telemetry`: return name, kind, monotonic and unit. `telemetry-api` `encode_names`: the new `metrics` shape. `docs/install.md`: the names response.
+- `telemetry-ui`: new `assets/uplot.js`, `asset()` entries for `/uplot.js` and `/metrics` (serving `INDEX`), the two tests above.
+- `index.html`: header nav, the hidden `<h1>` move for logs, the metrics view section, the uPlot script tag.
+- `app.css`: nav, chart box, legend, readout, table scroll box, the uPlot layout rules, new tokens.
+- `app.js`: view choice by path, nav href refresh, names loading, the metrics form and query, chart, legend, table. Reuse `fieldError`, `readFilters` range logic, `parseAttrs`, `post` (made to take a URL), `failure`, `showSignin`, `setStatus`. `showView` learns a third view and the title "Metrics".
+- `README.md`: the new tokens and the nav component.
+
+## UI acceptance criteria
+
+Navigation:
+
+1. The header on both pages shows Logs and Metrics links. The current one has `aria-current="page"`, bold text and an accent bottom border.
+2. With "Last 6 hours" on logs, following Metrics opens `/metrics?range=6h` with Last 6 hours selected. A custom range carries `from` and `to` the same way, in both directions.
+3. Back after following a nav link returns to the previous page with its URL.
+
+Metrics view:
+
+4. `/metrics` with no `name` shows the "Pick a metric" notice and sends a `/api/metrics/names` request, not a query.
+5. Picking a histogram metric offers only p95, p50, p99 with p95 selected; a counter offers Rate per second and Last value with Rate selected.
+6. With Auto step, the request's `step_nanos` matches the ladder: 1 minute for 1 hour, 10 minutes for 24 hours, 6 hours for 31 days. The start is a multiple of the step.
+7. A result with `null` steps shows breaks in the line, never a line drawn to 0. A value with `null` on both sides shows as a dot.
+8. A result with 23 groups draws 8 lines, lists 15 in "15 more lines", and the status says "Showing 8 of 23 lines". Checking a 9th shows "Up to 8 lines at once. Uncheck one first." and draws nothing new.
+9. Hovering or tapping the chart updates "At hh:mm" and each legend value. Leaving shows "Latest values".
+10. The data table lists one row per step, one column per drawn line, "no value" for `null`, and matches the chart.
+11. Reloading a charted URL restores every field and the same chart.
+12. Each client check and each mapped `400` shows its field error, and the unmapped ones the panel, with the copy above. A `503` is retried once.
+13. An empty `groups` answer shows the "No data" notice with the real range.
+
+Layout and accessibility:
+
+14. At 320 px wide and at 200% zoom on a 1280 px window, the page has no horizontal scrollbar, with a 100-character group name in the legend. The table scrolls inside its box.
+15. Switching the OS theme redraws the chart with the dark tokens; every series colour meets the contrast table.
+16. The whole flow works with the keyboard alone in the focus order above, including toggling legend lines and reading the table.
+17. A screen reader reads the chart's summary, then can reach every value through the legend and the table. Hovering does not trigger announcements.
+18. The network panel shows requests to the page's own origin only. `uplot.js` is 51 KB or so, and the project's own assets stay under the new budget.
+
+## Dependencies
+
+- Existing: README tokens and components, the logs page form helpers, the session cookie (ADR 0004), `POST /api/metrics/query`.
+- Must land first or with this story: the `/names` kind and unit extension, the `/metrics` and `/uplot.js` asset routes, the new tokens in `README.md`.
+- New third-party file: uPlot 1.6.32 (MIT), vendored, no build step.
+
+## Open decisions
+
+1. `/names` shape: replace `names` with `metrics` (proposed, the API is one release old and the page is its only consumer) or keep `names` and add `metrics` next to it.
+2. uPlot (51 KB, proposed) or a hand-written SVG chart (about 6 to 10 KB, more code to own). The issue already leans to uPlot.
+3. Only the time range is shared. Should each page also remember its own last filters when you come back (for example in `sessionStorage`)? Proposed: no, until someone asks.
+4. `uplot.js` is loaded on the logs page too, for one shared `index.html`. Loading it only on `/metrics` saves 51 KB per logs load for a few lines of script. Proposed: always load.
+
+## Out of scope
+
+Several metrics on one chart, drag to zoom, stacked or bar charts, live refresh, attribute key suggestions, a link from a chart point to the logs of that minute, and dashboards. Add them when an operator asks.

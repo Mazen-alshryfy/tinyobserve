@@ -1,10 +1,10 @@
 # tinyobserve design system
 
-The web UI is static HTML, CSS and plain JavaScript embedded in the binary. There is no framework, no build step and no request to any other host. This file is the whole design system: every screen uses these tokens, components and rules. Feature specs live next to it (for example `logs-page.md`).
+The web UI is static HTML, CSS and plain JavaScript embedded in the binary. There is no framework, no build step and no request to any other host. This file is the whole design system: every screen uses these tokens, components and rules. Feature specs live next to it: `logs-page.md` and `metrics-page.md`.
 
 ## Constraints
 
-- One stylesheet, one script, one HTML page. Aim for under 30 KB in total before compression. The hard ceiling from story #7 is a few hundred KB.
+- One stylesheet, one script, one HTML page, plus the vendored chart library `uplot.js` (uPlot, MIT, about 51 KB). Aim for under 48 KB for our own files before compression. The hard ceiling from story #7 is a few hundred KB.
 - No web fonts, icon fonts, images or CDN. Use the system font stacks below and text labels instead of icons.
 - No animation and no transition. Nothing needs `prefers-reduced-motion` handling as a result.
 - The page works from 320 CSS px wide up to wide desktop screens, and at 200% zoom.
@@ -33,6 +33,15 @@ A raw color, size or spacing value in a rule is a defect. Add a token here first
 | `--color-sev-warn` | `#8a4b00` | `#f0b45a` | WARN label |
 | `--color-sev-error` | `#b3261e` | `#ff8a80` | ERROR label, FATAL badge background |
 | `--color-on-sev-error` | `#ffffff` | `#121418` | FATAL label text |
+| `--color-series-1` | `#0b57d0` | `#8ab4f8` | Chart line, slot 1 |
+| `--color-series-2` | `#b45309` | `#f0b45a` | Chart line, slot 2 |
+| `--color-series-3` | `#0f766e` | `#2dd4bf` | Chart line, slot 3 |
+| `--color-series-4` | `#a21caf` | `#f0abfc` | Chart line, slot 4 |
+| `--color-series-5` | `#6d28d9` | `#c4b5fd` | Chart line, slot 5 |
+| `--color-series-6` | `#4d7c0f` | `#a3e635` | Chart line, slot 6 |
+| `--color-series-7` | `#b91c1c` | `#ff8a80` | Chart line, slot 7 |
+| `--color-series-8` | `#57534e` | `#d6d3d1` | Chart line, slot 8 |
+| `--color-grid` | `#d9dce1` | `#30343c` | Chart grid lines (decorative) |
 
 Measured contrast (WCAG 2.1 relative luminance):
 
@@ -46,6 +55,7 @@ Measured contrast (WCAG 2.1 relative luminance):
 | sev-low, info, warn, error on surface (lowest) | 5.9 | 7.2 |
 | on-sev-error on sev-error | 6.5 | 8.1 |
 | border on bg / surface (UI component, needs 3:1) | 3.9 / 3.6 | 4.8 / 4.2 |
+| series 1 to 8 on surface (lowest) | 4.5 | 7.1 |
 
 Every text pair passes 4.5:1 and every component pair passes 3:1 in both themes. Re-measure if a value changes.
 
@@ -77,6 +87,8 @@ Inputs, selects and textareas use `--text-base` (16 px). Smaller text makes iOS 
 | `--target` | `2.75rem` (44 px) | Minimum height of buttons, inputs and list rows |
 | `--focus-width` | `2px` | Focus outline width |
 | `--content-max` | `72rem` | Maximum width of the main column |
+| `--chart-height` | `15rem`, `20rem` from `48rem` up | Plot height |
+| `--chart-line` | `2px` | Chart line width |
 
 ### Breakpoint
 
@@ -97,6 +109,7 @@ All components are plain HTML elements with classes. There is no component libra
 | Status line | `<p class="status" role="status">` | Polite live region for loading and result counts. |
 | Severity badge | `<span class="sev sev-error">ERROR</span>` | See the severity rules below. |
 | Visually hidden | `.visually-hidden` | Text for screen readers only. |
+| Page nav | `<nav aria-label="Pages">` in the header with one `<a>` per page | The current page has `aria-current="page"`, `--weight-bold` and a 2 px `--color-accent` bottom border. Wraps to its own header row in the narrow layout. |
 
 States every interactive element must have:
 
