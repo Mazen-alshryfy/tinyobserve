@@ -24,7 +24,7 @@ cd "$(mktemp -d)"
 curl -fsSLO "$BASE/$ASSET"
 curl -fsSLO "$BASE/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
-sudo install -m0755 "$ASSET" /usr/local/bin/tinyobserve
+sudo install -m0755 "$ASSET" /usr/bin/tinyobserve
 ```
 
 `sha256sum` must print `<asset>: OK`. Stop if it does not.

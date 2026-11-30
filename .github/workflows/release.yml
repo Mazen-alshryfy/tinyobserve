@@ -69,7 +69,7 @@ jobs:
       - name: Smoke test under systemd
         run: |
           bin="target/$TARGET/release/tinyobserve"
-          sudo install -m0755 "$bin" /usr/local/bin/tinyobserve
+          sudo install -m0755 "$bin" /usr/bin/tinyobserve
           systemd-analyze verify deploy/tinyobserve.service
           sudo install -d -m0700 /etc/tinyobserve
           sudo install -m0600 deploy/config.example.toml /etc/tinyobserve/config.toml

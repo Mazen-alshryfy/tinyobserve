@@ -6,7 +6,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/tinyobserve --config %d/config.toml
+ExecStart=/usr/bin/tinyobserve --config %d/config.toml
 # DynamicUser has no fixed uid, so the root-owned file is handed over as a credential.
 LoadCredential=config.toml:/etc/tinyobserve/config.toml
 DynamicUser=yes
