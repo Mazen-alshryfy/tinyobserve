@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tinyobserve_telemetry::{
-    AnyValue, Cursor, Error, KeyValue, LogRecord, LogStore, Page, Query, QueryError, Search,
+    AnyValue, Cursor, Error, KeyValue, LogRecord, LogStore, MetricGroup, MetricQuery, MetricResult,
+    MetricStore, Page, Point, Query, QueryError, Search,
 };
 use tinyobserve_telemetry_api::{Assets, Config, MAX_BODY_BYTES, run};
 
@@ -59,6 +60,34 @@ impl LogStore for Fake {
             Some("broken") => Err(QueryError::ReadFailed("boom".into())),
             _ => Ok(page()),
         }
+    }
+}
+
+impl MetricStore for Fake {
+    fn append(&self, _: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    async fn aggregate(&self, query: MetricQuery) -> Result<MetricResult, QueryError> {
+        match query.name.as_str() {
+            "slow" => {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            "down" => Err(QueryError::StorageUnavailable),
+            "broken" => Err(QueryError::ReadFailed("boom".into())),
+            _ => Ok(MetricResult {
+                timestamps_unix_nano: vec![9007199254740993],
+                groups: vec![MetricGroup {
+                    labels: vec![("host".into(), Some(AnyValue::String("a".into())))],
+                    values: vec![None],
+                }],
+            }),
+        }
+    }
+
+    async fn names(&self, _: u64, _: u64, _: usize) -> Result<Vec<String>, QueryError> {
+        Ok(vec!["cpu".into(), "mem".into()])
     }
 }
 
@@ -658,4 +687,164 @@ fn search_and_session_replies_are_not_cached() {
     for response in replies {
         assert_eq!(response.header("cache-control"), Some("no-store"));
     }
+}
+
+const METRICS: &str = "/api/metrics/query";
+const NAMES: &str = "/api/metrics/names";
+
+fn metrics_body(name: &str, step: u64) -> String {
+    format!(
+        r#"{{"name":"{name}","start_unix_nano":0,"end_unix_nano":1000,"step_nanos":{step},"aggregation":"sum"}}"#
+    )
+}
+
+const NAMES_BODY: &str = r#"{"start_unix_nano":1,"end_unix_nano":1000}"#;
+
+fn post_to(path: &str, addr: SocketAddr, headers: &[(&str, &str)], body: &str) -> Response {
+    let mut headers = headers.to_vec();
+    let length = body.len().to_string();
+    headers.push(("content-length", &length));
+    exchange(addr, "POST", path, &headers, body.as_bytes())
+}
+
+fn each_metric_path() -> [(&'static str, String); 2] {
+    [
+        (METRICS, metrics_body("m", 100)),
+        (NAMES, NAMES_BODY.to_owned()),
+    ]
+}
+
+#[test]
+fn metric_endpoints_refuse_missing_and_wrong_tokens() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for (path, body) in each_metric_path() {
+        for headers in [vec![JSON], vec![("authorization", "Bearer wrong"), JSON]] {
+            let response = post_to(path, addr, &headers, &body);
+            assert_eq!(response.status, 401, "{path}");
+            assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+        }
+    }
+}
+
+#[test]
+fn metric_endpoints_accept_a_bearer_token_and_a_session_cookie() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let cookie = session_cookie(&login(addr, "secret"));
+    for (path, body) in each_metric_path() {
+        let bearer = post_to(path, addr, &[AUTH, JSON], &body);
+        assert_eq!(bearer.status, 200, "{path}");
+        assert_eq!(bearer.header("content-type"), Some("application/json"));
+        assert_eq!(bearer.header("cache-control"), Some("no-store"));
+        let cookied = post_to(path, addr, &[JSON, ("cookie", &cookie)], &body);
+        assert_eq!(cookied.status, 200, "{path}");
+    }
+}
+
+#[test]
+fn metric_endpoints_only_take_post() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for (path, _) in each_metric_path() {
+        assert_eq!(exchange(addr, "GET", path, &[], b"").status, 405, "{path}");
+    }
+}
+
+#[test]
+fn metric_endpoints_need_a_json_content_type() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let cookie = session_cookie(&login(addr, "secret"));
+    for (path, body) in each_metric_path() {
+        let plain = post_to(path, addr, &[AUTH, ("content-type", "text/plain")], &body);
+        assert_eq!(plain.status, 415, "{path}");
+        let cookied = post_to(
+            path,
+            addr,
+            &[("content-type", "text/plain"), ("cookie", &cookie)],
+            &body,
+        );
+        assert_eq!(cookied.status, 415, "{path}");
+    }
+}
+
+#[test]
+fn malformed_metric_requests_get_400() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for body in [
+        "not json",
+        r#"{"name":"m","start_unix_nano":0,"end_unix_nano":1000,"step_nanos":10}"#,
+        r#"{"name":"m","start_unix_nano":0,"end_unix_nano":1000,"step_nanos":10,"aggregation":"median"}"#,
+        r#"{"name":"m","start_unix_nano":0,"end_unix_nano":1000,"step_nanos":-1,"aggregation":"sum"}"#,
+    ] {
+        let response = post_to(METRICS, addr, &[AUTH, JSON], body);
+        assert_eq!(response.status, 400, "{body}");
+        assert!(!response.error().is_empty());
+    }
+    for body in ["not json", r#"{"start_unix_nano":1}"#] {
+        assert_eq!(
+            post_to(NAMES, addr, &[AUTH, JSON], body).status,
+            400,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn use_case_errors_come_back_as_400() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = post_to(METRICS, addr, &[AUTH, JSON], &metrics_body("m", 0));
+    assert_eq!(response.status, 400);
+    assert!(response.error().contains("step"));
+    let empty_range = r#"{"start_unix_nano":5,"end_unix_nano":5}"#;
+    assert_eq!(post_to(NAMES, addr, &[AUTH, JSON], empty_range).status, 400);
+}
+
+#[test]
+fn metric_query_returns_the_documented_shape() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let json = post_to(METRICS, addr, &[AUTH, JSON], &metrics_body("m", 100)).json();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "timestamps_unix_nano": ["9007199254740993"],
+            "groups": [{"labels": {"host": "a"}, "values": [null]}]
+        })
+    );
+    let names = post_to(NAMES, addr, &[AUTH, JSON], NAMES_BODY).json();
+    assert_eq!(
+        names,
+        serde_json::json!({"names": ["cpu", "mem"], "truncated": false})
+    );
+}
+
+#[test]
+fn slow_metric_queries_time_out_and_free_their_permits() {
+    let addr = start(LONG_TIMEOUT_SECS, 1);
+    let slow = metrics_body("slow", 100);
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let slow = slow.clone();
+            thread::spawn(move || post_to(METRICS, addr, &[AUTH, JSON], &slow))
+        })
+        .collect();
+    for worker in workers {
+        let response = worker.join().unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(response.error(), "query timed out");
+        assert_eq!(response.header("retry-after"), Some("1"));
+    }
+    assert_eq!(post_to(METRICS, addr, &[AUTH, JSON], &slow).status, 503);
+    assert_eq!(
+        post_to(METRICS, addr, &[AUTH, JSON], &metrics_body("m", 100)).status,
+        200
+    );
+}
+
+#[test]
+fn metric_storage_errors_map_to_503_and_500() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let down = post_to(METRICS, addr, &[AUTH, JSON], &metrics_body("down", 100));
+    assert_eq!(down.status, 503);
+    assert_eq!(down.header("retry-after"), Some("1"));
+    let broken = post_to(METRICS, addr, &[AUTH, JSON], &metrics_body("broken", 100));
+    assert_eq!(broken.status, 500);
+    assert_eq!(broken.error(), "search failed");
 }
