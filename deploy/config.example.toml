@@ -21,3 +21,5 @@ search_timeout_secs = 10
 logs_retention_days = 7
 metrics_retention_days = 30
 traces_retention_days = 7
+# Share of the data directory's filesystem that may be used, from 1 to 99, measured like df.
+disk_cap_percent = 80

@@ -17,7 +17,7 @@ A structured description of what to read from one Signal: a time range, filters 
 _Avoid_: search, request, expression
 
 **Retention**:
-How long data of one Signal is kept before it is deleted. A global disk cap can delete data sooner, oldest first, whatever its Signal.
+How long data of one Signal is kept before it is deleted. A global disk cap can delete data sooner, oldest first, whatever its Signal. It never deletes today's data: when only today's data is left above the cap, Batches are refused until space is freed.
 _Avoid_: TTL, expiry
 
 **API token**:
