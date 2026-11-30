@@ -32,6 +32,7 @@ impl Default for DiskGate {
 }
 
 impl DiskGate {
+    #[cfg(test)]
     pub fn open() -> Self {
         Self(Arc::new(AtomicBool::new(false)))
     }
