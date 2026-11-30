@@ -6,6 +6,8 @@ mod disk;
 pub use disk::*;
 mod retention;
 pub use retention::*;
+mod traces;
+pub use traces::*;
 
 use std::sync::Arc;
 
