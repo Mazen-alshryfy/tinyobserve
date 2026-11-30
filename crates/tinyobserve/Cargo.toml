@@ -5,6 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "A low-footprint observability backend for OpenTelemetry logs, metrics and traces"
+
+[package.metadata.deb]
+maintainer = "Jeremie Drouet <jdrouet@users.noreply.github.com>"
+revision = "1"
+section = "net"
+priority = "optional"
+depends = "systemd (>= 247)"
+assets = [
+  ["target/release/tinyobserve", "usr/bin/", "755"],
+  ["../../deploy/config.example.toml", "etc/tinyobserve/config.toml", "600"],
+]
+maintainer-scripts = "../../deploy/debian/"
+systemd-units = { unit-scripts = "../../deploy", enable = true, start = true, restart-after-upgrade = true, stop-on-upgrade = false }
 
 [features]
 default = ["ui"]

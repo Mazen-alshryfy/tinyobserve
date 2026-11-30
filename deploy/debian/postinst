@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    chmod 0700 /etc/tinyobserve
+    conf=/etc/tinyobserve/config.toml
+    # Only a fresh install still has the placeholders, upgraded configs are left alone.
+    if grep -q replace-with-ingest-token "$conf" && grep -q replace-with-api-token "$conf"; then
+        ingest=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+        api=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+        sed -i "s/replace-with-ingest-token/$ingest/; s/replace-with-api-token/$api/" "$conf"
+    fi
+fi
+
+#DEBHELPER#
