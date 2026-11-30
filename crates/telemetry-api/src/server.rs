@@ -17,10 +17,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-use tinyobserve_telemetry::{LogStore, MetricStore, QueryError, Search};
+use tinyobserve_telemetry::{LogStore, MetricStore, QueryError, Search, TraceStore};
 
 use crate::config::Config;
 use crate::metrics::{encode_metrics, encode_names, parse_metrics_request, parse_names_request};
+use crate::traces::{encode_trace, encode_trace_page, parse_trace_request, parse_traces_request};
 use crate::{Assets, MAX_BODY_BYTES, encode_page, parse_request, session};
 
 const MAX_IN_FLIGHT: usize = 4;
@@ -37,7 +38,7 @@ struct State<S> {
     assets: Option<Assets>,
 }
 
-pub async fn serve<S: LogStore + MetricStore + 'static>(
+pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static>(
     config: Config,
     search: Search<S>,
     assets: Option<Assets>,
@@ -47,7 +48,7 @@ pub async fn serve<S: LogStore + MetricStore + 'static>(
     run(listener, config, search, assets).await
 }
 
-pub async fn run<S: LogStore + MetricStore + 'static>(
+pub async fn run<S: LogStore + MetricStore + TraceStore + 'static>(
     listener: TcpListener,
     config: Config,
     search: Search<S>,
@@ -86,12 +87,17 @@ pub async fn run<S: LogStore + MetricStore + 'static>(
     }
 }
 
-async fn handle<S: LogStore + MetricStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+async fn handle<S: LogStore + MetricStore + TraceStore>(
+    state: &State<S>,
+    request: Request<Incoming>,
+) -> Reply {
     let path = request.uri().path();
     let mut reply = match path {
         "/api/logs/search" => search(state, request).await,
         "/api/metrics/query" => metrics_query(state, request).await,
         "/api/metrics/names" => metrics_names(state, request).await,
+        "/api/traces/search" => traces_search(state, request).await,
+        "/api/traces/get" => traces_get(state, request).await,
         "/api/session" => session(state, request).await,
         _ => {
             if request.method() == Method::GET
@@ -205,6 +211,8 @@ fn query_error(err: QueryError) -> Reply {
         QueryError::InvalidQuery(message) => error(StatusCode::BAD_REQUEST, message),
         QueryError::StorageUnavailable => unavailable("storage is not available"),
         QueryError::ReadFailed(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "search failed"),
+        QueryError::NotFound(message) => error(StatusCode::NOT_FOUND, message),
+        QueryError::TimedOut => unavailable("storage read timed out"),
     }
 }
 
@@ -274,6 +282,44 @@ async fn metrics_names<S: MetricStore>(state: &State<S>, request: Request<Incomi
         "query timed out",
         state.search.metric_names(start, end),
         encode_names,
+    )
+    .await
+}
+
+async fn traces_search<S: TraceStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+    let (body, _permit) = match read_request(state, request).await {
+        Ok(read) => read,
+        Err(reply) => return reply,
+    };
+    let (query, limit, after) = match parse_traces_request(&body) {
+        Ok(parsed) => parsed,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
+    drop(body);
+    answer(
+        state.config.search_timeout_secs,
+        "search timed out",
+        state.search.traces(query, limit, after),
+        encode_trace_page,
+    )
+    .await
+}
+
+async fn traces_get<S: TraceStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+    let (body, _permit) = match read_request(state, request).await {
+        Ok(read) => read,
+        Err(reply) => return reply,
+    };
+    let trace_id = match parse_trace_request(&body) {
+        Ok(trace_id) => trace_id,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
+    drop(body);
+    answer(
+        state.config.search_timeout_secs,
+        "query timed out",
+        state.search.trace(trace_id),
+        encode_trace,
     )
     .await
 }

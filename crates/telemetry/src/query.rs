@@ -1,5 +1,6 @@
 use crate::{
-    AnyValue, KeyValue, LogRecord, LogStore, MAX_STEPS, MetricQuery, MetricResult, MetricStore,
+    AnyValue, DEFAULT_TRACE_LIMIT, KeyValue, LogRecord, LogStore, MAX_STEPS, MAX_TRACE_LIMIT,
+    MetricQuery, MetricResult, MetricStore, Trace, TracePage, TraceQuery, TraceStore,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +37,10 @@ pub enum QueryError {
     StorageUnavailable,
     #[error("read failed: {0}")]
     ReadFailed(String),
+    #[error("{0}")]
+    NotFound(&'static str),
+    #[error("storage read timed out")]
+    TimedOut,
 }
 
 pub const DEFAULT_LIMIT: usize = 100;
@@ -126,6 +131,34 @@ impl<S: MetricStore> Search<S> {
         let truncated = metrics.len() > MAX_NAMES;
         metrics.truncate(MAX_NAMES);
         Ok(MetricNames { metrics, truncated })
+    }
+}
+
+impl<S: TraceStore> Search<S> {
+    pub async fn traces(
+        &self,
+        mut query: TraceQuery,
+        limit: Option<usize>,
+        after: Option<Cursor>,
+    ) -> Result<TracePage, QueryError> {
+        let limit = limit.unwrap_or(DEFAULT_TRACE_LIMIT);
+        if limit == 0 {
+            return Err(QueryError::InvalidQuery("limit must be at least 1"));
+        }
+        query.end_unix_nano = checked_range(query.start_unix_nano, query.end_unix_nano)?;
+        self.store
+            .search_traces(query, limit.min(MAX_TRACE_LIMIT), after)
+            .await
+    }
+
+    pub async fn trace(&self, trace_id: Vec<u8>) -> Result<Trace, QueryError> {
+        if trace_id.len() != 16 {
+            return Err(QueryError::InvalidQuery("trace_id must be 16 bytes"));
+        }
+        self.store
+            .trace(trace_id)
+            .await?
+            .ok_or(QueryError::NotFound("trace not found"))
     }
 }
 

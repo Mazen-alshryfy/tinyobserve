@@ -347,6 +347,103 @@ A request that breaks a limit gets a 400 response with a message in `error`:
 
 A query that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A storage failure gets a 500 response.
 
+### Check timonier's traces
+
+Traces are found with `POST /api/traces/search` and read whole with `POST /api/traces/get`. Both take the API token and a JSON body. This example lists the traces of the last hour that have a `GET /cart` span of at least 500 ms from the `timonier` service.
+
+```sh
+NOW="$(date +%s)"
+curl -s -X POST http://127.0.0.1:8080/api/traces/search \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"start_unix_nano\": \"$(( (NOW - 3600) * 1000000000 ))\", \"end_unix_nano\": \"$(( NOW * 1000000000 ))\", \"service\": \"timonier\", \"operation\": \"GET /cart\", \"min_duration_nanos\": \"500000000\"}"
+```
+
+To read one trace with all its spans, pass a `trace_id` from the search response:
+
+```sh
+curl -s -X POST http://127.0.0.1:8080/api/traces/get \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"trace_id": "0123456789abcdef0123456789abcdef"}'
+```
+
+#### Request fields
+
+Search:
+
+| Field | Meaning |
+| --- | --- |
+| `start_unix_nano`, `end_unix_nano` | The range in nanoseconds since the Unix epoch, start included and end excluded. Required. |
+| `service` | The `service.name` resource attribute of the span, matched exactly. It must be a string. Optional. |
+| `operation` | The span name, matched exactly. Optional. |
+| `min_duration_nanos` | The least duration of the span, in nanoseconds. Optional. |
+| `errors_only` | When `true`, the trace must have a span with status code 2 (error). Optional, `false` by default. |
+| `limit` | The most traces to return. Optional, 20 by default, at most 100. |
+| `cursor` | The `next_cursor` of the previous page. Optional. |
+
+Get:
+
+| Field | Meaning |
+| --- | --- |
+| `trace_id` | The trace ID as 32 hex characters. Upper and lower case are accepted. Required. |
+
+The timestamps and `min_duration_nanos` accept a JSON integer or a decimal string. Use strings in tools that read JSON numbers as floating point. Fields that are not listed are refused with a 400 response.
+
+#### Response
+
+Search:
+
+```json
+{
+  "traces": [
+    {
+      "trace_id": "0123456789abcdef0123456789abcdef",
+      "start_unix_nano": "1760000000000000000",
+      "duration_nanos": "620000000",
+      "span_count": 12,
+      "error": true,
+      "root": {"service": "timonier", "name": "GET /cart"},
+      "incomplete": false
+    }
+  ],
+  "next_cursor": "1760000000000000000.42"
+}
+```
+
+Get returns the same fields, plus `truncated` and `spans`. Each span has `trace_id`, `span_id`, `parent_span_id` (an empty string for a root), `trace_state`, `flags`, `name`, `kind`, `start_time_unix_nano`, `end_time_unix_nano`, `status_code`, `status_message`, `attributes`, `events`, `links`, `resource_attributes`, `scope_name` and `scope_version`. IDs are lowercase hex. Timestamps and durations are decimal strings. Attribute maps are objects, as in the logs response.
+
+The summary covers the whole trace, not only the spans that match:
+
+- `span_count` is the number of stored spans of the trace, in every retained day file.
+- `start_unix_nano` is the earliest span start. `duration_nanos` is the latest span end minus that start, and 0 when the result would be negative.
+- `error` is `true` when any span has status code 2.
+- `root` is the span with no parent, or with a parent ID of only zero bytes. When there are several, the earliest wins. `root.service` is `null` when the root has no string `service.name`. `root` is `null` when no such span is stored.
+- `incomplete` is `true` when `root` is `null`, or when a span has a parent that is not stored. Retention deletes whole days, so a trace that crosses midnight can lose its older part. A get response is also `incomplete` when it is `truncated`.
+
+#### How search works
+
+- A trace matches when one span in the range meets every condition you set: `service`, `operation` and `min_duration_nanos`. The duration is the duration of that span, not of the trace. Conditions met by different spans do not add up.
+- `errors_only` is separate. It needs any span of the trace with status code 2. That span can be outside the range, or in another day file.
+- Traces come newest first, ordered by their newest matching span. A trace appears once per search, even when many of its spans match.
+- The `next_cursor` has the form `<start_time>.<rowid>`, like the logs cursor. Pass it back unchanged to get the next page. It is `null` after the last page. A page can hold fewer traces than `limit`, or none, and still have a `next_cursor`: the page stops when it has read its share of the data, so keep following the cursor.
+- A span that is stored above the cursor between two pages can hide its trace from the later page, because tinyobserve then treats the trace as already shown.
+- There is no index on the span start time. Each page sorts a day file in memory, so a busy day is slower to search. Narrow the range or add filters to speed it up.
+- The 10 second limit applies to each database step: the in-memory sort before the first row, an aggregate query, or fetching one row. A step that exceeds it is stopped, and the request gets a 503 response with `Retry-After: 1`. A search read is also bounded by the row and byte budget, checked after each row, so one candidate trace can overshoot it. A lookup is bounded by its cap of 10000 spans or about 2 MiB returned, and its summary reads every span of the trace by trace ID. Both stop when the request is cancelled or the API timeout answers 503.
+- Get returns the earliest spans first. It returns at most 10000 spans, or about 2 MiB of stored span data, and then sets `truncated` to `true`. The `span_count` still holds the full count.
+
+#### Limits and errors
+
+A request that breaks a limit gets a 400 response with a message in `error`:
+
+| Limit | Message |
+| --- | --- |
+| Range longer than 31 days, or start not before end | `range must not exceed 31 days`, `start must be before end` |
+| `limit` of 0 | `limit must be at least 1` |
+| `trace_id` that is not 32 hex characters | `trace_id must be 32 hex characters` |
+
+A trace ID with no stored span gets a 404 response with `{"error": "trace not found"}`. A request that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A storage failure gets a 500 response.
+
 ## 7. Change the config or the memory limit
 
 Edit `/etc/tinyobserve/config.toml`, then restart:
@@ -355,7 +452,7 @@ Edit `/etc/tinyobserve/config.toml`, then restart:
 sudo systemctl restart tinyobserve
 ```
 
-The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal. Traces follow `traces_retention_days` and cannot be queried yet either. A day file holds the spans that started that day, so a trace that crosses midnight lives in two day files, and the older one can be deleted first.
+The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal. Traces follow `traces_retention_days`. A day file holds the spans that started that day, so a trace that crosses midnight lives in two day files, and the older one can be deleted first.
 
 `disk_cap_percent` (80 by default, 1 to 99) is the share of the filesystem holding `storage.data_dir` that may be used. It is measured like `df`, so it is not a limit on the bytes tinyobserve itself writes. tinyobserve checks it at startup and every 10 seconds. Above the cap, it deletes the oldest UTC day of any signal first, with that day's files for all signals, until use is back under the cap. It never deletes today's data, even for a signal whose other days are gone. If only today's data is left and the disk is still above the cap, collectors get 503 with `Retry-After: 10` and nothing is written. The collector exporter retries from its sending queue, and ingest resumes by itself once space is freed. Ingest is also refused until the first measurement succeeds. Use can pass the cap by up to 10 seconds of ingest, so leave margin.
 

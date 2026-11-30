@@ -1,0 +1,384 @@
+use serde::Deserialize;
+use serde_json::Value;
+
+use tinyobserve_telemetry::{Cursor, Span, Trace, TracePage, TraceQuery, TraceSummary};
+
+use crate::session::unhex;
+use crate::{hex, key_values_json, nanos, parse_cursor};
+
+const BAD_TRACE_ID: &str = "trace_id must be 32 hex characters";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TracesRequest {
+    start_unix_nano: Value,
+    end_unix_nano: Value,
+    service: Option<String>,
+    operation: Option<String>,
+    min_duration_nanos: Option<Value>,
+    #[serde(default)]
+    errors_only: bool,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TraceRequest {
+    #[serde(default)]
+    trace_id: Value,
+}
+
+pub(crate) fn parse_traces_request(
+    body: &[u8],
+) -> Result<(TraceQuery, Option<usize>, Option<Cursor>), String> {
+    let request: TracesRequest = serde_json::from_slice(body).map_err(|err| err.to_string())?;
+    let after = request
+        .cursor
+        .map(|text| parse_cursor(&text).ok_or_else(|| "cursor is malformed".to_owned()))
+        .transpose()?;
+    let query = TraceQuery {
+        start_unix_nano: nanos(&request.start_unix_nano, "start_unix_nano")?,
+        end_unix_nano: nanos(&request.end_unix_nano, "end_unix_nano")?,
+        service: request.service,
+        operation: request.operation,
+        min_duration_nanos: request
+            .min_duration_nanos
+            .map(|value| nanos(&value, "min_duration_nanos"))
+            .transpose()?,
+        errors_only: request.errors_only,
+    };
+    Ok((query, request.limit, after))
+}
+
+pub(crate) fn parse_trace_request(body: &[u8]) -> Result<Vec<u8>, String> {
+    let request: TraceRequest = serde_json::from_slice(body).map_err(|err| err.to_string())?;
+    request
+        .trace_id
+        .as_str()
+        .filter(|text| text.len() == 32)
+        .and_then(unhex)
+        .ok_or_else(|| BAD_TRACE_ID.to_owned())
+}
+
+fn summary_json(summary: &TraceSummary, incomplete: bool) -> serde_json::Map<String, Value> {
+    let root = summary
+        .root
+        .as_ref()
+        .map(|root| serde_json::json!({ "service": root.service, "name": root.name }));
+    let Value::Object(map) = serde_json::json!({
+        "trace_id": hex(&summary.trace_id),
+        "start_unix_nano": summary.start_unix_nano.to_string(),
+        "duration_nanos": summary.duration_nanos.to_string(),
+        "span_count": summary.span_count,
+        "error": summary.error,
+        "root": root,
+        "incomplete": incomplete,
+    }) else {
+        unreachable!("json! of an object is an object")
+    };
+    map
+}
+
+fn span_json(span: &Span) -> Value {
+    let events: Vec<Value> = span
+        .events
+        .iter()
+        .map(|event| {
+            serde_json::json!({
+                "time_unix_nano": event.time_unix_nano.to_string(),
+                "name": event.name,
+                "attributes": key_values_json(&event.attributes),
+            })
+        })
+        .collect();
+    let links: Vec<Value> = span
+        .links
+        .iter()
+        .map(|link| {
+            serde_json::json!({
+                "trace_id": hex(&link.trace_id),
+                "span_id": hex(&link.span_id),
+                "trace_state": link.trace_state,
+                "attributes": key_values_json(&link.attributes),
+                "flags": link.flags,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "trace_id": hex(&span.trace_id),
+        "span_id": hex(&span.span_id),
+        "parent_span_id": hex(&span.parent_span_id),
+        "trace_state": span.trace_state,
+        "flags": span.flags,
+        "name": span.name,
+        "kind": span.kind,
+        "start_time_unix_nano": span.start_time_unix_nano.to_string(),
+        "end_time_unix_nano": span.end_time_unix_nano.to_string(),
+        "status_code": span.status_code,
+        "status_message": span.status_message,
+        "attributes": key_values_json(&span.attributes),
+        "events": events,
+        "links": links,
+        "resource_attributes": key_values_json(&span.resource_attributes),
+        "scope_name": &*span.scope_name,
+        "scope_version": &*span.scope_version,
+    })
+}
+
+pub(crate) fn encode_trace_page(page: TracePage) -> Vec<u8> {
+    let traces: Vec<Value> = page
+        .traces
+        .iter()
+        .map(|summary| Value::Object(summary_json(summary, summary.incomplete)))
+        .collect();
+    let next_cursor = page
+        .next
+        .map(|cursor| format!("{}.{}", cursor.time_unix_nano, cursor.sequence));
+    serde_json::to_vec(&serde_json::json!({ "traces": traces, "next_cursor": next_cursor }))
+        .unwrap_or_default()
+}
+
+pub(crate) fn encode_trace(trace: Trace) -> Vec<u8> {
+    let mut json = summary_json(&trace.summary, trace.incomplete());
+    json.insert("truncated".into(), Value::Bool(trace.truncated()));
+    json.insert(
+        "spans".into(),
+        Value::Array(trace.spans.iter().map(span_json).collect()),
+    );
+    serde_json::to_vec(&Value::Object(json)).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tinyobserve_telemetry::{AnyValue, KeyValue, SpanEvent, SpanLink, TraceRoot};
+
+    use super::*;
+
+    fn parse(body: &str) -> Result<(TraceQuery, Option<usize>, Option<Cursor>), String> {
+        parse_traces_request(body.as_bytes())
+    }
+
+    #[test]
+    fn minimal_body() {
+        let (query, limit, after) = parse(r#"{"start_unix_nano":1,"end_unix_nano":"2"}"#).unwrap();
+        assert_eq!((query.start_unix_nano, query.end_unix_nano), (1, 2));
+        assert!(query.service.is_none() && query.operation.is_none());
+        assert!(query.min_duration_nanos.is_none() && !query.errors_only);
+        assert!(limit.is_none() && after.is_none());
+    }
+
+    #[test]
+    fn full_body() {
+        let (query, limit, after) = parse(
+            r#"{"start_unix_nano":1,"end_unix_nano":2,"service":"api","operation":"GET /",
+                "min_duration_nanos":"500","errors_only":true,"limit":5,"cursor":"10.3"}"#,
+        )
+        .unwrap();
+        assert_eq!(query.service.as_deref(), Some("api"));
+        assert_eq!(query.operation.as_deref(), Some("GET /"));
+        assert_eq!(query.min_duration_nanos, Some(500));
+        assert!(query.errors_only);
+        assert_eq!(limit, Some(5));
+        assert_eq!(
+            after,
+            Some(Cursor {
+                time_unix_nano: 10,
+                sequence: 3
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_bad_requests() {
+        let rest = r#""start_unix_nano":1,"end_unix_nano":2"#;
+        for extra in [
+            r#""nope":1"#,
+            r#""cursor":"abc""#,
+            r#""cursor":"1.""#,
+            r#""min_duration_nanos":-1"#,
+            r#""min_duration_nanos":"x""#,
+            r#""min_duration_nanos":1.5"#,
+            r#""errors_only":"yes""#,
+            r#""limit":-1"#,
+        ] {
+            assert!(parse(&format!("{{{rest},{extra}}}")).is_err(), "{extra}");
+        }
+        assert!(parse(r#"{"start_unix_nano":1}"#).is_err());
+        assert!(parse("not json").is_err());
+    }
+
+    fn id(body: &str) -> Result<Vec<u8>, String> {
+        parse_trace_request(body.as_bytes())
+    }
+
+    #[test]
+    fn trace_id_must_be_32_hex_characters() {
+        assert_eq!(
+            id(r#"{"trace_id":"0123456789abcdef0123456789ABCDEF"}"#).unwrap(),
+            [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+                0xcd, 0xef
+            ]
+        );
+        for body in [
+            format!(r#"{{"trace_id":"{}"}}"#, "a".repeat(31)),
+            format!(r#"{{"trace_id":"{}"}}"#, "a".repeat(33)),
+            format!(r#"{{"trace_id":"{}g"}}"#, "a".repeat(31)),
+            r#"{"trace_id":12}"#.to_owned(),
+            r#"{"trace_id":null}"#.to_owned(),
+            "{}".to_owned(),
+        ] {
+            assert_eq!(id(&body).unwrap_err(), BAD_TRACE_ID, "{body}");
+        }
+        assert!(id(r#"{"trace_id":"00000000000000000000000000000000","x":1}"#).is_err());
+        assert!(id("not json").is_err());
+    }
+
+    fn summary(root: Option<TraceRoot>, incomplete: bool) -> TraceSummary {
+        TraceSummary {
+            trace_id: vec![0xab; 16],
+            start_unix_nano: 9007199254740993,
+            duration_nanos: 5,
+            span_count: 2,
+            error: true,
+            root,
+            incomplete,
+        }
+    }
+
+    #[test]
+    fn page_encodes_strings_hex_and_the_cursor() {
+        let root = TraceRoot {
+            service: None,
+            name: "GET /".into(),
+        };
+        let json: Value = serde_json::from_slice(&encode_trace_page(TracePage {
+            traces: vec![summary(Some(root), false), summary(None, true)],
+            next: Some(Cursor {
+                time_unix_nano: 5,
+                sequence: 7,
+            }),
+        }))
+        .unwrap();
+        assert_eq!(json["next_cursor"], "5.7");
+        assert_eq!(
+            json["traces"][0],
+            serde_json::json!({
+                "trace_id": "ab".repeat(16),
+                "start_unix_nano": "9007199254740993",
+                "duration_nanos": "5",
+                "span_count": 2,
+                "error": true,
+                "root": {"service": null, "name": "GET /"},
+                "incomplete": false,
+            })
+        );
+        assert_eq!(json["traces"][1]["root"], Value::Null);
+        assert_eq!(json["traces"][1]["incomplete"], true);
+        let last: Value = serde_json::from_slice(&encode_trace_page(TracePage {
+            traces: Vec::new(),
+            next: None,
+        }))
+        .unwrap();
+        assert_eq!(last, serde_json::json!({"traces": [], "next_cursor": null}));
+    }
+
+    fn span() -> Span {
+        Span {
+            trace_id: vec![0xab; 16],
+            span_id: vec![1; 8],
+            parent_span_id: Vec::new(),
+            trace_state: "k=v".into(),
+            flags: 1,
+            name: "op".into(),
+            kind: 2,
+            start_time_unix_nano: 10,
+            end_time_unix_nano: 20,
+            attributes: vec![KeyValue {
+                key: "a".into(),
+                value: Some(AnyValue::Int(1)),
+            }],
+            events: vec![SpanEvent {
+                time_unix_nano: 12,
+                name: "e".into(),
+                attributes: Vec::new(),
+            }],
+            links: vec![SpanLink {
+                trace_id: vec![2; 16],
+                span_id: vec![3; 8],
+                trace_state: String::new(),
+                attributes: Vec::new(),
+                flags: 0,
+            }],
+            status_code: 2,
+            status_message: "boom".into(),
+            resource_attributes: Arc::from(vec![KeyValue {
+                key: "service.name".into(),
+                value: Some(AnyValue::String("svc".into())),
+            }]),
+            scope_name: "scope".into(),
+            scope_version: "1".into(),
+        }
+    }
+
+    #[test]
+    fn trace_encodes_its_spans_and_truncation() {
+        let root = TraceRoot {
+            service: Some("svc".into()),
+            name: "op".into(),
+        };
+        let trace = Trace {
+            summary: summary(Some(root), false),
+            spans: vec![span()],
+        };
+        let json: Value = serde_json::from_slice(&encode_trace(trace)).unwrap();
+        assert_eq!(json["truncated"], true);
+        assert_eq!(json["incomplete"], true);
+        assert_eq!(json["root"]["service"], "svc");
+        assert_eq!(
+            json["spans"][0],
+            serde_json::json!({
+                "trace_id": "ab".repeat(16),
+                "span_id": "01".repeat(8),
+                "parent_span_id": "",
+                "trace_state": "k=v",
+                "flags": 1,
+                "name": "op",
+                "kind": 2,
+                "start_time_unix_nano": "10",
+                "end_time_unix_nano": "20",
+                "status_code": 2,
+                "status_message": "boom",
+                "attributes": {"a": 1},
+                "events": [{"time_unix_nano": "12", "name": "e", "attributes": {}}],
+                "links": [{
+                    "trace_id": "02".repeat(16),
+                    "span_id": "03".repeat(8),
+                    "trace_state": "",
+                    "attributes": {},
+                    "flags": 0,
+                }],
+                "resource_attributes": {"service.name": "svc"},
+                "scope_name": "scope",
+                "scope_version": "1",
+            })
+        );
+    }
+
+    #[test]
+    fn a_whole_trace_is_not_truncated() {
+        let trace = Trace {
+            summary: TraceSummary {
+                span_count: 1,
+                ..summary(None, false)
+            },
+            spans: vec![span()],
+        };
+        let json: Value = serde_json::from_slice(&encode_trace(trace)).unwrap();
+        assert_eq!(json["truncated"], false);
+        assert_eq!(json["incomplete"], false);
+    }
+}

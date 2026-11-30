@@ -10,10 +10,10 @@ use prost::Message;
 use serde_json::{Value, json};
 use tinyobserve_telemetry_otlp::any_value::Value as Wire;
 use tinyobserve_telemetry_otlp::{
-    AnyValue, ExportLogsServiceRequest, ExportMetricsServiceRequest, Gauge, Histogram,
-    HistogramDataPoint, InstrumentationScope, KeyValue, LogRecord, Metric, NumberDataPoint,
-    Resource, ResourceLogs, ResourceMetrics, ScopeLogs, ScopeMetrics, Sum, metric,
-    number_data_point,
+    AnyValue, ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest,
+    Gauge, Histogram, HistogramDataPoint, InstrumentationScope, KeyValue, LogRecord, Metric,
+    NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs,
+    ScopeMetrics, ScopeSpans, Span, SpanStatus, Sum, metric, number_data_point,
 };
 
 const DAY: u64 = 86_400_000_000_000;
@@ -826,4 +826,220 @@ fn one_series_across_two_days_is_one_group() {
         "sum",
     ));
     assert_values(&single_group(&result), &[Some(7.0)]);
+}
+
+const SPAN_ERROR: i32 = 2;
+
+impl Server {
+    fn ingest_traces(&self, service: &str, spans: Vec<Span>) {
+        let body = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: vec![attr("service.name", string(service))],
+                }),
+                scope_spans: vec![ScopeSpans { scope: None, spans }],
+            }],
+        }
+        .encode_to_vec();
+        let length = body.len().to_string();
+        let response = exchange(
+            self.ingest,
+            "/v1/traces",
+            &[
+                INGEST_AUTH,
+                ("content-type", "application/x-protobuf"),
+                ("content-length", &length),
+            ],
+            &body,
+        );
+        assert_eq!(response.status, 200);
+    }
+
+    fn trace_search(&self, body: Value) -> Vec<Value> {
+        let response = self.api_post("/api/traces/search", &[READER_AUTH], &body);
+        assert_eq!(response.status, 200, "{}", response.text());
+        let json: Value = serde_json::from_slice(&response.body).unwrap();
+        json["traces"].as_array().unwrap().clone()
+    }
+
+    fn trace_get(&self, trace_id: &str) -> Response {
+        let body = json!({ "trace_id": trace_id });
+        self.api_post("/api/traces/get", &[READER_AUTH], &body)
+    }
+}
+
+fn trace_span(trace: u8, id: u8, parent: u8, name: &str, start: u64, end: u64) -> Span {
+    Span {
+        trace_id: vec![trace; 16],
+        span_id: vec![id; 8],
+        parent_span_id: if parent == 0 {
+            Vec::new()
+        } else {
+            vec![parent; 8]
+        },
+        name: name.into(),
+        start_time_unix_nano: start,
+        end_time_unix_nano: end,
+        ..Default::default()
+    }
+}
+
+fn failed(span: Span) -> Span {
+    Span {
+        status: Some(SpanStatus {
+            message: "boom".into(),
+            code: SPAN_ERROR,
+        }),
+        ..span
+    }
+}
+
+fn trace_hex(trace: u8) -> String {
+    format!("{trace:02x}").repeat(16)
+}
+
+fn trace_ids(traces: &[Value]) -> Vec<&str> {
+    traces
+        .iter()
+        .map(|trace| trace["trace_id"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn trace_search_returns_one_exact_summary() {
+    let server = Server::start("traces_summary");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    server.ingest_traces(
+        "checkout",
+        vec![
+            trace_span(1, 1, 0, "GET /cart", at(10), at(13)),
+            trace_span(1, 2, 1, "SELECT", at(11), at(12)),
+            trace_span(3, 1, 0, "GET /cart", at(20), at(21)),
+        ],
+    );
+    server.ingest_traces(
+        "other",
+        vec![trace_span(2, 1, 0, "GET /cart", at(30), at(40))],
+    );
+    let found = server.trace_search(json!({
+        "start_unix_nano": base.to_string(),
+        "end_unix_nano": (base + DAY).to_string(),
+        "service": "checkout",
+        "operation": "GET /cart",
+        "min_duration_nanos": (2 * SEC).to_string(),
+    }));
+    assert_eq!(
+        found,
+        [json!({
+            "trace_id": trace_hex(1),
+            "start_unix_nano": at(10).to_string(),
+            "duration_nanos": (3 * SEC).to_string(),
+            "span_count": 2,
+            "error": false,
+            "root": {"service": "checkout", "name": "GET /cart"},
+            "incomplete": false,
+        })]
+    );
+}
+
+#[test]
+fn errors_only_finds_a_trace_whose_error_is_on_a_child() {
+    let server = Server::start("traces_errors_only");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    server.ingest_traces(
+        "checkout",
+        vec![
+            trace_span(1, 1, 0, "GET /cart", at(10), at(13)),
+            failed(trace_span(1, 2, 1, "SELECT", at(11), at(12))),
+            trace_span(2, 1, 0, "GET /cart", at(20), at(21)),
+        ],
+    );
+    let body = |errors_only| {
+        json!({
+            "start_unix_nano": base.to_string(),
+            "end_unix_nano": (base + DAY).to_string(),
+            "operation": "GET /cart",
+            "errors_only": errors_only,
+        })
+    };
+    let all = server.trace_search(body(false));
+    assert_eq!(trace_ids(&all), [trace_hex(2), trace_hex(1)]);
+    let errors = server.trace_search(body(true));
+    assert_eq!(trace_ids(&errors), [trace_hex(1)]);
+    assert_eq!(errors[0]["error"], true);
+}
+
+#[test]
+fn a_trace_across_two_days_is_read_whole() {
+    let server = Server::start("traces_two_days");
+    let (yesterday, today) = (yesterday(), yesterday() + DAY);
+    server.ingest_traces(
+        "svc",
+        vec![
+            trace_span(1, 1, 0, "root", yesterday + 10 * SEC, yesterday + 11 * SEC),
+            trace_span(1, 2, 1, "child", today + SEC, today + 2 * SEC),
+        ],
+    );
+    let response = server.trace_get(&trace_hex(1));
+    assert_eq!(response.status, 200, "{}", response.text());
+    let trace: Value = serde_json::from_slice(&response.body).unwrap();
+    let names: Vec<_> = trace["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|span| span["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["root", "child"]);
+    assert_eq!(trace["span_count"], 2);
+    assert_eq!(trace["truncated"], false);
+
+    let found = server.trace_search(json!({
+        "start_unix_nano": today.to_string(),
+        "end_unix_nano": (today + DAY).to_string(),
+    }));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["span_count"], 2);
+    assert_eq!(found[0]["root"]["name"], "root");
+}
+
+#[test]
+fn a_trace_with_only_a_child_has_no_root_and_is_incomplete() {
+    let server = Server::start("traces_child_only");
+    let base = yesterday();
+    server.ingest_traces(
+        "svc",
+        vec![trace_span(1, 2, 1, "child", base + SEC, base + 2 * SEC)],
+    );
+    let found = server.trace_search(json!({
+        "start_unix_nano": base.to_string(),
+        "end_unix_nano": (base + DAY).to_string(),
+    }));
+    assert_eq!(found[0]["root"], Value::Null);
+    assert_eq!(found[0]["incomplete"], true);
+}
+
+#[test]
+fn unknown_and_malformed_trace_ids_are_refused() {
+    let server = Server::start("traces_bad_ids");
+    let unknown = server.trace_get(&trace_hex(9));
+    assert_eq!(unknown.status, 404);
+    assert!(unknown.text().contains("trace not found"));
+    assert_eq!(server.trace_get("abc").status, 400);
+}
+
+#[test]
+fn the_ingest_token_cannot_query_traces() {
+    let server = Server::start("traces_ingest_token");
+    let base = yesterday();
+    let search = json!({
+        "start_unix_nano": base.to_string(),
+        "end_unix_nano": (base + DAY).to_string(),
+    });
+    let get = json!({ "trace_id": trace_hex(1) });
+    for (path, body) in [("/api/traces/search", search), ("/api/traces/get", get)] {
+        let response = server.api_post(path, &[INGEST_AUTH], &body);
+        assert_eq!(response.status, 401, "{path}");
+    }
 }

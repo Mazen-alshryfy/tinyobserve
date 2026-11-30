@@ -1,0 +1,246 @@
+use crate::{AnyValue, Cursor, KeyValue, Span, query::has};
+
+pub const DEFAULT_TRACE_LIMIT: usize = 20;
+pub const MAX_TRACE_LIMIT: usize = 100;
+pub const STATUS_CODE_ERROR: i32 = 2;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceQuery {
+    /// Inclusive.
+    pub start_unix_nano: u64,
+    /// Exclusive.
+    pub end_unix_nano: u64,
+    pub service: Option<String>,
+    pub operation: Option<String>,
+    pub min_duration_nanos: Option<u64>,
+    pub errors_only: bool,
+}
+
+impl TraceQuery {
+    /// One span must meet every set condition. `errors_only` is not part of it.
+    pub fn matches_span(&self, start: u64, end: u64, name: &str, resource: &[KeyValue]) -> bool {
+        (self.start_unix_nano..self.end_unix_nano).contains(&start)
+            && self.service.as_ref().is_none_or(|service| {
+                has(resource, "service.name", &AnyValue::String(service.clone()))
+            })
+            && self
+                .operation
+                .as_ref()
+                .is_none_or(|operation| operation == name)
+            && self
+                .min_duration_nanos
+                .is_none_or(|min| end.saturating_sub(start) >= min)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceRoot {
+    pub service: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceSummary {
+    pub trace_id: Vec<u8>,
+    pub start_unix_nano: u64,
+    pub duration_nanos: u64,
+    pub span_count: u64,
+    pub error: bool,
+    pub root: Option<TraceRoot>,
+    /// No root, or a span whose parent is not in the trace.
+    pub incomplete: bool,
+}
+
+/// `traces` may hold fewer than the limit while `next` is `Some`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TracePage {
+    pub traces: Vec<TraceSummary>,
+    pub next: Option<Cursor>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trace {
+    pub summary: TraceSummary,
+    pub spans: Vec<Span>,
+}
+
+impl Trace {
+    pub fn truncated(&self) -> bool {
+        (self.spans.len() as u64) < self.summary.span_count
+    }
+
+    pub fn incomplete(&self) -> bool {
+        self.summary.incomplete || self.truncated()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn resource(service: AnyValue) -> Vec<KeyValue> {
+        vec![KeyValue {
+            key: "service.name".into(),
+            value: Some(service),
+        }]
+    }
+
+    fn query() -> TraceQuery {
+        TraceQuery {
+            start_unix_nano: 100,
+            end_unix_nano: 200,
+            service: None,
+            operation: None,
+            min_duration_nanos: None,
+            errors_only: false,
+        }
+    }
+
+    fn summary(span_count: u64, incomplete: bool) -> TraceSummary {
+        TraceSummary {
+            trace_id: vec![1; 16],
+            start_unix_nano: 0,
+            duration_nanos: 0,
+            span_count,
+            error: false,
+            root: None,
+            incomplete,
+        }
+    }
+
+    fn span() -> Span {
+        Span {
+            trace_id: vec![1; 16],
+            span_id: vec![2; 8],
+            parent_span_id: vec![],
+            trace_state: String::new(),
+            flags: 0,
+            name: "op".into(),
+            kind: 0,
+            start_time_unix_nano: 0,
+            end_time_unix_nano: 0,
+            attributes: vec![],
+            events: vec![],
+            links: vec![],
+            status_code: 0,
+            status_message: String::new(),
+            resource_attributes: Arc::from(vec![]),
+            scope_name: "".into(),
+            scope_version: "".into(),
+        }
+    }
+
+    #[test]
+    fn range_is_start_inclusive_end_exclusive() {
+        let q = query();
+        assert!(!q.matches_span(99, 99, "op", &[]));
+        assert!(q.matches_span(100, 100, "op", &[]));
+        assert!(q.matches_span(199, 199, "op", &[]));
+        assert!(!q.matches_span(200, 200, "op", &[]));
+    }
+
+    #[test]
+    fn service_alone() {
+        let q = TraceQuery {
+            service: Some("api".into()),
+            ..query()
+        };
+        assert!(q.matches_span(150, 160, "op", &resource(AnyValue::String("api".into()))));
+        assert!(!q.matches_span(150, 160, "op", &resource(AnyValue::String("web".into()))));
+        assert!(!q.matches_span(150, 160, "op", &[]));
+    }
+
+    #[test]
+    fn non_string_service_name_does_not_match() {
+        let q = TraceQuery {
+            service: Some("1".into()),
+            ..query()
+        };
+        assert!(!q.matches_span(150, 160, "op", &resource(AnyValue::Int(1))));
+    }
+
+    #[test]
+    fn operation_alone() {
+        let q = TraceQuery {
+            operation: Some("op".into()),
+            ..query()
+        };
+        assert!(q.matches_span(150, 160, "op", &[]));
+        assert!(!q.matches_span(150, 160, "other", &[]));
+    }
+
+    #[test]
+    fn min_duration_alone() {
+        let q = TraceQuery {
+            min_duration_nanos: Some(10),
+            ..query()
+        };
+        assert!(q.matches_span(150, 160, "op", &[]));
+        assert!(!q.matches_span(150, 159, "op", &[]));
+    }
+
+    #[test]
+    fn end_before_start_has_zero_duration() {
+        let q = TraceQuery {
+            min_duration_nanos: Some(1),
+            ..query()
+        };
+        assert!(!q.matches_span(150, 100, "op", &[]));
+        let q = TraceQuery {
+            min_duration_nanos: Some(0),
+            ..query()
+        };
+        assert!(q.matches_span(150, 100, "op", &[]));
+    }
+
+    #[test]
+    fn every_set_condition_is_needed() {
+        let q = TraceQuery {
+            service: Some("api".into()),
+            operation: Some("op".into()),
+            min_duration_nanos: Some(10),
+            ..query()
+        };
+        let api = resource(AnyValue::String("api".into()));
+        assert!(q.matches_span(150, 160, "op", &api));
+        assert!(!q.matches_span(50, 160, "op", &api));
+        assert!(!q.matches_span(150, 160, "op", &[]));
+        assert!(!q.matches_span(150, 160, "other", &api));
+        assert!(!q.matches_span(150, 155, "op", &api));
+    }
+
+    #[test]
+    fn errors_only_does_not_affect_span_match() {
+        let q = TraceQuery {
+            errors_only: true,
+            ..query()
+        };
+        assert!(q.matches_span(150, 160, "op", &[]));
+    }
+
+    #[test]
+    fn truncated_and_incomplete() {
+        let whole = Trace {
+            summary: summary(1, false),
+            spans: vec![span()],
+        };
+        assert!(!whole.truncated());
+        assert!(!whole.incomplete());
+
+        let cut = Trace {
+            summary: summary(2, false),
+            spans: vec![span()],
+        };
+        assert!(cut.truncated());
+        assert!(cut.incomplete());
+
+        let orphan = Trace {
+            summary: summary(1, true),
+            spans: vec![span()],
+        };
+        assert!(!orphan.truncated());
+        assert!(orphan.incomplete());
+    }
+}

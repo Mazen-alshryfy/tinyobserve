@@ -9,6 +9,7 @@ use serde_json::Value;
 use tinyobserve_telemetry::{
     AnyValue, Cursor, Error, KeyValue, LogRecord, LogStore, MetricGroup, MetricName,
     MetricNameKind, MetricQuery, MetricResult, MetricStore, Page, Point, Query, QueryError, Search,
+    Span, Trace, TracePage, TraceQuery, TraceRoot, TraceStore, TraceSummary,
 };
 use tinyobserve_telemetry_api::{Assets, Config, MAX_BODY_BYTES, run};
 
@@ -99,6 +100,90 @@ impl MetricStore for Fake {
                 unit: "By".into(),
             },
         ])
+    }
+}
+
+fn summary(trace: u8) -> TraceSummary {
+    TraceSummary {
+        trace_id: vec![trace; 16],
+        start_unix_nano: 9007199254740993,
+        duration_nanos: 5,
+        span_count: 1,
+        error: false,
+        root: Some(TraceRoot {
+            service: Some("svc".into()),
+            name: "GET /".into(),
+        }),
+        incomplete: false,
+    }
+}
+
+fn found_trace() -> Trace {
+    Trace {
+        summary: summary(0xaa),
+        spans: vec![Span {
+            trace_id: vec![0xaa; 16],
+            span_id: vec![1; 8],
+            parent_span_id: Vec::new(),
+            trace_state: String::new(),
+            flags: 0,
+            name: "GET /".into(),
+            kind: 2,
+            start_time_unix_nano: 9007199254740993,
+            end_time_unix_nano: 9007199254740998,
+            attributes: Vec::new(),
+            events: Vec::new(),
+            links: Vec::new(),
+            status_code: 0,
+            status_message: String::new(),
+            resource_attributes: Arc::from(Vec::new()),
+            scope_name: "".into(),
+            scope_version: "".into(),
+        }],
+    }
+}
+
+impl TraceStore for Fake {
+    fn append(&self, _: Vec<Span>) -> impl Future<Output = Result<(), Error>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    async fn search_traces(
+        &self,
+        query: TraceQuery,
+        _: usize,
+        _: Option<Cursor>,
+    ) -> Result<TracePage, QueryError> {
+        match query.service.as_deref() {
+            Some("slow") => {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            Some("down") => Err(QueryError::StorageUnavailable),
+            Some("broken") => Err(QueryError::ReadFailed("boom".into())),
+            Some("timeout") => Err(QueryError::TimedOut),
+            _ => Ok(TracePage {
+                traces: vec![summary(0xaa)],
+                next: Some(Cursor {
+                    time_unix_nano: 5,
+                    sequence: 7,
+                }),
+            }),
+        }
+    }
+
+    async fn trace(&self, trace_id: Vec<u8>) -> Result<Option<Trace>, QueryError> {
+        match trace_id[0] {
+            0xaa => Ok(Some(found_trace())),
+            0xbb => {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            0xcc => Err(QueryError::StorageUnavailable),
+            0xdd => Err(QueryError::ReadFailed("boom".into())),
+            0xee => Err(QueryError::TimedOut),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -864,4 +949,175 @@ fn metric_storage_errors_map_to_503_and_500() {
     let broken = post_to(METRICS, addr, &[AUTH, JSON], &metrics_body("broken", 100));
     assert_eq!(broken.status, 500);
     assert_eq!(broken.error(), "search failed");
+}
+
+const TRACES: &str = "/api/traces/search";
+const TRACE: &str = "/api/traces/get";
+
+fn traces_body(service: &str) -> String {
+    format!(r#"{{"start_unix_nano":0,"end_unix_nano":1000,"service":"{service}"}}"#)
+}
+
+fn trace_body(byte: &str) -> String {
+    format!(r#"{{"trace_id":"{}"}}"#, byte.repeat(16))
+}
+
+fn each_trace_path() -> [(&'static str, String); 2] {
+    [(TRACES, traces_body("svc")), (TRACE, trace_body("aa"))]
+}
+
+#[test]
+fn trace_endpoints_refuse_missing_and_wrong_tokens() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for (path, body) in each_trace_path() {
+        for headers in [vec![JSON], vec![("authorization", "Bearer wrong"), JSON]] {
+            let response = post_to(path, addr, &headers, &body);
+            assert_eq!(response.status, 401, "{path}");
+            assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+        }
+    }
+}
+
+#[test]
+fn trace_endpoints_accept_a_bearer_token_and_a_session_cookie() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let cookie = session_cookie(&login(addr, "secret"));
+    for (path, body) in each_trace_path() {
+        let bearer = post_to(path, addr, &[AUTH, JSON], &body);
+        assert_eq!(bearer.status, 200, "{path}");
+        assert_eq!(bearer.header("content-type"), Some("application/json"));
+        assert_eq!(bearer.header("cache-control"), Some("no-store"));
+        let cookied = post_to(path, addr, &[JSON, ("cookie", &cookie)], &body);
+        assert_eq!(cookied.status, 200, "{path}");
+    }
+}
+
+#[test]
+fn trace_endpoints_only_take_post_with_json() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for (path, body) in each_trace_path() {
+        assert_eq!(exchange(addr, "GET", path, &[], b"").status, 405, "{path}");
+        let plain = post_to(path, addr, &[AUTH, ("content-type", "text/plain")], &body);
+        assert_eq!(plain.status, 415, "{path}");
+    }
+}
+
+#[test]
+fn malformed_trace_requests_get_400() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for body in [
+        "not json",
+        r#"{"start_unix_nano":1}"#,
+        r#"{"start_unix_nano":1,"end_unix_nano":2,"nope":1}"#,
+        r#"{"start_unix_nano":1,"end_unix_nano":2,"cursor":"x"}"#,
+        r#"{"start_unix_nano":1,"end_unix_nano":2,"limit":0}"#,
+        r#"{"start_unix_nano":5,"end_unix_nano":5}"#,
+    ] {
+        let response = post_to(TRACES, addr, &[AUTH, JSON], body);
+        assert_eq!(response.status, 400, "{body}");
+        assert!(!response.error().is_empty());
+    }
+    let short = format!(r#"{{"trace_id":"{}"}}"#, "a".repeat(31));
+    for body in [
+        "not json",
+        "{}",
+        r#"{"trace_id":7}"#,
+        &short,
+        r#"{"trace_id":"aa","x":1}"#,
+    ] {
+        let response = post_to(TRACE, addr, &[AUTH, JSON], body);
+        assert_eq!(response.status, 400, "{body}");
+    }
+    let response = post_to(TRACE, addr, &[AUTH, JSON], "{}");
+    assert_eq!(response.error(), "trace_id must be 32 hex characters");
+}
+
+#[test]
+fn an_unknown_trace_is_404() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = post_to(TRACE, addr, &[AUTH, JSON], &trace_body("00"));
+    assert_eq!(response.status, 404);
+    assert_eq!(
+        response.json(),
+        serde_json::json!({"error": "trace not found"})
+    );
+}
+
+#[test]
+fn trace_endpoints_return_the_documented_shapes() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let summary = serde_json::json!({
+        "trace_id": "aa".repeat(16),
+        "start_unix_nano": "9007199254740993",
+        "duration_nanos": "5",
+        "span_count": 1,
+        "error": false,
+        "root": {"service": "svc", "name": "GET /"},
+        "incomplete": false,
+    });
+    let page = post_to(TRACES, addr, &[AUTH, JSON], &traces_body("svc")).json();
+    assert_eq!(
+        page,
+        serde_json::json!({"traces": [summary], "next_cursor": "5.7"})
+    );
+    let upper = format!(r#"{{"trace_id":"{}"}}"#, "AA".repeat(16));
+    let trace = post_to(TRACE, addr, &[AUTH, JSON], &upper).json();
+    assert_eq!(trace["trace_id"], summary["trace_id"]);
+    assert_eq!(trace["truncated"], false);
+    assert_eq!(trace["spans"][0]["span_id"], "01".repeat(8));
+    assert_eq!(trace["spans"][0]["parent_span_id"], "");
+    assert_eq!(trace["spans"][0]["end_time_unix_nano"], "9007199254740998");
+}
+
+#[test]
+fn slow_trace_requests_time_out_and_free_their_permits() {
+    let addr = start(LONG_TIMEOUT_SECS, 1);
+    for (path, slow, fine) in [
+        (TRACES, traces_body("slow"), traces_body("svc")),
+        (TRACE, trace_body("bb"), trace_body("aa")),
+    ] {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let slow = slow.clone();
+                thread::spawn(move || post_to(path, addr, &[AUTH, JSON], &slow))
+            })
+            .collect();
+        for worker in workers {
+            let response = worker.join().unwrap();
+            assert_eq!(response.status, 503, "{path}");
+            assert_eq!(response.header("retry-after"), Some("1"));
+        }
+        assert_eq!(
+            post_to(path, addr, &[AUTH, JSON], &fine).status,
+            200,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_storage_timeout_is_a_503_with_retry_after() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for (path, body) in [(TRACES, traces_body("timeout")), (TRACE, trace_body("ee"))] {
+        let response = post_to(path, addr, &[AUTH, JSON], &body);
+        assert_eq!(response.status, 503, "{path}");
+        assert_eq!(response.header("retry-after"), Some("1"));
+        assert_eq!(response.error(), "storage read timed out");
+    }
+}
+
+#[test]
+fn trace_storage_errors_map_to_503_and_500() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for (path, down, broken) in [
+        (TRACES, traces_body("down"), traces_body("broken")),
+        (TRACE, trace_body("cc"), trace_body("dd")),
+    ] {
+        let down = post_to(path, addr, &[AUTH, JSON], &down);
+        assert_eq!(down.status, 503, "{path}");
+        assert_eq!(down.header("retry-after"), Some("1"));
+        let broken = post_to(path, addr, &[AUTH, JSON], &broken);
+        assert_eq!(broken.status, 500, "{path}");
+        assert_eq!(broken.error(), "search failed");
+    }
 }
