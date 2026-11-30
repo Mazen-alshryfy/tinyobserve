@@ -9,7 +9,7 @@ const UPLOT: &[u8] = include_bytes!("../assets/uplot.js");
 /// Returns the body and content type for an allowed path, `None` otherwise.
 pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     match path {
-        "/" | "/metrics" => Some((INDEX, "text/html; charset=utf-8")),
+        "/" | "/metrics" | "/traces" => Some((INDEX, "text/html; charset=utf-8")),
         "/app.css" => Some((CSS, "text/css; charset=utf-8")),
         "/app.js" => Some((JS, "text/javascript; charset=utf-8")),
         "/uplot.js" => Some((UPLOT, "text/javascript; charset=utf-8")),
@@ -27,6 +27,7 @@ mod tests {
         for (path, ct) in [
             ("/", "text/html; charset=utf-8"),
             ("/metrics", "text/html; charset=utf-8"),
+            ("/traces", "text/html; charset=utf-8"),
             ("/app.css", "text/css; charset=utf-8"),
             ("/app.js", "text/javascript; charset=utf-8"),
             ("/uplot.js", "text/javascript; charset=utf-8"),
@@ -46,6 +47,8 @@ mod tests {
             "/app.js?x",
             "",
             "/metrics/",
+            "/traces/",
+            "/traces.html",
             "/uplot.min.js",
         ] {
             assert!(asset(path).is_none(), "{path}");

@@ -20,8 +20,8 @@ const BUSY_SENTENCES = {
 const $ = (id) => document.getElementById(id);
 const MAX_RANGE = 31 * 86400 * 1000;
 const ROW_CAP = 5000;
-const PAGE = location.pathname === "/metrics" ? "metrics" : "logs";
-const TITLES = { signin: "Sign in", logs: "Logs", metrics: "Metrics" };
+const PAGE = { "/metrics": "metrics", "/traces": "traces" }[location.pathname] || "logs";
+const TITLES = { signin: "Sign in", logs: "Logs", metrics: "Metrics", traces: "Traces" };
 const state = { names: null, metrics: [], ran: false, controller: null, services: new Set(), query: null, last: null, cursor: null, count: 0, loading: false };
 
 function el(tag, className, text) {
@@ -99,6 +99,7 @@ function showView(name) {
   $("signin-view").hidden = name !== "signin";
   $("logs-view").hidden = name !== "logs";
   $("metrics-view").hidden = name !== "metrics";
+  $("traces-view").hidden = name !== "traces";
   document.title = TITLES[name] + " · tinyobserve";
 }
 
@@ -153,7 +154,7 @@ async function signIn(event) {
       showView(PAGE);
       $(PAGE + "-title").focus();
       if (PAGE === "logs") search();
-      else startMetrics();
+      else if (PAGE === "metrics") startMetrics();
     }
   } catch (err) {
     fail("Error: " + NETWORK_ERROR);
@@ -406,7 +407,7 @@ function updateNav() {
   const params = rangeParams($("range").value, $("from").value, $("to").value);
   for (const link of document.querySelectorAll(".pages a")) {
     if (link.dataset.page === PAGE) link.setAttribute("aria-current", "page");
-    else link.href = (PAGE === "logs" ? "/metrics?" : "/?") + params;
+    else link.search = params;
   }
 }
 
@@ -440,7 +441,7 @@ function readUrl() {
 }
 
 function setStatus(text) {
-  $(PAGE === "logs" ? "status" : "metrics-status").textContent = text;
+  $(PAGE === "logs" ? "status" : PAGE + "-status").textContent = text;
 }
 
 function showError(sentence, more) {
@@ -1006,6 +1007,7 @@ $("tz-name").textContent = TZ;
 $("signin-form").addEventListener("submit", signIn);
 $("signout-button").addEventListener("click", signOut);
 $("metrics-signout-button").addEventListener("click", signOut);
+$("traces-signout-button").addEventListener("click", signOut);
 $("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   search();
@@ -1032,6 +1034,11 @@ if (PAGE === "logs") {
   updateSummary();
   updateNav();
   search();
+} else if (PAGE === "traces") {
+  readUrl();
+  syncRange();
+  updateNav();
+  showView("traces");
 } else {
   moveFields();
   readUrl();
