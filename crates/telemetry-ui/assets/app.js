@@ -769,21 +769,23 @@ const DASHES = [[], [8, 4], [2, 4]];
 const DASH_STYLES = ["solid", "dashed", "dotted"];
 let view = null;
 let plot = null;
-let uplotLoad = null;
+const loaded = {};
 
-function loadUplot() {
-  uplotLoad ??= new Promise((done, fail) => {
-    const script = el("script");
-    script.src = "/uplot.js";
-    script.onload = done;
-    script.onerror = () => {
-      uplotLoad = null;
-      script.remove();
-      fail(LIB_ERROR);
+function load(src, error) {
+  loaded[src] ??= new Promise((done, fail) => {
+    const css = src.endsWith(".css");
+    const node = el(css ? "link" : "script");
+    if (css) node.rel = "stylesheet";
+    node[css ? "href" : "src"] = src;
+    node.onload = done;
+    node.onerror = () => {
+      delete loaded[src];
+      node.remove();
+      fail(error);
     };
-    document.head.append(script);
+    document.head.append(node);
   });
-  return uplotLoad;
+  return loaded[src];
 }
 
 function clearChart() {
@@ -966,7 +968,7 @@ async function runQuery() {
     }
     if (!response.ok) return await queryFailure(response);
     const data = await response.json();
-    if (data.groups.length) await loadUplot();
+    if (data.groups.length) await load("/uplot.js", LIB_ERROR);
     if (controller.signal.aborted) return;
     history.replaceState(null, "", "?" + query.url);
     updateNav();
