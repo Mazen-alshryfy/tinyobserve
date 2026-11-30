@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::mem::size_of;
 use std::ops::Range;
 
 use serde::Deserialize;
 
 use crate::query::has;
-use crate::{AnyValue, KeyValue, Number, PointValue, QueryError, Temporality};
+use crate::{AnyValue, Histogram, KeyValue, Number, PointValue, QueryError, Temporality};
 
 pub const MAX_STEPS: u64 = 1000;
 
@@ -17,6 +18,20 @@ pub enum Aggregation {
     Max,
     Last,
     Rate,
+    P50,
+    P95,
+    P99,
+}
+
+impl Aggregation {
+    fn quantile(self) -> Option<f64> {
+        match self {
+            Aggregation::P50 => Some(0.5),
+            Aggregation::P95 => Some(0.95),
+            Aggregation::P99 => Some(0.99),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +120,7 @@ const SERIES_BYTES: usize = 96;
 const GROUP_BYTES: usize = 64;
 const CELL_BYTES: usize = 24;
 const NODE_BYTES: usize = 32;
+const BUCKET_BYTES: usize = 16;
 const TOO_MUCH_MEMORY: &str = "query needs too much memory, narrow the range or the filters";
 
 #[derive(Clone, Copy, Default)]
@@ -174,9 +190,58 @@ fn increase(kind: MetricKind, previous: Option<Previous>, start: u64, v: f64) ->
     }
 }
 
+#[derive(Clone)]
+struct HistCell {
+    bounds: Vec<f64>,
+    counts: Vec<u64>,
+}
+
+struct PreviousHistogram {
+    start_time: u64,
+    count: u64,
+    bounds: Vec<f64>,
+    counts: Vec<u64>,
+}
+
+fn well_formed(h: &Histogram) -> bool {
+    h.bucket_counts.len() == h.explicit_bounds.len() + 1
+        && h.explicit_bounds.iter().all(|b| b.is_finite())
+        && h.explicit_bounds.windows(2).all(|w| w[0] < w[1])
+}
+
+/// Prometheus histogram_quantile with linear interpolation inside the bucket.
+fn quantile(cell: &HistCell, q: f64) -> Option<f64> {
+    let total: f64 = cell.counts.iter().map(|c| *c as f64).sum();
+    if total == 0.0 || cell.bounds.is_empty() {
+        return None;
+    }
+    let rank = q * total;
+    let mut before = 0.0;
+    for (b, count) in cell.counts.iter().enumerate() {
+        let count = *count as f64;
+        if before + count < rank {
+            before += count;
+            continue;
+        }
+        let Some(upper) = cell.bounds.get(b) else {
+            return cell.bounds.last().copied();
+        };
+        let lower = match b.checked_sub(1) {
+            Some(i) => cell.bounds[i],
+            None if *upper > 0.0 => 0.0,
+            None => return Some(*upper),
+        };
+        let v = lower + (upper - lower) * (rank - before) / count;
+        return v.is_finite().then_some(v);
+    }
+    None
+}
+
 struct SeriesState {
     kind: MetricKind,
     previous: Option<Previous>,
+    previous_histogram: Option<PreviousHistogram>,
+    charged_buckets: usize,
     group: usize,
     last_time: Option<u64>,
     pending: Option<(usize, f64)>,
@@ -185,6 +250,7 @@ struct SeriesState {
 struct GroupState {
     labels: Vec<(String, Option<AnyValue>)>,
     cells: Vec<Cell>,
+    histograms: Vec<Option<HistCell>>,
 }
 
 pub struct Aggregator {
@@ -270,6 +336,12 @@ impl Aggregator {
             (Aggregation::Rate, _) => {
                 return Err(QueryError::InvalidQuery("rate needs a sum metric"));
             }
+            (a, MetricKind::Histogram { .. }) if a.quantile().is_some() => {}
+            (a, _) if a.quantile().is_some() => {
+                return Err(QueryError::InvalidQuery(
+                    "p50, p95 and p99 need a histogram metric",
+                ));
+            }
             (_, MetricKind::Histogram { .. }) => {
                 return Err(QueryError::InvalidQuery(
                     "histograms support only p50, p95 and p99",
@@ -301,7 +373,12 @@ impl Aggregator {
                         "query produces too many groups, add filters or fewer by labels",
                     ));
                 }
-                let cells = self.steps.saturating_mul(CELL_BYTES);
+                let per_step = if self.query.aggregation.quantile().is_some() {
+                    CELL_BYTES + size_of::<Option<HistCell>>()
+                } else {
+                    CELL_BYTES
+                };
+                let cells = self.steps.saturating_mul(per_step);
                 self.charge(
                     GROUP_BYTES
                         .saturating_add(labels_size(&labels))
@@ -310,6 +387,11 @@ impl Aggregator {
                 self.groups.push(GroupState {
                     labels,
                     cells: vec![Cell::default(); self.steps],
+                    histograms: if self.query.aggregation.quantile().is_some() {
+                        vec![None; self.steps]
+                    } else {
+                        Vec::new()
+                    },
                 });
                 self.groups.len() - 1
             }
@@ -320,6 +402,8 @@ impl Aggregator {
             SeriesState {
                 kind,
                 previous: None,
+                previous_histogram: None,
+                charged_buckets: 0,
                 group,
                 last_time: None,
                 pending: None,
@@ -334,15 +418,18 @@ impl Aggregator {
 
     /// Series whose first in-range increase needs the point before the range.
     pub fn baseline_series(&self) -> Vec<u64> {
-        if self.query.aggregation != Aggregation::Rate {
-            return Vec::new();
-        }
+        let aggregation = self.query.aggregation;
         let mut ids: Vec<u64> = self
             .series
             .iter()
-            .filter(|(_, state)| {
-                matches!(state.kind, MetricKind::Sum { temporality, .. }
-                    if temporality != Temporality::Delta)
+            .filter(|(_, state)| match state.kind {
+                MetricKind::Sum { temporality, .. } => {
+                    aggregation == Aggregation::Rate && temporality != Temporality::Delta
+                }
+                MetricKind::Histogram { temporality } => {
+                    aggregation.quantile().is_some() && temporality != Temporality::Delta
+                }
+                MetricKind::Gauge => false,
             })
             .map(|(id, _)| *id)
             .collect();
@@ -358,16 +445,27 @@ impl Aggregator {
         flags: u32,
         value: PointValue,
     ) -> Result<(), QueryError> {
-        let Some(state) = self.series.get_mut(&id) else {
-            return Ok(());
-        };
         let v = match value {
             PointValue::Gauge(n) | PointValue::Sum { value: n, .. } => match n {
                 Number::Int(i) => i as f64,
                 Number::Double(d) => d,
             },
-            PointValue::Histogram { .. } => return Ok(()),
+            PointValue::Histogram { histogram, .. } => {
+                return self.histogram_point(
+                    id,
+                    start_time_unix_nano,
+                    time_unix_nano,
+                    flags,
+                    histogram,
+                );
+            }
         };
+        let Some(state) = self.series.get_mut(&id) else {
+            return Ok(());
+        };
+        if self.query.aggregation.quantile().is_some() {
+            return Ok(());
+        }
         if flags & 1 != 0 || !v.is_finite() || state.last_time.is_some_and(|t| time_unix_nano <= t)
         {
             return Ok(());
@@ -415,6 +513,139 @@ impl Aggregator {
         Ok(())
     }
 
+    fn histogram_point(
+        &mut self,
+        id: u64,
+        start_time: u64,
+        time: u64,
+        flags: u32,
+        h: Histogram,
+    ) -> Result<(), QueryError> {
+        let Some(state) = self.series.get(&id) else {
+            return Ok(());
+        };
+        if self.query.aggregation.quantile().is_none()
+            || flags & 1 != 0
+            || state.last_time.is_some_and(|t| time <= t)
+            || !well_formed(&h)
+            || time >= self.query.end_unix_nano
+        {
+            return Ok(());
+        }
+        let delta = matches!(
+            state.kind,
+            MetricKind::Histogram {
+                temporality: Temporality::Delta
+            }
+        );
+        if time < self.query.start_unix_nano {
+            if !delta && state.previous_histogram.is_none() {
+                self.store_previous(id, start_time, time, h)?;
+            }
+            return Ok(());
+        }
+        let index = (time - self.query.start_unix_nano) / self.query.step_nanos;
+        let Ok(index) = usize::try_from(index) else {
+            return Ok(());
+        };
+        if index >= self.steps {
+            return Ok(());
+        }
+        let group = state.group;
+        let increase = if delta {
+            Some(h.bucket_counts.clone())
+        } else {
+            state.previous_histogram.as_ref().and_then(|p| {
+                if !continues(p.start_time, start_time) {
+                    Some(h.bucket_counts.clone())
+                } else if p.bounds != h.explicit_bounds {
+                    None
+                } else if h.count < p.count
+                    || h.bucket_counts.iter().zip(&p.counts).any(|(a, b)| a < b)
+                {
+                    Some(h.bucket_counts.clone())
+                } else {
+                    Some(
+                        h.bucket_counts
+                            .iter()
+                            .zip(&p.counts)
+                            .map(|(a, b)| a - b)
+                            .collect(),
+                    )
+                }
+            })
+        };
+        if let Some(increase) = increase {
+            self.add_histogram(group, index, &h.explicit_bounds, increase)?;
+        }
+        if delta {
+            if let Some(state) = self.series.get_mut(&id) {
+                state.last_time = Some(time);
+            }
+            Ok(())
+        } else {
+            self.store_previous(id, start_time, time, h)
+        }
+    }
+
+    fn store_previous(
+        &mut self,
+        id: u64,
+        start_time: u64,
+        time: u64,
+        h: Histogram,
+    ) -> Result<(), QueryError> {
+        let buckets = h.bucket_counts.len();
+        let charged = self.series.get(&id).map_or(0, |s| s.charged_buckets);
+        self.charge(buckets.saturating_sub(charged).saturating_mul(BUCKET_BYTES))?;
+        if let Some(state) = self.series.get_mut(&id) {
+            state.charged_buckets = charged.max(buckets);
+            state.last_time = Some(time);
+            state.previous_histogram = Some(PreviousHistogram {
+                start_time,
+                count: h.count,
+                bounds: h.explicit_bounds,
+                counts: h.bucket_counts,
+            });
+        }
+        Ok(())
+    }
+
+    fn add_histogram(
+        &mut self,
+        group: usize,
+        index: usize,
+        bounds: &[f64],
+        counts: Vec<u64>,
+    ) -> Result<(), QueryError> {
+        const OVERFLOW: QueryError = QueryError::InvalidQuery("histogram bucket counts overflow");
+        if self.groups[group].histograms[index].is_none() {
+            self.charge(counts.len().saturating_mul(BUCKET_BYTES))?;
+            self.groups[group].histograms[index] = Some(HistCell {
+                bounds: bounds.to_vec(),
+                counts,
+            });
+            return Ok(());
+        }
+        let Some(cell) = self.groups[group].histograms[index].as_mut() else {
+            return Ok(());
+        };
+        for (i, count) in counts.into_iter().enumerate() {
+            let target = if cell.bounds == bounds {
+                i
+            } else {
+                let upper = bounds.get(i).copied().unwrap_or(f64::INFINITY);
+                cell.bounds
+                    .iter()
+                    .position(|b| *b >= upper)
+                    .unwrap_or(cell.counts.len() - 1)
+            };
+            let slot = &mut cell.counts[target];
+            *slot = slot.checked_add(count).ok_or(OVERFLOW)?;
+        }
+        Ok(())
+    }
+
     pub fn finish(mut self) -> MetricResult {
         for state in self.series.values() {
             if let Some((step, v)) = state.pending {
@@ -427,15 +658,22 @@ impl Aggregator {
             .into_iter()
             .map(|g| MetricGroup {
                 labels: g.labels,
-                values: g
-                    .cells
-                    .iter()
-                    .zip(0u64..)
-                    .map(|(c, i)| {
-                        let width = self.query.step_bounds(i);
-                        c.read(aggregation, width.end - width.start)
-                    })
-                    .collect(),
+                values: match aggregation.quantile() {
+                    Some(q) => g
+                        .histograms
+                        .iter()
+                        .map(|c| c.as_ref().and_then(|c| quantile(c, q)))
+                        .collect(),
+                    None => g
+                        .cells
+                        .iter()
+                        .zip(0u64..)
+                        .map(|(c, i)| {
+                            let width = self.query.step_bounds(i);
+                            c.read(aggregation, width.end - width.start)
+                        })
+                        .collect(),
+                },
             })
             .filter(|g| g.values.iter().any(Option::is_some))
             .collect();
@@ -1093,5 +1331,256 @@ mod tests {
         rate_put(&mut a, 1, 0, 101, big.clone());
         rate_put(&mut a, 1, 0, 102, big);
         assert!(rate_of(a).is_empty());
+    }
+
+    const CUMULATIVE: MetricKind = MetricKind::Histogram {
+        temporality: Temporality::Cumulative,
+    };
+    const DELTA: MetricKind = MetricKind::Histogram {
+        temporality: Temporality::Delta,
+    };
+
+    fn pq(aggregation: Aggregation) -> MetricQuery {
+        MetricQuery {
+            aggregation,
+            ..rate_query()
+        }
+    }
+
+    fn hist(bounds: &[f64], counts: &[u64]) -> Histogram {
+        Histogram {
+            count: counts.iter().sum(),
+            sum: None,
+            min: None,
+            max: None,
+            bucket_counts: counts.to_vec(),
+            explicit_bounds: bounds.to_vec(),
+        }
+    }
+
+    /// `at` is in seconds.
+    fn hput(a: &mut Aggregator, id: u64, start: u64, at: u64, h: Histogram) {
+        a.point(
+            id,
+            start,
+            at * SEC,
+            0,
+            PointValue::Histogram {
+                histogram: h,
+                temporality: Temporality::Cumulative,
+            },
+        )
+        .unwrap();
+    }
+
+    fn histogram_series(aggregation: Aggregation, kind: MetricKind) -> Aggregator {
+        let mut a = agg(&pq(aggregation));
+        assert!(a.series(1, kind, &[], &[]).unwrap());
+        a
+    }
+
+    fn assert_close(actual: Option<f64>, expected: f64) {
+        let actual = actual.unwrap();
+        assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn worked_example() {
+        for (aggregation, expected) in [
+            (Aggregation::P50, 0.3),
+            (Aggregation::P95, 0.75),
+            (Aggregation::P99, 0.95),
+        ] {
+            let mut a = histogram_series(aggregation, DELTA);
+            hput(&mut a, 1, 0, 101, hist(&[0.1, 0.5, 1.0], &[10, 80, 10, 0]));
+            assert_close(rate_of(a)[0], expected);
+        }
+    }
+
+    #[test]
+    fn only_the_inf_bucket_gives_the_highest_bound() {
+        let mut a = histogram_series(Aggregation::P50, DELTA);
+        hput(&mut a, 1, 0, 101, hist(&[1.0, 2.0], &[0, 0, 5]));
+        assert_close(rate_of(a)[0], 2.0);
+    }
+
+    #[test]
+    fn first_bucket_interpolates_from_zero() {
+        let mut a = histogram_series(Aggregation::P50, DELTA);
+        hput(&mut a, 1, 0, 101, hist(&[10.0, 20.0], &[4, 0, 0]));
+        assert_close(rate_of(a)[0], 5.0);
+    }
+
+    #[test]
+    fn non_positive_first_bound_is_the_result() {
+        let mut a = histogram_series(Aggregation::P50, DELTA);
+        hput(&mut a, 1, 0, 101, hist(&[-1.0, 5.0], &[4, 0, 0]));
+        assert_close(rate_of(a)[0], -1.0);
+    }
+
+    #[test]
+    fn no_bounds_or_no_counts_is_none() {
+        let mut a = histogram_series(Aggregation::P50, DELTA);
+        hput(&mut a, 1, 0, 101, hist(&[], &[3]));
+        hput(&mut a, 1, 0, 111, hist(&[1.0], &[0, 0]));
+        assert!(rate_of(a).is_empty());
+    }
+
+    #[test]
+    fn baseline_before_start_seeds_the_first_step() {
+        let mut a = histogram_series(Aggregation::P50, CUMULATIVE);
+        hput(&mut a, 1, 1, 40, hist(&[1.0], &[10, 10]));
+        hput(&mut a, 1, 1, 105, hist(&[1.0], &[20, 10]));
+        assert_close(rate_of(a)[0], 0.5);
+    }
+
+    #[test]
+    fn count_drop_resets_without_negatives() {
+        let mut a = histogram_series(Aggregation::P50, CUMULATIVE);
+        hput(&mut a, 1, 1, 95, hist(&[1.0], &[10, 10]));
+        hput(&mut a, 1, 1, 105, hist(&[1.0], &[2, 0]));
+        assert_close(rate_of(a)[0], 0.5);
+    }
+
+    #[test]
+    fn start_time_change_resets() {
+        let mut a = histogram_series(Aggregation::P50, CUMULATIVE);
+        hput(&mut a, 1, 1, 95, hist(&[1.0], &[10, 10]));
+        hput(&mut a, 1, 2, 105, hist(&[1.0], &[15, 12]));
+        assert_close(rate_of(a)[0], 0.9);
+    }
+
+    #[test]
+    fn bucket_decrease_resets_even_with_unknown_start_time() {
+        let mut a = histogram_series(Aggregation::P50, CUMULATIVE);
+        hput(&mut a, 1, 0, 95, hist(&[1.0], &[10, 10]));
+        hput(&mut a, 1, 0, 105, hist(&[1.0], &[25, 5]));
+        assert_close(rate_of(a)[0], 0.6);
+    }
+
+    #[test]
+    fn changed_bounds_make_a_new_baseline() {
+        let mut a = histogram_series(Aggregation::P50, CUMULATIVE);
+        hput(&mut a, 1, 1, 95, hist(&[1.0], &[10, 10]));
+        hput(&mut a, 1, 1, 105, hist(&[2.0], &[20, 20]));
+        hput(&mut a, 1, 1, 115, hist(&[2.0], &[30, 20]));
+        let values = rate_of(a);
+        assert_eq!(values[0], None);
+        assert_close(values[1], 1.0);
+    }
+
+    #[test]
+    fn two_series_in_a_group_are_added() {
+        let mut a = agg(&pq(Aggregation::P50));
+        assert!(a.series(1, DELTA, &[], &[]).unwrap());
+        assert!(a.series(2, DELTA, &[], &[]).unwrap());
+        hput(&mut a, 1, 0, 101, hist(&[1.0, 2.0], &[10, 0, 0]));
+        hput(&mut a, 2, 0, 102, hist(&[1.0, 2.0], &[0, 10, 0]));
+        assert_close(rate_of(a)[0], 1.0);
+    }
+
+    #[test]
+    fn cumulative_and_delta_mix_in_a_group() {
+        let mut a = agg(&pq(Aggregation::P50));
+        assert!(a.series(1, DELTA, &[], &[]).unwrap());
+        assert!(a.series(2, CUMULATIVE, &[], &[]).unwrap());
+        hput(&mut a, 1, 0, 101, hist(&[1.0, 2.0], &[10, 0, 0]));
+        hput(&mut a, 2, 1, 95, hist(&[1.0, 2.0], &[5, 5, 0]));
+        hput(&mut a, 2, 1, 105, hist(&[1.0, 2.0], &[5, 15, 0]));
+        assert_close(rate_of(a)[0], 1.0);
+    }
+
+    #[test]
+    fn differing_bounds_are_remapped_to_the_first_cell_bounds() {
+        let mut a = histogram_series(Aggregation::P50, DELTA);
+        a.add_histogram(0, 0, &[1.0, 2.0], vec![1, 1, 1]).unwrap();
+        a.add_histogram(0, 0, &[1.5, 3.0], vec![2, 3, 4]).unwrap();
+        let cell = a.groups[0].histograms[0].as_ref().unwrap();
+        assert_eq!(cell.counts, vec![1, 3, 8]);
+    }
+
+    #[test]
+    fn malformed_histograms_are_skipped_and_not_remembered() {
+        for bad in [
+            hist(&[1.0, 2.0], &[1, 1]),
+            hist(&[2.0, 1.0], &[1, 1, 1]),
+            hist(&[1.0, 1.0], &[1, 1, 1]),
+            hist(&[f64::NAN], &[1, 1]),
+            hist(&[f64::INFINITY], &[1, 1]),
+        ] {
+            let mut a = histogram_series(Aggregation::P50, DELTA);
+            hput(&mut a, 1, 0, 101, bad);
+            assert!(rate_of(a).is_empty());
+        }
+        let mut a = histogram_series(Aggregation::P50, CUMULATIVE);
+        hput(&mut a, 1, 1, 95, hist(&[1.0], &[10, 10]));
+        hput(&mut a, 1, 1, 100, hist(&[1.0], &[1]));
+        hput(&mut a, 1, 1, 105, hist(&[1.0], &[20, 10]));
+        assert_close(rate_of(a)[0], 0.5);
+    }
+
+    #[test]
+    fn bucket_count_overflow_fails() {
+        let mut a = histogram_series(Aggregation::P50, DELTA);
+        hput(&mut a, 1, 0, 101, hist(&[1.0], &[u64::MAX, 0]));
+        let err = a
+            .point(
+                1,
+                0,
+                102 * SEC,
+                0,
+                PointValue::Histogram {
+                    histogram: hist(&[1.0], &[1, 0]),
+                    temporality: Temporality::Delta,
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("overflow"));
+    }
+
+    #[test]
+    fn a_huge_bounds_vector_hits_the_byte_limit() {
+        let limits = MetricLimits {
+            bytes: 10_000,
+            ..DEFAULT_METRIC_LIMITS
+        };
+        let mut a = Aggregator::new(&pq(Aggregation::P50), limits).unwrap();
+        assert!(a.series(1, DELTA, &[], &[]).unwrap());
+        let bounds: Vec<f64> = (0..10_000).map(f64::from).collect();
+        let h = hist(&bounds, &vec![1; 10_001]);
+        let err = a
+            .point(
+                1,
+                0,
+                101 * SEC,
+                0,
+                PointValue::Histogram {
+                    histogram: h,
+                    temporality: Temporality::Delta,
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("too much memory"));
+    }
+
+    #[test]
+    fn percentiles_need_a_histogram_metric() {
+        let mut a = agg(&pq(Aggregation::P95));
+        for k in [GAUGE, COUNTER] {
+            let err = a.series(1, k, &[], &[]).unwrap_err();
+            assert!(err.to_string().contains("need a histogram metric"));
+        }
+    }
+
+    #[test]
+    fn baseline_series_for_percentiles_lists_cumulative_and_unspecified() {
+        let mut a = agg(&pq(Aggregation::P99));
+        let unspecified = MetricKind::Histogram {
+            temporality: Temporality::Unspecified,
+        };
+        assert!(a.series(7, CUMULATIVE, &[], &[]).unwrap());
+        assert!(a.series(2, unspecified, &[], &[]).unwrap());
+        assert!(a.series(4, DELTA, &[], &[]).unwrap());
+        assert_eq!(a.baseline_series(), vec![2, 7]);
     }
 }
