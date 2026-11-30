@@ -5,10 +5,10 @@ This guide installs a release as a hardened systemd service, connects an OpenTel
 ## Prerequisites
 
 - A Linux VM (x86_64 or aarch64) with systemd, root access, `curl` and `sha256sum`. The manual install also needs `openssl`.
-- A release version, for example `v0.1.0`. Set it once in your shell:
+- A release version, for example `v0.2.0`. Set it once in your shell:
 
 ```sh
-VERSION=v0.1.0
+VERSION=v0.2.0
 DEB_VERSION="${VERSION#v}"
 ```
 
