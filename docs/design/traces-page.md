@@ -413,7 +413,7 @@ All other copy is in the state, notice and error tables above.
 
 ## Size
 
-Own assets are 58,176 bytes today (`index.html` 8,178, `app.css` 12,756, `app.js` 37,059, `favicon.svg` 183) against the `assets_stay_within_budget` limit of 61,440. That leaves about 3.2 KB. This page needs an estimated 10 to 14 KB more (about 1.5 KB HTML, 2 KB CSS, 7 to 10 KB JS), so the test cannot pass as is. The decision is the lead's; see open decision 1.
+The always-loaded assets (`index.html`, `app.css`, `app.js`, `favicon.svg`) are 60,335 bytes against the `assets_stay_within_budget` limit of 61,440. The trace page code does not fit in the remaining space, so it ships as `traces.js` and `traces.css`, loaded only on `/traces` (like `uplot.js`). They total 35,633 bytes against their own limit of 40 KiB. `index.html` holds only the three-page nav and a skeleton traces view; the script builds the form, list and trace view.
 
 Choices made to keep the page small:
 
@@ -481,7 +481,7 @@ Accessibility:
 
 Defaults are chosen; change them if the lead disagrees.
 
-1. Asset budget. The page adds an estimated 10 to 14 KB to the 58 KB of own assets, over the 60 KB test. Options: raise the limit (proposed: 75 KB, a one-line test change; assets are served uncompressed on a LAN or loopback, so about 14 KB more per load is small), trim existing code first, or put the traces code in a `traces.js` injected only on `/traces` (like `uplot.js`) with its own size check. Default: raise to 75 KB.
+1. Asset budget. Decided: the traces code is `traces.js` and `traces.css`, loaded only on `/traces`, with their own 40 KiB cap. The always-loaded 60 KB budget is unchanged.
 2. Opening a trace from a link does not run the search until Back to results. Saves a heavy query on every "Open trace" from logs. Default: yes.
 3. Logs to trace link carries the logs time range. Default: yes, so Back to results lists traces of the same period.
 4. Span selection follows keyboard focus. Default: yes (single-select tree, panel not live).
