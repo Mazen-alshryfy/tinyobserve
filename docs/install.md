@@ -88,7 +88,7 @@ echo "ingest: $INGEST_TOKEN"
 echo "api:    $API_TOKEN"
 ```
 
-Keep both values. The collector needs the ingest token, and the UI and query API need the API token. The two tokens must differ, and tinyobserve refuses to start otherwise.
+Keep both values. The collector needs the ingest token, and the UI and query API need the API token. The two tokens must differ, and tinyobserve refuses to start otherwise. It also refuses to start while a token still has its example value.
 
 ### Install and start the unit
 

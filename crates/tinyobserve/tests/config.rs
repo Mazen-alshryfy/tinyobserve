@@ -136,3 +136,14 @@ fn busy_api_address_names_the_setting() {
     assert_eq!(out.code, Some(1));
     assert!(out.stderr.contains("api.listen"), "{}", out.stderr);
 }
+
+#[test]
+fn example_config_is_refused_as_shipped() {
+    let example = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/config.example.toml"
+    );
+    let out = run(Path::new(example));
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("ingest.tokens[0]"), "{}", out.stderr);
+}
