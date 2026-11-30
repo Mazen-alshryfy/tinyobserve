@@ -126,6 +126,9 @@
     margin-top: calc(var(--leading) * 1rem + var(--space-1));
   }
 
+}
+
+@media (min-width: 56rem) {
   .traces a {
     grid-template-columns: 23ch calc(5ch + 2 * var(--space-1)) minmax(6rem, 12rem) minmax(0, 1fr) 8ch 9ch;
     grid-template-areas: "time sev svc name dur spans";
@@ -166,7 +169,8 @@
   align-self: flex-end;
 }
 
-.detail h3 {
+.detail h3,
+.detail h4 {
   margin: var(--space-3) 0 var(--space-1);
   font-size: var(--text-small);
   font-weight: var(--weight-bold);
@@ -278,6 +282,7 @@
 
 [role="tree"] li {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-1);
   min-height: var(--target);
   padding: var(--space-2) var(--space-3);
