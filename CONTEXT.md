@@ -69,3 +69,13 @@ _Avoid_: time series, stream, metric (when the labelled instance is meant)
 **Point**:
 One timestamped value of a Series: a number for Gauges and Sums, a count, sum and bucket counts for Histograms.
 _Avoid_: sample, datapoint, measurement
+
+### Traces
+
+**Trace**:
+All Spans sharing one trace ID. A Trace that crosses midnight is stored in two day files.
+_Avoid_: transaction, request
+
+**Span**:
+One timed operation of a Trace, with its attributes, events, links and status.
+_Avoid_: segment

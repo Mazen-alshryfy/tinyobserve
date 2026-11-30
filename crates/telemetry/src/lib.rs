@@ -110,6 +110,43 @@ pub struct Point {
     pub value: PointValue,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpanEvent {
+    pub time_unix_nano: u64,
+    pub name: String,
+    pub attributes: Vec<KeyValue>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpanLink {
+    pub trace_id: Vec<u8>,
+    pub span_id: Vec<u8>,
+    pub trace_state: String,
+    pub attributes: Vec<KeyValue>,
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Span {
+    pub trace_id: Vec<u8>,
+    pub span_id: Vec<u8>,
+    pub parent_span_id: Vec<u8>,
+    pub trace_state: String,
+    pub flags: u32,
+    pub name: String,
+    pub kind: i32,
+    pub start_time_unix_nano: u64,
+    pub end_time_unix_nano: u64,
+    pub attributes: Vec<KeyValue>,
+    pub events: Vec<SpanEvent>,
+    pub links: Vec<SpanLink>,
+    pub status_code: i32,
+    pub status_message: String,
+    pub resource_attributes: Arc<[KeyValue]>,
+    pub scope_name: Arc<str>,
+    pub scope_version: Arc<str>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("timestamp out of range")]
@@ -138,6 +175,11 @@ pub trait LogStore: Send + Sync {
 pub trait MetricStore: Send + Sync {
     /// Resolves only after the points are committed.
     fn append(&self, points: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+pub trait TraceStore: Send + Sync {
+    /// Resolves only after the spans are committed.
+    fn append(&self, spans: Vec<Span>) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 pub trait PartitionStore: Send + Sync {
@@ -192,6 +234,32 @@ impl<S: MetricStore> Ingest<S> {
             return Err(Error::DiskFull);
         }
         self.store.append(points).await
+    }
+}
+
+impl<S: TraceStore> Ingest<S> {
+    pub async fn traces(&self, mut spans: Vec<Span>, received_unix_nano: u64) -> Result<(), Error> {
+        if spans.is_empty() {
+            return Ok(());
+        }
+        for span in &mut spans {
+            if span.start_time_unix_nano == 0 {
+                span.start_time_unix_nano = if span.end_time_unix_nano != 0 {
+                    span.end_time_unix_nano
+                } else {
+                    received_unix_nano
+                };
+            }
+            if span.start_time_unix_nano > i64::MAX as u64
+                || span.end_time_unix_nano > i64::MAX as u64
+            {
+                return Err(Error::TimestampOutOfRange);
+            }
+        }
+        if self.gate.is_full() {
+            return Err(Error::DiskFull);
+        }
+        self.store.append(spans).await
     }
 }
 
@@ -536,6 +604,125 @@ mod tests {
     fn closed_gate_does_not_mask_a_bad_point_timestamp() {
         let points = vec![point(i64::MAX as u64 + 1, 0)];
         let (result, _) = ingest_points(DiskGate::default(), points, 9);
+        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+    }
+
+    #[derive(Default)]
+    struct TraceFake(Mutex<Vec<Span>>);
+
+    impl TraceStore for TraceFake {
+        fn append(&self, spans: Vec<Span>) -> impl Future<Output = Result<(), Error>> + Send {
+            self.0.lock().unwrap().extend(spans);
+            std::future::ready(Ok(()))
+        }
+    }
+
+    fn span(start: u64, end: u64) -> Span {
+        Span {
+            trace_id: Vec::new(),
+            span_id: Vec::new(),
+            parent_span_id: Vec::new(),
+            trace_state: String::new(),
+            flags: 0,
+            name: "s".into(),
+            kind: 0,
+            start_time_unix_nano: start,
+            end_time_unix_nano: end,
+            attributes: Vec::new(),
+            events: Vec::new(),
+            links: Vec::new(),
+            status_code: 0,
+            status_message: String::new(),
+            resource_attributes: Arc::from(Vec::new()),
+            scope_name: "".into(),
+            scope_version: "".into(),
+        }
+    }
+
+    fn ingest_spans(
+        gate: DiskGate,
+        spans: Vec<Span>,
+        received: u64,
+    ) -> (Result<(), Error>, Vec<Span>) {
+        let ingest = Ingest::new(TraceFake::default(), gate);
+        let result = {
+            let mut future = std::pin::pin!(ingest.traces(spans, received));
+            let Poll::Ready(result) = future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("ingest did not finish in one poll");
+            };
+            result
+        };
+        (result, ingest.store.0.into_inner().unwrap())
+    }
+
+    #[test]
+    fn span_start_time_is_kept() {
+        let (result, stored) = ingest_spans(DiskGate::open(), vec![span(3, 5)], 9);
+        result.unwrap();
+        assert_eq!(stored[0].start_time_unix_nano, 3);
+        assert_eq!(stored[0].end_time_unix_nano, 5);
+    }
+
+    #[test]
+    fn span_without_start_falls_back_to_end() {
+        let (result, stored) = ingest_spans(DiskGate::open(), vec![span(0, 5)], 9);
+        result.unwrap();
+        assert_eq!(stored[0].start_time_unix_nano, 5);
+        assert_eq!(stored[0].end_time_unix_nano, 5);
+    }
+
+    #[test]
+    fn span_without_times_falls_back_to_received_and_end_stays_zero() {
+        let (result, stored) = ingest_spans(DiskGate::open(), vec![span(0, 0)], 9);
+        result.unwrap();
+        assert_eq!(stored[0].start_time_unix_nano, 9);
+        assert_eq!(stored[0].end_time_unix_nano, 0);
+    }
+
+    #[test]
+    fn span_start_above_i64_max_is_rejected() {
+        let spans = vec![span(1, 2), span(i64::MAX as u64 + 1, 0)];
+        let (result, stored) = ingest_spans(DiskGate::open(), spans, 9);
+        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn span_end_above_i64_max_is_rejected() {
+        let spans = vec![span(1, 2), span(1, i64::MAX as u64 + 1)];
+        let (result, stored) = ingest_spans(DiskGate::open(), spans, 9);
+        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn empty_spans_skip_the_store() {
+        let (result, stored) = ingest_spans(DiskGate::open(), Vec::new(), 9);
+        result.unwrap();
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn closed_gate_refuses_spans_without_calling_the_store() {
+        let (result, stored) = ingest_spans(DiskGate::default(), vec![span(1, 2)], 9);
+        assert!(matches!(result, Err(Error::DiskFull)));
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn closed_gate_acknowledges_an_empty_span_batch() {
+        let (result, stored) = ingest_spans(DiskGate::default(), Vec::new(), 9);
+        result.unwrap();
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn closed_gate_does_not_mask_a_bad_span_timestamp() {
+        let spans = vec![span(1, i64::MAX as u64 + 1)];
+        let (result, _) = ingest_spans(DiskGate::default(), spans, 9);
         assert!(matches!(result, Err(Error::TimestampOutOfRange)));
     }
 }

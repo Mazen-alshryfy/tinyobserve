@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use tinyobserve_telemetry::{
     self as telemetry, AnyValue, Cursor, KeyValue, LogRecord, Number, Page, Point, PointValue,
-    Query, QueryError, Signal, Temporality,
+    Query, QueryError, Signal, Span, SpanEvent, SpanLink, Temporality,
 };
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +127,43 @@ mod wire {
         #[prost(double, optional, tag = "12")]
         pub max: Option<f64>,
     }
+
+    // Events and Links use the tags they have in OTLP Span, so each blob is a partial Span.
+    #[derive(Clone, PartialEq, Message)]
+    pub struct Event {
+        #[prost(fixed64, tag = "1")]
+        pub time_unix_nano: u64,
+        #[prost(string, tag = "2")]
+        pub name: String,
+        #[prost(message, repeated, tag = "3")]
+        pub attributes: Vec<KeyValue>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct Link {
+        #[prost(bytes = "vec", tag = "1")]
+        pub trace_id: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub span_id: Vec<u8>,
+        #[prost(string, tag = "3")]
+        pub trace_state: String,
+        #[prost(message, repeated, tag = "4")]
+        pub attributes: Vec<KeyValue>,
+        #[prost(fixed32, tag = "6")]
+        pub flags: u32,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct Events {
+        #[prost(message, repeated, tag = "11")]
+        pub events: Vec<Event>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub struct Links {
+        #[prost(message, repeated, tag = "13")]
+        pub links: Vec<Link>,
+    }
 }
 
 // Rows are only appended and files never vacuumed, so rowids stay stable
@@ -168,6 +205,28 @@ CREATE TABLE IF NOT EXISTS points(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS points_series_time ON points(series, time);";
 
+// Attributes are high cardinality, so they are stored but not indexed.
+const TRACES_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS spans(
+    trace_id BLOB NOT NULL,
+    span_id BLOB NOT NULL,
+    parent_span_id BLOB NOT NULL,
+    trace_state TEXT NOT NULL,
+    flags INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    start_time INTEGER NOT NULL,
+    end_time INTEGER NOT NULL,
+    status_code INTEGER NOT NULL,
+    status_message TEXT NOT NULL,
+    scope_name TEXT NOT NULL,
+    scope_version TEXT NOT NULL,
+    attributes BLOB NOT NULL,
+    resource_attributes BLOB NOT NULL,
+    events BLOB NOT NULL,
+    links BLOB NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS spans_trace_id ON spans(trace_id);";
+
 const KIND_GAUGE: i64 = 1;
 const KIND_SUM: i64 = 2;
 const KIND_HISTOGRAM: i64 = 3;
@@ -177,6 +236,7 @@ type Reply = oneshot::Sender<Result<(), String>>;
 enum Job {
     Append(Vec<LogRecord>, Reply),
     AppendMetrics(Vec<Point>, Reply),
+    AppendTraces(Vec<Span>, Reply),
     Drop(Signal, u64, u64, Reply),
     DropOldest(u64, oneshot::Sender<Result<bool, String>>),
 }
@@ -221,6 +281,13 @@ impl SqliteLogStore {
                     }
                     Job::AppendMetrics(points, reply) => {
                         let result = store.append_metrics(&points).map_err(|err| err.to_string());
+                        if let Err(err) = &result {
+                            eprintln!("write failed: {err}");
+                        }
+                        let _ = reply.send(result);
+                    }
+                    Job::AppendTraces(spans, reply) => {
+                        let result = store.append_traces(&spans).map_err(|err| err.to_string());
                         if let Err(err) = &result {
                             eprintln!("write failed: {err}");
                         }
@@ -304,6 +371,20 @@ impl telemetry::MetricStore for SqliteLogStore {
         let (reply, committed) = oneshot::channel();
         self.jobs
             .try_send(Job::AppendMetrics(points, reply))
+            .map_err(|_| telemetry::Error::StorageUnavailable)?;
+        match committed.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
+        }
+    }
+}
+
+impl telemetry::TraceStore for SqliteLogStore {
+    async fn append(&self, spans: Vec<Span>) -> Result<(), telemetry::Error> {
+        let (reply, committed) = oneshot::channel();
+        self.jobs
+            .try_send(Job::AppendTraces(spans, reply))
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match committed.await {
             Ok(Ok(())) => Ok(()),
@@ -478,6 +559,7 @@ impl SqliteStore {
         let root = data_dir.to_owned();
         fs::create_dir_all(root.join(Signal::Logs.as_str()))?;
         fs::create_dir_all(root.join(Signal::Metrics.as_str()))?;
+        fs::create_dir_all(root.join(Signal::Traces.as_str()))?;
         Ok(Self {
             root,
             files: Arc::default(),
@@ -595,7 +677,7 @@ impl SqliteStore {
         let schema = match signal {
             Signal::Logs => SCHEMA,
             Signal::Metrics => METRICS_SCHEMA,
-            Signal::Traces => unreachable!("no schema for {signal:?} yet"),
+            Signal::Traces => TRACES_SCHEMA,
         };
         let files = Arc::clone(&self.files);
         let _guard = lock(&files);
@@ -742,6 +824,96 @@ impl SqliteStore {
             tx.commit()?;
         }
         Ok(())
+    }
+
+    fn append_traces(&mut self, spans: &[Span]) -> Result<(), Error> {
+        if self.connections.len() > MAX_CACHED_FILES {
+            self.connections.clear();
+        }
+
+        let mut by_day: BTreeMap<String, Vec<&Span>> = BTreeMap::new();
+        for span in spans {
+            by_day
+                .entry(day(span.start_time_unix_nano))
+                .or_default()
+                .push(span);
+        }
+        for day in by_day.keys() {
+            self.ensure_open(Signal::Traces, day)?;
+        }
+
+        let mut last_resource: Option<(Arc<[KeyValue]>, Vec<u8>)> = None;
+        // ponytail: commits across day files aren't atomic; a failure after the first commit makes a retry duplicate earlier days
+        for (day, spans) in &by_day {
+            let Some(conn) = self.connections.get_mut(&(Signal::Traces, day.clone())) else {
+                continue;
+            };
+            let tx = conn.transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT INTO spans(trace_id, span_id, parent_span_id, trace_state, flags, name,
+                        kind, start_time, end_time, status_code, status_message, scope_name,
+                        scope_version, attributes, resource_attributes, events, links)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                )?;
+                for span in spans {
+                    let resource = match last_resource.take() {
+                        Some(cached) if Arc::ptr_eq(&cached.0, &span.resource_attributes) => cached,
+                        _ => (
+                            Arc::clone(&span.resource_attributes),
+                            encode_attributes(&span.resource_attributes),
+                        ),
+                    };
+                    insert.execute(params![
+                        span.trace_id,
+                        span.span_id,
+                        span.parent_span_id,
+                        span.trace_state,
+                        i64::from(span.flags),
+                        span.name,
+                        span.kind,
+                        i64::try_from(span.start_time_unix_nano)?,
+                        i64::try_from(span.end_time_unix_nano)?,
+                        span.status_code,
+                        span.status_message,
+                        &*span.scope_name,
+                        &*span.scope_version,
+                        encode_attributes(&span.attributes),
+                        resource.1,
+                        encode_events(&span.events),
+                        encode_links(&span.links),
+                    ])?;
+                    last_resource = Some(resource);
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Every span of `trace_id` in every day file, ascending by start time.
+    pub fn scan_trace(&self, trace_id: &[u8]) -> Result<Vec<Span>, Error> {
+        let _guard = lock(&self.files);
+        let dir = self.root.join(Signal::Traces.as_str());
+        let mut out = Vec::new();
+        for (index, owned) in owned_days(&dir, u64::MAX)? {
+            if !owned.contains(&MAIN_EXT) {
+                continue;
+            }
+            let path = self.path(Signal::Traces, &day_name(index));
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let mut select = conn.prepare(
+                "SELECT trace_id, span_id, parent_span_id, trace_state, flags, name, kind,
+                    start_time, end_time, status_code, status_message, scope_name, scope_version,
+                    attributes, resource_attributes, events, links
+                 FROM spans WHERE trace_id = ?1 ORDER BY start_time, rowid",
+            )?;
+            let mut rows = select.query(params![trace_id])?;
+            while let Some(row) = rows.next()? {
+                out.push(read_span(row)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Points with `time_unix_nano` in `range`, ascending by time.
@@ -971,6 +1143,36 @@ fn encode_sorted(attributes: &[KeyValue]) -> Vec<u8> {
     .encode_to_vec()
 }
 
+fn encode_events(events: &[SpanEvent]) -> Vec<u8> {
+    wire::Events {
+        events: events
+            .iter()
+            .map(|event| wire::Event {
+                time_unix_nano: event.time_unix_nano,
+                name: event.name.clone(),
+                attributes: event.attributes.iter().map(key_value_to_wire).collect(),
+            })
+            .collect(),
+    }
+    .encode_to_vec()
+}
+
+fn encode_links(links: &[SpanLink]) -> Vec<u8> {
+    wire::Links {
+        links: links
+            .iter()
+            .map(|link| wire::Link {
+                trace_id: link.trace_id.clone(),
+                span_id: link.span_id.clone(),
+                trace_state: link.trace_state.clone(),
+                attributes: link.attributes.iter().map(key_value_to_wire).collect(),
+                flags: link.flags,
+            })
+            .collect(),
+    }
+    .encode_to_vec()
+}
+
 fn temporality_to_sql(temporality: Temporality) -> i64 {
     match temporality {
         Temporality::Unspecified => 0,
@@ -1100,6 +1302,56 @@ fn read_point(row: &rusqlite::Row<'_>) -> Result<Point, Error> {
         time_unix_nano: u64::try_from(row.get::<_, i64>(8)?)?,
         flags: u32::try_from(row.get::<_, i64>(9)?)?,
         value,
+    })
+}
+
+fn read_span(row: &rusqlite::Row<'_>) -> Result<Span, Error> {
+    let events = wire::Events::decode(row.get::<_, Vec<u8>>(15)?.as_slice())?;
+    let links = wire::Links::decode(row.get::<_, Vec<u8>>(16)?.as_slice())?;
+    Ok(Span {
+        trace_id: row.get(0)?,
+        span_id: row.get(1)?,
+        parent_span_id: row.get(2)?,
+        trace_state: row.get(3)?,
+        flags: u32::try_from(row.get::<_, i64>(4)?)?,
+        name: row.get(5)?,
+        kind: row.get(6)?,
+        start_time_unix_nano: u64::try_from(row.get::<_, i64>(7)?)?,
+        end_time_unix_nano: u64::try_from(row.get::<_, i64>(8)?)?,
+        status_code: row.get(9)?,
+        status_message: row.get(10)?,
+        scope_name: row.get::<_, String>(11)?.into(),
+        scope_version: row.get::<_, String>(12)?.into(),
+        attributes: decode_attributes(&row.get::<_, Vec<u8>>(13)?)?,
+        resource_attributes: Arc::from(decode_attributes(&row.get::<_, Vec<u8>>(14)?)?),
+        events: events
+            .events
+            .into_iter()
+            .map(|event| SpanEvent {
+                time_unix_nano: event.time_unix_nano,
+                name: event.name,
+                attributes: event
+                    .attributes
+                    .into_iter()
+                    .map(key_value_from_wire)
+                    .collect(),
+            })
+            .collect(),
+        links: links
+            .links
+            .into_iter()
+            .map(|link| SpanLink {
+                trace_id: link.trace_id,
+                span_id: link.span_id,
+                trace_state: link.trace_state,
+                attributes: link
+                    .attributes
+                    .into_iter()
+                    .map(key_value_from_wire)
+                    .collect(),
+                flags: link.flags,
+            })
+            .collect(),
     })
 }
 
@@ -2157,11 +2409,19 @@ mod tests {
     fn absent_signal_dir_is_left_absent() {
         let root = temp_dir("drop_absent");
         let mut store = SqliteStore::open(&root).unwrap();
+        fs::remove_dir(root.join("traces")).unwrap();
         let dropped = store
             .drop_before(Signal::Traces, 5 * DAY, 10 * DAY)
             .unwrap();
         assert_eq!(dropped, Dropped::Days(0));
         assert!(!root.join("traces").exists());
+    }
+
+    #[test]
+    fn open_creates_the_traces_directory() {
+        let root = temp_dir("open_traces_dir");
+        SqliteStore::open(&root).unwrap();
+        assert!(root.join("traces").is_dir());
     }
 
     #[test]
@@ -2790,5 +3050,171 @@ mod tests {
         assert_eq!(reader.scan_metrics(0..max + 1).unwrap().len(), 2);
         assert!(reader.scan_metrics(0..10).unwrap().is_empty());
         assert_eq!(reader.scan_metrics(0..11).unwrap().len(), 1);
+    }
+
+    fn span(trace: u8, start: u64, resource: &Arc<[KeyValue]>) -> Span {
+        Span {
+            trace_id: vec![trace; 16],
+            span_id: vec![2; 8],
+            parent_span_id: vec![3; 8],
+            trace_state: "k=v".into(),
+            flags: 257,
+            name: format!("span {start}"),
+            kind: 2,
+            start_time_unix_nano: start,
+            end_time_unix_nano: start + 5,
+            attributes: vec![kv("a", Some(AnyValue::Int(1)))],
+            events: Vec::new(),
+            links: Vec::new(),
+            status_code: 2,
+            status_message: "boom".into(),
+            resource_attributes: Arc::clone(resource),
+            scope_name: "scope".into(),
+            scope_version: "1.0".into(),
+        }
+    }
+
+    fn write_spans(store: &SqliteLogStore, spans: Vec<Span>) {
+        block_on(telemetry::TraceStore::append(store, spans)).unwrap();
+    }
+
+    #[test]
+    fn spans_round_trip() {
+        let dir = temp_dir("span_round_trip");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        let mut full = span(1, 10, &resource);
+        full.events = vec![
+            SpanEvent {
+                time_unix_nano: 11,
+                name: "e1".into(),
+                attributes: vec![kv("ea", Some(AnyValue::String("x".into())))],
+            },
+            SpanEvent {
+                time_unix_nano: 12,
+                name: "e2".into(),
+                attributes: Vec::new(),
+            },
+        ];
+        full.links = vec![SpanLink {
+            trace_id: vec![9; 16],
+            span_id: vec![8; 8],
+            trace_state: "l=1".into(),
+            attributes: vec![kv("la", Some(AnyValue::Bool(true)))],
+            flags: 513,
+        }];
+        let bare = Span {
+            trace_state: String::new(),
+            flags: 0,
+            status_code: 0,
+            status_message: String::new(),
+            attributes: Vec::new(),
+            ..span(1, 20, &resource)
+        };
+        write_spans(&store, vec![full.clone(), bare.clone()]);
+        let reader = SqliteStore::open(&dir).unwrap();
+        assert_eq!(reader.scan_trace(&[1; 16]).unwrap(), [full, bare]);
+    }
+
+    #[test]
+    fn trace_across_midnight_is_read_back_whole() {
+        let dir = temp_dir("span_midnight");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        let spans = vec![span(1, DAY, &resource), span(1, DAY - 1, &resource)];
+        write_spans(&store, spans);
+        assert_eq!(mains(&dir.join("traces")), [0, 1]);
+        let reader = SqliteStore::open(&dir).unwrap();
+        let times: Vec<_> = reader
+            .scan_trace(&[1; 16])
+            .unwrap()
+            .iter()
+            .map(|s| s.start_time_unix_nano)
+            .collect();
+        assert_eq!(times, [DAY - 1, DAY]);
+    }
+
+    #[test]
+    fn scan_trace_returns_only_that_trace() {
+        let dir = temp_dir("span_one_trace");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        write_spans(&store, vec![span(1, 10, &resource), span(2, 11, &resource)]);
+        let reader = SqliteStore::open(&dir).unwrap();
+        assert_eq!(
+            reader.scan_trace(&[2; 16]).unwrap(),
+            [span(2, 11, &resource)]
+        );
+        assert!(reader.scan_trace(&[3; 16]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_the_trace_id_is_indexed() {
+        let dir = temp_dir("span_indexes");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        write_spans(&store, vec![span(1, 10, &attrs("svc"))]);
+        let conn = Connection::open(dir.join("traces").join("1970-01-01.sqlite")).unwrap();
+        let mut select = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND tbl_name = 'spans' AND name NOT LIKE 'sqlite_autoindex%'",
+            )
+            .unwrap();
+        let names: Vec<String> = select
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, ["spans_trace_id"]);
+    }
+
+    #[test]
+    fn port_drops_old_trace_days_and_keeps_today() {
+        let dir = temp_dir("span_port_drop");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        write_spans(
+            &store,
+            vec![span(1, 10, &resource), span(1, 10 * DAY + 1, &resource)],
+        );
+        block_on(telemetry::PartitionStore::drop_partitions_before(
+            &store,
+            Signal::Traces,
+            5 * DAY,
+            10 * DAY + 2,
+        ))
+        .unwrap();
+        assert_eq!(mains(&dir.join("traces")), [10]);
+    }
+
+    #[test]
+    fn port_drops_the_oldest_trace_day() {
+        let dir = temp_dir("span_port_oldest");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        write_spans(
+            &store,
+            vec![span(1, 10, &resource), span(1, 10 * DAY + 1, &resource)],
+        );
+        let now = 10 * DAY + 2;
+        assert!(block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+        assert_eq!(mains(&dir.join("traces")), [10]);
+    }
+
+    #[test]
+    fn dead_writer_cannot_append_traces() {
+        let (jobs, queue) = mpsc::channel(1);
+        drop(queue);
+        let (reads, _) = mpsc::channel(1);
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
+        let spans = vec![span(1, 1, &attrs("svc"))];
+        assert!(matches!(
+            block_on(telemetry::TraceStore::append(&store, spans)),
+            Err(telemetry::Error::StorageUnavailable)
+        ));
     }
 }

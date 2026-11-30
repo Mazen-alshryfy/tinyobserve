@@ -21,6 +21,8 @@ pub const MAX_RECORDS: usize = 50_000;
 pub const MAX_POINTS: usize = 50_000;
 // 4 requests in flight x 16 MiB = 64 MiB worst case.
 pub const MAX_EXPANDED_BYTES: usize = 16 << 20;
+// A span is about twice a log record in memory, so this holds the same memory as 50,000 records.
+pub const MAX_SPANS: usize = 25_000;
 const MAX_DEPTH: usize = 100;
 
 #[derive(Clone, PartialEq, Message)]
@@ -278,6 +280,104 @@ pub struct ExportMetricsPartialSuccess {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct ExportTraceServiceRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub resource_spans: Vec<ResourceSpans>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ResourceSpans {
+    #[prost(message, optional, tag = "1")]
+    pub resource: Option<Resource>,
+    #[prost(message, repeated, tag = "2")]
+    pub scope_spans: Vec<ScopeSpans>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ScopeSpans {
+    #[prost(message, optional, tag = "1")]
+    pub scope: Option<InstrumentationScope>,
+    #[prost(message, repeated, tag = "2")]
+    pub spans: Vec<Span>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Span {
+    #[prost(bytes = "vec", tag = "1")]
+    pub trace_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub span_id: Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub trace_state: String,
+    #[prost(bytes = "vec", tag = "4")]
+    pub parent_span_id: Vec<u8>,
+    #[prost(string, tag = "5")]
+    pub name: String,
+    #[prost(int32, tag = "6")]
+    pub kind: i32,
+    #[prost(fixed64, tag = "7")]
+    pub start_time_unix_nano: u64,
+    #[prost(fixed64, tag = "8")]
+    pub end_time_unix_nano: u64,
+    #[prost(message, repeated, tag = "9")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(message, repeated, tag = "11")]
+    pub events: Vec<SpanEvent>,
+    #[prost(message, repeated, tag = "13")]
+    pub links: Vec<SpanLink>,
+    #[prost(message, optional, tag = "15")]
+    pub status: Option<SpanStatus>,
+    #[prost(fixed32, tag = "16")]
+    pub flags: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SpanEvent {
+    #[prost(fixed64, tag = "1")]
+    pub time_unix_nano: u64,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(message, repeated, tag = "3")]
+    pub attributes: Vec<KeyValue>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SpanLink {
+    #[prost(bytes = "vec", tag = "1")]
+    pub trace_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub span_id: Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub trace_state: String,
+    #[prost(message, repeated, tag = "4")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(fixed32, tag = "6")]
+    pub flags: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SpanStatus {
+    #[prost(string, tag = "2")]
+    pub message: String,
+    #[prost(int32, tag = "3")]
+    pub code: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExportTraceServiceResponse {
+    #[prost(message, optional, tag = "1")]
+    pub partial_success: Option<ExportTracePartialSuccess>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExportTracePartialSuccess {
+    #[prost(int64, tag = "1")]
+    pub rejected_spans: i64,
+    #[prost(string, tag = "2")]
+    pub error_message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct Status {
     #[prost(int32, tag = "1")]
     pub code: i32,
@@ -299,6 +399,10 @@ pub fn decode(body: &[u8], gzip: bool) -> Result<ExportLogsServiceRequest, Decod
 
 pub fn decode_metrics(body: &[u8], gzip: bool) -> Result<ExportMetricsServiceRequest, DecodeError> {
     decode_with(body, gzip, Kind::MetricsRequest, MAX_POINTS)
+}
+
+pub fn decode_traces(body: &[u8], gzip: bool) -> Result<ExportTraceServiceRequest, DecodeError> {
+    decode_with(body, gzip, Kind::TracesRequest, MAX_SPANS)
 }
 
 fn decode_with<T: Message + Default>(
@@ -347,6 +451,12 @@ enum Kind {
     NumberPoint,
     HistogramPoint,
     SetAsidePoint,
+    TracesRequest,
+    ResourceSpans,
+    ScopeSpans,
+    Span,
+    SpanEvent,
+    SpanLink,
 }
 
 fn child(parent: Kind, field: u64) -> Option<Kind> {
@@ -366,6 +476,13 @@ fn child(parent: Kind, field: u64) -> Option<Kind> {
         (NumberData, 1) => NumberPoint,
         (HistogramData, 1) => HistogramPoint,
         (SetAsideData, 1) => SetAsidePoint,
+        (TracesRequest, 1) => ResourceSpans,
+        (ResourceSpans, 1) => Resource,
+        (ResourceSpans, 2) => ScopeSpans,
+        (ScopeSpans, 2) => Span,
+        (Span, 11) => SpanEvent,
+        (Span, 13) => SpanLink,
+        (Span, 9) | (SpanEvent, 3) | (SpanLink, 4) => KeyValue,
         (NumberPoint, 7) | (HistogramPoint, 9) => KeyValue,
         (Resource, 1) | (LogRecord, 6) | (KeyValueList, 1) => KeyValue,
         (LogRecord, 5) | (KeyValue, 2) | (ArrayValue, 1) => AnyValue,
@@ -431,6 +548,7 @@ fn count_items(
                             | Kind::NumberPoint
                             | Kind::HistogramPoint
                             | Kind::SetAsidePoint
+                            | Kind::Span
                     ));
                     if counts.items > MAX_ITEMS || counts.records > counts.max_records {
                         return Err(DecodeError::TooLarge);
@@ -607,6 +725,80 @@ pub fn into_points(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    Ok((out, set_aside))
+}
+
+fn valid_id(id: &[u8], len: usize) -> bool {
+    id.len() == len && id.iter().any(|byte| *byte != 0)
+}
+
+/// Stored spans plus the count set aside for a missing or invalid trace or span ID.
+pub fn into_spans(
+    req: ExportTraceServiceRequest,
+) -> Result<(Vec<telemetry::Span>, u64), DecodeError> {
+    let mut out = Vec::new();
+    let mut set_aside = 0u64;
+    let mut expanded = 0usize;
+    for resource_spans in req.resource_spans {
+        let resource = resource_spans.resource.unwrap_or_default();
+        let resource_len = resource.encoded_len();
+        let resource: Arc<[telemetry::KeyValue]> =
+            resource.attributes.into_iter().map(key_value).collect();
+        for scope_spans in resource_spans.scope_spans {
+            let scope = scope_spans.scope.unwrap_or_default();
+            let per_span = resource_len + scope.name.len() + scope.version.len();
+            let scope_name: Arc<str> = Arc::from(scope.name);
+            let scope_version: Arc<str> = Arc::from(scope.version);
+            expanded = expanded.saturating_add(per_span.saturating_mul(scope_spans.spans.len()));
+            if expanded > MAX_EXPANDED_BYTES {
+                return Err(DecodeError::TooLarge);
+            }
+            for span in scope_spans.spans {
+                if !valid_id(&span.trace_id, 16) || !valid_id(&span.span_id, 8) {
+                    set_aside += 1;
+                    continue;
+                }
+                let status = span.status.unwrap_or_default();
+                out.push(telemetry::Span {
+                    trace_id: span.trace_id,
+                    span_id: span.span_id,
+                    parent_span_id: span.parent_span_id,
+                    trace_state: span.trace_state,
+                    flags: span.flags,
+                    name: span.name,
+                    kind: span.kind,
+                    start_time_unix_nano: span.start_time_unix_nano,
+                    end_time_unix_nano: span.end_time_unix_nano,
+                    attributes: span.attributes.into_iter().map(key_value).collect(),
+                    events: span
+                        .events
+                        .into_iter()
+                        .map(|event| telemetry::SpanEvent {
+                            time_unix_nano: event.time_unix_nano,
+                            name: event.name,
+                            attributes: event.attributes.into_iter().map(key_value).collect(),
+                        })
+                        .collect(),
+                    links: span
+                        .links
+                        .into_iter()
+                        .map(|link| telemetry::SpanLink {
+                            trace_id: link.trace_id,
+                            span_id: link.span_id,
+                            trace_state: link.trace_state,
+                            attributes: link.attributes.into_iter().map(key_value).collect(),
+                            flags: link.flags,
+                        })
+                        .collect(),
+                    status_code: status.code,
+                    status_message: status.message,
+                    resource_attributes: Arc::clone(&resource),
+                    scope_name: Arc::clone(&scope_name),
+                    scope_version: Arc::clone(&scope_version),
+                });
             }
         }
     }
@@ -1376,5 +1568,270 @@ mod tests {
             )],
         )]);
         assert!(matches!(into_points(req), Err(DecodeError::TooLarge)));
+    }
+
+    #[test]
+    fn decodes_every_span_field() {
+        let attr = [ld(0x0A, b"k"), ld(0x12, &ld(0x0A, b"v"))].concat();
+        let event = [
+            vec![0x09],
+            3u64.to_le_bytes().to_vec(),
+            ld(0x12, b"ev"),
+            ld(0x1A, &attr),
+        ]
+        .concat();
+        let link = [
+            ld(0x0A, &[0xCC; 16]),
+            ld(0x12, &[0xDD; 8]),
+            ld(0x1A, b"ls"),
+            ld(0x22, &attr),
+            vec![0x35],
+            9u32.to_le_bytes().to_vec(),
+        ]
+        .concat();
+        let status = [ld(0x12, b"bad"), vec![0x18, 2]].concat();
+        let span = [
+            ld(0x0A, &[0xAA; 16]),
+            ld(0x12, &[0xBB; 8]),
+            ld(0x1A, b"ts"),
+            ld(0x22, &[0xEE; 8]),
+            ld(0x2A, b"op"),
+            vec![0x30, 2],
+            vec![0x39],
+            1u64.to_le_bytes().to_vec(),
+            vec![0x41],
+            2u64.to_le_bytes().to_vec(),
+            ld(0x4A, &attr),
+            ld(0x5A, &event),
+            ld(0x6A, &link),
+            ld(0x7A, &status),
+            vec![0x85, 0x01],
+            0x101u32.to_le_bytes().to_vec(),
+        ]
+        .concat();
+        let scope = [
+            ld(0x0A, &[ld(0x0A, b"lib"), ld(0x12, b"1.0")].concat()),
+            ld_long(0x12, &span),
+        ]
+        .concat();
+        let res_attr = [ld(0x0A, b"service.name"), ld(0x12, &ld(0x0A, b"svc"))].concat();
+        let resource_spans = [ld(0x0A, &ld(0x0A, &res_attr)), ld_long(0x12, &scope)].concat();
+        let wire = ld_long(0x0A, &resource_spans);
+
+        let req = decode_traces(&wire, false).unwrap();
+        let found = &req.resource_spans[0];
+        assert_eq!(
+            found.resource.as_ref().unwrap().attributes,
+            vec![kv("service.name", Value::StringValue("svc".into()))]
+        );
+        let scope = found.scope_spans[0].scope.as_ref().unwrap();
+        assert_eq!(
+            (scope.name.as_str(), scope.version.as_str()),
+            ("lib", "1.0")
+        );
+        let span = &found.scope_spans[0].spans[0];
+        let attrs = vec![kv("k", Value::StringValue("v".into()))];
+        assert_eq!(span.trace_id, vec![0xAA; 16]);
+        assert_eq!(span.span_id, vec![0xBB; 8]);
+        assert_eq!(span.trace_state, "ts");
+        assert_eq!(span.parent_span_id, vec![0xEE; 8]);
+        assert_eq!((span.name.as_str(), span.kind), ("op", 2));
+        assert_eq!((span.start_time_unix_nano, span.end_time_unix_nano), (1, 2));
+        assert_eq!(span.attributes, attrs);
+        assert_eq!(span.flags, 0x101);
+        let event = &span.events[0];
+        assert_eq!((event.time_unix_nano, event.name.as_str()), (3, "ev"));
+        assert_eq!(event.attributes, attrs);
+        let link = &span.links[0];
+        assert_eq!(link.trace_id, vec![0xCC; 16]);
+        assert_eq!(link.span_id, vec![0xDD; 8]);
+        assert_eq!((link.trace_state.as_str(), link.flags), ("ls", 9));
+        assert_eq!(link.attributes, attrs);
+        let status = span.status.as_ref().unwrap();
+        assert_eq!((status.message.as_str(), status.code), ("bad", 2));
+    }
+
+    fn empty_spans_wire(count: usize) -> Vec<u8> {
+        let scope_spans = [0x12, 0x00].repeat(count);
+        ld_long(0x0A, &ld_long(0x12, &scope_spans))
+    }
+
+    #[test]
+    fn too_many_spans_is_too_large() {
+        let wire = empty_spans_wire(MAX_SPANS + 1);
+        assert!(matches!(
+            decode_traces(&wire, false),
+            Err(DecodeError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn exactly_the_span_limit_is_accepted() {
+        let wire = empty_spans_wire(MAX_SPANS);
+        let req = decode_traces(&wire, false).unwrap();
+        assert_eq!(req.resource_spans[0].scope_spans[0].spans.len(), MAX_SPANS);
+    }
+
+    #[test]
+    fn too_many_span_event_attributes_is_too_large() {
+        let event = ld_long(0x5A, &[0x1A, 0x00].repeat(MAX_ITEMS + 50_000));
+        let span = ld_long(0x12, &event);
+        let resource_spans = ld_long(0x12, &span);
+        let wire = ld_long(0x0A, &resource_spans);
+        assert!(matches!(
+            decode_traces(&wire, false),
+            Err(DecodeError::TooLarge)
+        ));
+    }
+
+    fn id_span(trace_id: &[u8], span_id: &[u8]) -> Span {
+        Span {
+            trace_id: trace_id.to_vec(),
+            span_id: span_id.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn good_span() -> Span {
+        id_span(&[1; 16], &[2; 8])
+    }
+
+    fn resource_spans(service: &str, spans: Vec<Span>) -> ResourceSpans {
+        ResourceSpans {
+            resource: Some(Resource {
+                attributes: vec![kv("service.name", Value::StringValue(service.into()))],
+            }),
+            scope_spans: vec![ScopeSpans {
+                scope: Some(InstrumentationScope {
+                    name: "lib".into(),
+                    version: "1.0".into(),
+                }),
+                spans,
+            }],
+        }
+    }
+
+    fn traces_request(resource_spans: Vec<ResourceSpans>) -> ExportTraceServiceRequest {
+        ExportTraceServiceRequest { resource_spans }
+    }
+
+    #[test]
+    fn spans_translate_with_events_links_and_status() {
+        let attrs = vec![kv("k", Value::IntValue(1))];
+        let span = Span {
+            trace_state: "ts".into(),
+            parent_span_id: vec![3; 8],
+            name: "op".into(),
+            kind: 2,
+            start_time_unix_nano: 5,
+            end_time_unix_nano: 6,
+            attributes: attrs.clone(),
+            events: vec![SpanEvent {
+                time_unix_nano: 7,
+                name: "ev".into(),
+                attributes: attrs.clone(),
+            }],
+            links: vec![SpanLink {
+                trace_id: vec![4; 16],
+                span_id: vec![5; 8],
+                trace_state: "ls".into(),
+                attributes: attrs,
+                flags: 9,
+            }],
+            status: Some(SpanStatus {
+                message: "bad".into(),
+                code: 2,
+            }),
+            flags: 257,
+            ..good_span()
+        };
+        let req = traces_request(vec![resource_spans("svc", vec![span, good_span()])]);
+        let (spans, set_aside) = into_spans(req).unwrap();
+        assert_eq!(set_aside, 0);
+        let kept = &spans[0];
+        assert_eq!(kept.trace_id, vec![1; 16]);
+        assert_eq!(kept.span_id, vec![2; 8]);
+        assert_eq!(kept.parent_span_id, vec![3; 8]);
+        assert_eq!((kept.trace_state.as_str(), kept.flags), ("ts", 257));
+        assert_eq!((kept.name.as_str(), kept.kind), ("op", 2));
+        assert_eq!((kept.start_time_unix_nano, kept.end_time_unix_nano), (5, 6));
+        assert_eq!((kept.status_code, kept.status_message.as_str()), (2, "bad"));
+        assert_eq!(&*kept.scope_name, "lib");
+        assert_eq!(&*kept.scope_version, "1.0");
+        let attrs = vec![telemetry::KeyValue {
+            key: "k".into(),
+            value: Some(telemetry::AnyValue::Int(1)),
+        }];
+        assert_eq!(kept.attributes, attrs);
+        assert_eq!(
+            kept.events,
+            [telemetry::SpanEvent {
+                time_unix_nano: 7,
+                name: "ev".into(),
+                attributes: attrs.clone(),
+            }]
+        );
+        assert_eq!(
+            kept.links,
+            [telemetry::SpanLink {
+                trace_id: vec![4; 16],
+                span_id: vec![5; 8],
+                trace_state: "ls".into(),
+                attributes: attrs,
+                flags: 9,
+            }]
+        );
+        assert_eq!(spans[1].status_code, 0);
+        assert_eq!(spans[1].status_message, "");
+    }
+
+    #[test]
+    fn spans_of_one_resource_share_the_arc() {
+        let req = traces_request(vec![
+            resource_spans("a", vec![good_span(), good_span()]),
+            resource_spans("b", vec![good_span()]),
+        ]);
+        let (spans, _) = into_spans(req).unwrap();
+        assert!(Arc::ptr_eq(
+            &spans[0].resource_attributes,
+            &spans[1].resource_attributes
+        ));
+        assert!(!Arc::ptr_eq(
+            &spans[0].resource_attributes,
+            &spans[2].resource_attributes
+        ));
+        assert!(Arc::ptr_eq(&spans[0].scope_name, &spans[1].scope_name));
+    }
+
+    #[test]
+    fn spans_with_invalid_ids_are_set_aside_and_counted() {
+        let bad_ids: [&[u8]; 3] = [&[], &[1; 3], &[0; 16]];
+        let mut spans = vec![good_span()];
+        for bad in bad_ids {
+            spans.push(id_span(bad, &[2; 8]));
+        }
+        let bad_span_ids: [&[u8]; 3] = [&[], &[2; 3], &[0; 8]];
+        for bad in bad_span_ids {
+            spans.push(id_span(&[1; 16], bad));
+        }
+        let (kept, set_aside) =
+            into_spans(traces_request(vec![resource_spans("svc", spans)])).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(set_aside, 6);
+    }
+
+    #[test]
+    fn copying_scope_data_into_every_span_is_bounded() {
+        let req = traces_request(vec![ResourceSpans {
+            resource: None,
+            scope_spans: vec![ScopeSpans {
+                scope: Some(InstrumentationScope {
+                    name: "x".repeat(1 << 20),
+                    version: String::new(),
+                }),
+                spans: vec![good_span(); 100],
+            }],
+        }]);
+        assert!(matches!(into_spans(req), Err(DecodeError::TooLarge)));
     }
 }

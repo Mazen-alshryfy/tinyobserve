@@ -13,10 +13,11 @@ use tinyobserve_telemetry as telemetry;
 use tinyobserve_telemetry_otlp::any_value::Value;
 use tinyobserve_telemetry_otlp::{
     AnyValue, Empty, ExportLogsServiceRequest, ExportMetricsServiceRequest,
-    ExportMetricsServiceResponse, Gauge, Histogram, HistogramDataPoint, InstrumentationScope,
-    KeyValue, LogRecord, MAX_BODY_BYTES, MAX_DECODED_BYTES, MAX_ITEMS, MAX_POINTS, MAX_RECORDS,
-    Metric, NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ScopeLogs, ScopeMetrics,
-    SetAside, Status, Sum, metric, number_data_point,
+    ExportMetricsServiceResponse, ExportTraceServiceRequest, ExportTraceServiceResponse, Gauge,
+    Histogram, HistogramDataPoint, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
+    MAX_DECODED_BYTES, MAX_ITEMS, MAX_POINTS, MAX_RECORDS, MAX_SPANS, Metric, NumberDataPoint,
+    Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs, ScopeMetrics, ScopeSpans,
+    SetAside, Span, SpanEvent, SpanLink, SpanStatus, Status, Sum, metric, number_data_point,
 };
 use tinyobserve_telemetry_sqlite::SqliteStore;
 
@@ -117,6 +118,10 @@ impl Server {
         self.post_to("/v1/metrics", &[AUTH, PROTO], body)
     }
 
+    fn post_traces(&self, body: &[u8]) -> Response {
+        self.post_to("/v1/traces", &[AUTH, PROTO], body)
+    }
+
     fn post_valid(&self, body: &[u8]) -> Response {
         self.post(&[AUTH, PROTO], body)
     }
@@ -136,6 +141,15 @@ impl Server {
         SqliteStore::open(&self.data_dir)
             .unwrap()
             .scan_metrics(0..i64::MAX as u64 + 1)
+            .unwrap()
+    }
+
+    fn stored_spans(mut self, trace_id: &[u8]) -> Vec<telemetry::Span> {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        SqliteStore::open(&self.data_dir)
+            .unwrap()
+            .scan_trace(trace_id)
             .unwrap()
     }
 
@@ -419,8 +433,8 @@ fn get_is_method_not_allowed() {
 
 #[test]
 fn other_signal_paths_are_not_found() {
-    let server = Server::start("traces");
-    let response = exchange(server.addr, "POST", "/v1/traces", &[AUTH, PROTO], &[]);
+    let server = Server::start("other_paths");
+    let response = exchange(server.addr, "POST", "/v1/profiles", &[AUTH, PROTO], &[]);
     assert_eq!(response.status, 404);
     assert_eq!(response.status_message().code, 5);
     server.expect_ok();
@@ -795,7 +809,7 @@ fn expired_day_files_are_deleted_at_startup() {
 #[test]
 fn unknown_path_wins_over_a_missing_token() {
     let server = Server::start("path_before_token");
-    let response = exchange(server.addr, "POST", "/v1/traces", &[PROTO], &[]);
+    let response = exchange(server.addr, "POST", "/v1/profiles", &[PROTO], &[]);
     assert_eq!(response.status, 404);
     assert_eq!(response.status_message().code, 5);
     server.expect_ok();
@@ -1233,4 +1247,301 @@ fn expired_metrics_day_files_are_deleted_at_startup() {
     }
     assert!(data.join("metrics").join(today).exists());
     assert_eq!(server.stored_points().len(), 4);
+}
+
+fn span(trace: u8, id: u8, parent: u8, start: u64) -> Span {
+    Span {
+        trace_id: vec![trace; 16],
+        span_id: vec![id; 8],
+        parent_span_id: if parent == 0 {
+            Vec::new()
+        } else {
+            vec![parent; 8]
+        },
+        name: format!("span {id}"),
+        start_time_unix_nano: start,
+        end_time_unix_nano: start + 10,
+        ..Default::default()
+    }
+}
+
+fn resource_spans(service: &str, spans: Vec<Span>) -> ResourceSpans {
+    ResourceSpans {
+        resource: Some(Resource {
+            attributes: vec![KeyValue {
+                key: "service.name".into(),
+                value: string(service),
+            }],
+        }),
+        scope_spans: vec![ScopeSpans {
+            scope: Some(InstrumentationScope {
+                name: "timonier::http".into(),
+                version: "1.0".into(),
+            }),
+            spans,
+        }],
+    }
+}
+
+fn export_traces(resource_spans: Vec<ResourceSpans>) -> Vec<u8> {
+    ExportTraceServiceRequest { resource_spans }.encode_to_vec()
+}
+
+fn trace_partial_success(response: &Response) -> (i64, String) {
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.header("content-type"),
+        Some("application/x-protobuf")
+    );
+    let reply = ExportTraceServiceResponse::decode(response.body.as_slice()).unwrap();
+    let partial = reply.partial_success.unwrap();
+    (partial.rejected_spans, partial.error_message)
+}
+
+fn one_span_batch(trace: u8, id: u8, start: u64) -> Vec<u8> {
+    export_traces(vec![resource_spans(
+        "timonier",
+        vec![span(trace, id, 0, start)],
+    )])
+}
+
+#[test]
+fn timonier_trace_is_stored_whole() {
+    let server = Server::start("traces_stored");
+    let now = now_nanos();
+    let attr = |key: &str, value: &str| KeyValue {
+        key: key.into(),
+        value: string(value),
+    };
+    let root = Span {
+        kind: 2,
+        trace_state: "vendor=1".into(),
+        flags: 257,
+        attributes: vec![
+            attr("client.address", "10.0.0.7"),
+            attr("http.route", "/health"),
+        ],
+        status: Some(SpanStatus {
+            message: "upstream failed".into(),
+            code: 2,
+        }),
+        ..span(1, 1, 0, now)
+    };
+    let child = Span {
+        kind: 3,
+        attributes: vec![attr("peer.service", "db")],
+        events: vec![SpanEvent {
+            time_unix_nano: now + 1002,
+            name: "retry".into(),
+            attributes: vec![attr("attempt", "2")],
+        }],
+        links: vec![SpanLink {
+            trace_id: vec![9; 16],
+            span_id: vec![8; 8],
+            trace_state: "l=1".into(),
+            attributes: vec![attr("why", "batch")],
+            flags: 513,
+        }],
+        ..span(1, 2, 1, now + 1000)
+    };
+    let body = export_traces(vec![resource_spans("timonier", vec![root, child])]);
+    let response = server.post_traces(&body);
+    assert_eq!(response.status, 200);
+    assert!(response.body.is_empty());
+
+    let spans = server.stored_spans(&[1; 16]);
+    assert_eq!(spans.len(), 2);
+    let text = |key: &str, value: &str| telemetry::KeyValue {
+        key: key.into(),
+        value: Some(telemetry::AnyValue::String(value.into())),
+    };
+    let root = &spans[0];
+    assert_eq!(root.span_id, vec![1; 8]);
+    assert!(root.parent_span_id.is_empty());
+    assert_eq!((root.name.as_str(), root.kind), ("span 1", 2));
+    assert_eq!((root.trace_state.as_str(), root.flags), ("vendor=1", 257));
+    assert_eq!(
+        (root.start_time_unix_nano, root.end_time_unix_nano),
+        (now, now + 10)
+    );
+    assert_eq!(
+        root.attributes,
+        [
+            text("client.address", "10.0.0.7"),
+            text("http.route", "/health")
+        ]
+    );
+    assert_eq!(
+        (root.status_code, root.status_message.as_str()),
+        (2, "upstream failed")
+    );
+    assert_eq!(
+        root.resource_attributes[0],
+        text("service.name", "timonier")
+    );
+    assert_eq!(
+        (&*root.scope_name, &*root.scope_version),
+        ("timonier::http", "1.0")
+    );
+
+    let child = &spans[1];
+    assert_eq!(child.span_id, vec![2; 8]);
+    assert_eq!(child.parent_span_id, vec![1; 8]);
+    assert_eq!(child.kind, 3);
+    assert_eq!(child.attributes, [text("peer.service", "db")]);
+    assert_eq!(
+        child.events,
+        [telemetry::SpanEvent {
+            time_unix_nano: now + 1002,
+            name: "retry".into(),
+            attributes: vec![text("attempt", "2")],
+        }]
+    );
+    assert_eq!(
+        child.links,
+        [telemetry::SpanLink {
+            trace_id: vec![9; 16],
+            span_id: vec![8; 8],
+            trace_state: "l=1".into(),
+            attributes: vec![text("why", "batch")],
+            flags: 513,
+        }]
+    );
+    assert_eq!(child.status_code, 0);
+    assert!(child.status_message.is_empty());
+}
+
+#[test]
+fn trace_crossing_midnight_is_read_back_whole() {
+    let server = Server::start("traces_midnight");
+    let midnight = now_nanos() / DAY * DAY;
+    let body = export_traces(vec![resource_spans(
+        "timonier",
+        vec![span(1, 1, 0, midnight), span(1, 2, 1, midnight - 1)],
+    )]);
+    assert_eq!(server.post_traces(&body).status, 200);
+    assert_eq!(server.day_files("traces").len(), 2);
+
+    let spans = server.stored_spans(&[1; 16]);
+    let starts: Vec<_> = spans.iter().map(|s| s.start_time_unix_nano).collect();
+    assert_eq!(starts, [midnight - 1, midnight]);
+}
+
+#[test]
+fn gzip_traces_are_accepted_and_stored() {
+    let server = Server::start("traces_gzip");
+    let body = gzip(&one_span_batch(1, 1, now_nanos()));
+    let response = server.post_to(
+        "/v1/traces",
+        &[AUTH, PROTO, ("content-encoding", "gzip")],
+        &body,
+    );
+    assert_eq!(response.status, 200);
+    assert_eq!(server.stored_spans(&[1; 16]).len(), 1);
+}
+
+#[test]
+fn traces_need_a_valid_token() {
+    let server = Server::start("traces_unauthorized");
+    let body = one_span_batch(1, 1, now_nanos());
+    for headers in [vec![("authorization", "Bearer nope"), PROTO], vec![PROTO]] {
+        let response = server.post_to("/v1/traces", &headers, &body);
+        assert_eq!(response.status, 401);
+        assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+    }
+    assert!(server.day_files("traces").is_empty());
+    assert_eq!(server.post_traces(&body).status, 200);
+}
+
+#[test]
+fn too_many_spans_are_refused() {
+    let server = Server::start("traces_many_spans");
+    let spans = vec![Span::default(); MAX_SPANS + 1];
+    let response = server.post_traces(&export_traces(vec![resource_spans("timonier", spans)]));
+    assert_eq!(response.status, 413);
+    assert_eq!(response.status_message().code, 8);
+    let valid = one_span_batch(1, 1, now_nanos());
+    assert_eq!(server.post_traces(&valid).status, 200);
+}
+
+#[test]
+fn spans_with_invalid_ids_are_set_aside() {
+    let server = Server::start("traces_set_aside");
+    let now = now_nanos();
+    let no_trace = Span {
+        trace_id: Vec::new(),
+        ..span(1, 2, 0, now)
+    };
+    let zero_span = Span {
+        span_id: vec![0; 8],
+        ..span(1, 3, 0, now)
+    };
+    let body = export_traces(vec![resource_spans(
+        "timonier",
+        vec![span(1, 1, 0, now), no_trace, zero_span],
+    )]);
+    let (rejected, message) = trace_partial_success(&server.post_traces(&body));
+    assert_eq!(rejected, 2);
+    assert!(!message.is_empty());
+
+    let spans = server.stored_spans(&[1; 16]);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].span_id, vec![1; 8]);
+}
+
+#[test]
+fn disk_above_cap_covers_traces() {
+    const TEST: &str = "traces_disk_cap";
+    let server = Server::start(TEST);
+    let now = now_nanos();
+    let old = one_span_batch(1, 1, now - 3 * DAY);
+    assert_eq!(server.post_traces(&old).status, 200);
+    assert_eq!(server.post_traces(&one_span_batch(2, 1, now)).status, 200);
+    let both = server.day_files("traces");
+    assert_eq!(both.len(), 2);
+
+    // A cap of 1 relies on the host disk being more than 1% used.
+    let server = server.restart_with_cap(TEST, 1);
+    assert_eq!(server.day_files("traces"), [both[1].clone()]);
+
+    assert_disk_full(&server.post_traces(&one_span_batch(3, 1, now)));
+
+    assert_eq!(server.stored_spans(&[2; 16]).len(), 1);
+}
+
+#[test]
+fn all_invalid_span_batch_is_acknowledged_when_disk_is_full() {
+    const TEST: &str = "traces_set_aside_full";
+    let server = Server::start(TEST).restart_with_cap(TEST, 1);
+    assert_disk_full(&server.post_traces(&one_span_batch(1, 1, now_nanos())));
+
+    let invalid = Span {
+        trace_id: Vec::new(),
+        ..span(1, 1, 0, now_nanos())
+    };
+    let body = export_traces(vec![resource_spans("timonier", vec![invalid])]);
+    let (rejected, _) = trace_partial_success(&server.post_traces(&body));
+    assert_eq!(rejected, 1);
+    assert!(server.stored_spans(&[1; 16]).is_empty());
+}
+
+#[test]
+fn expired_traces_day_files_are_deleted_at_startup() {
+    const TEST: &str = "traces_retention_startup";
+    let server = Server::start(TEST);
+    let first = one_span_batch(1, 1, now_nanos());
+    assert_eq!(server.post_traces(&first).status, 200);
+    let data = server.data_dir.clone();
+    let today = server.day_files("traces").remove(0);
+    for file in ["1970-01-01.sqlite", "1970-01-01.sqlite-wal"] {
+        fs::write(data.join("traces").join(file), b"x").unwrap();
+    }
+
+    let server = server.restart(TEST);
+
+    for gone in ["1970-01-01.sqlite", "1970-01-01.sqlite-wal"] {
+        assert!(!data.join("traces").join(gone).exists(), "{gone}");
+    }
+    assert!(data.join("traces").join(today).exists());
+    assert_eq!(server.stored_spans(&[1; 16]).len(), 1);
 }

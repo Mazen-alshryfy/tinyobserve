@@ -1,6 +1,6 @@
 # Install tinyobserve on a Linux VM
 
-This guide installs a release as a hardened systemd service, connects an OpenTelemetry Collector that sends logs and metrics to it, and checks that logs arrive. tinyobserve speaks plain HTTP. Keep both listeners on loopback and reach the UI through an SSH tunnel.
+This guide installs a release as a hardened systemd service, connects an OpenTelemetry Collector that sends logs, metrics and traces to it, and checks that logs arrive. tinyobserve speaks plain HTTP. Keep both listeners on loopback and reach the UI through an SSH tunnel.
 
 ## Prerequisites
 
@@ -153,7 +153,7 @@ Export the ingest token to the collector service, for example with `sudo systemc
 Environment=TINYOBSERVE_INGEST_TOKEN=<the ingest token>
 ```
 
-Use this collector config. If the collector already has receivers, keep them and list them under `service.pipelines.logs.receivers` and `service.pipelines.metrics.receivers`. The `otlp` receiver here is only an example.
+Use this collector config. If the collector already has receivers, keep them and list them under `service.pipelines.logs.receivers` and `service.pipelines.metrics.receivers` and `service.pipelines.traces.receivers`. The `otlp` receiver here is only an example.
 
 ```yaml
 extensions:
@@ -194,20 +194,28 @@ service:
       receivers: [otlp]
       processors: [batch]
       exporters: [otlphttp]
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp]
 ```
 
-The metrics pipeline uses the same receivers, processors and exporter as the logs pipeline. The exporter appends `/v1/logs` and `/v1/metrics` to the endpoint. tinyobserve accepts only `application/x-protobuf` with a bearer token, so `encoding: proto` is required.
+The metrics and traces pipelines use the same receivers, processors and exporter as the logs pipeline. The exporter appends `/v1/logs`, `/v1/metrics` and `/v1/traces` to the endpoint. tinyobserve accepts only `application/x-protobuf` with a bearer token, so `encoding: proto` is required.
 
 tinyobserve answers 413 in these cases:
 
-- The request holds more than 50,000 records or data points.
+- The request holds more than 50,000 records or data points, or more than 25,000 spans.
 - The body is over 4 MiB, or over 8 MiB once decoded.
-- The records, once expanded in memory, exceed a 16 MiB budget. Each record counts the resource and scope data it shares with its batch, and each data point counts its resource, name and unit, so this can happen below 8 MiB decoded when large resource attributes repeat across many records or data points.
+- The records, once expanded in memory, exceed a 16 MiB budget. Each record counts the resource and scope data it shares with its batch, each data point counts its resource, name and unit, and each span counts its resource and scope data, so this can happen below 8 MiB decoded when large resource attributes repeat across many records, data points or spans.
 - The request holds more than 200,000 nested protobuf messages (resources, groups of records, records, attributes and their values, including array and key-value list values).
 
 The collector does not retry a batch rejected with 413, so those logs are lost. Keep `send_batch_max_size` modest to stay under these limits. At 2048 records, a batch stays under the 8 MiB decoded limit while records average under 4 KiB. Lower the value if your records are larger, or carry large resource attributes or many attributes.
 
 tinyobserve stores gauges, sums and explicit-bucket histograms. It does not store exponential histograms or summaries. It sets those data points aside, stores the rest of the batch, and answers 200 with the number of rejected data points. The collector logs a partial success warning and does not retry them. tinyobserve logs `set aside N data points`. A batch that holds only such points is acknowledged even when the disk is above its cap, because nothing is written.
+
+tinyobserve sets aside a span whose trace ID (16 bytes) or span ID (8 bytes) is missing, has the wrong length or is all zeros. It stores the rest of the batch and answers 200 with the number of rejected spans. The collector logs a partial success warning and does not retry them. tinyobserve logs `set aside N spans`. A batch that holds only such spans is acknowledged even when the disk is above its cap, because nothing is written.
+
+tinyobserve stores each span with its attributes, events, links and status. It does not store the counts of dropped attributes, events and links, the schema URLs, or the scope attributes.
 
 Restart the collector and confirm it runs:
 
@@ -250,10 +258,10 @@ sudo journalctl -u tinyobserve --no-pager | grep -E 'write failed|accept failed|
 
 The command prints nothing when all is well.
 
-Check that the collector exports without failures. The counters for failed log records and metric points must stay at 0:
+Check that the collector exports without failures. The counters for failed log records, metric points and spans must stay at 0:
 
 ```sh
-curl -s http://127.0.0.1:8888/metrics | grep -E 'send_failed_(log_records|metric_points)'
+curl -s http://127.0.0.1:8888/metrics | grep -E 'send_failed_(log_records|metric_points|spans)'
 ```
 
 ## 7. Change the config or the memory limit
@@ -264,7 +272,7 @@ Edit `/etc/tinyobserve/config.toml`, then restart:
 sudo systemctl restart tinyobserve
 ```
 
-The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal, but there is no way to query them yet.
+The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal, but there is no way to query them yet. Traces follow `traces_retention_days` and cannot be queried yet either. A day file holds the spans that started that day, so a trace that crosses midnight lives in two day files, and the older one can be deleted first.
 
 `disk_cap_percent` (80 by default, 1 to 99) is the share of the filesystem holding `storage.data_dir` that may be used. It is measured like `df`, so it is not a limit on the bytes tinyobserve itself writes. tinyobserve checks it at startup and every 10 seconds. Above the cap, it deletes the oldest UTC day of any signal first, with that day's files for all signals, until use is back under the cap. It never deletes today's data, even for a signal whose other days are gone. If only today's data is left and the disk is still above the cap, collectors get 503 with `Retry-After: 10` and nothing is written. The collector exporter retries from its sending queue, and ingest resumes by itself once space is freed. Ingest is also refused until the first measurement succeeds. Use can pass the cap by up to 10 seconds of ingest, so leave margin.
 
