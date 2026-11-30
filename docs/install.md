@@ -47,7 +47,7 @@ echo "api:    $API_TOKEN"
 
 Keep both values. The collector needs the ingest token, and the UI and query API need the API token. To edit the config, run `sudo $EDITOR /etc/tinyobserve/config.toml`, then `sudo systemctl restart tinyobserve`. Continue with section 3.
 
-The unit runs under a dynamic user and stores data in `/var/lib/private/tinyobserve`, also reachable as `/var/lib/tinyobserve`. It reads the config as a credential, so the root-owned file stays unreadable to other users.
+The unit runs under a dynamic user and stores data in `/var/lib/private/tinyobserve`, also reachable as `/var/lib/tinyobserve`. At start and on reload, root copies `/etc/tinyobserve/config.toml` into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the file in `/etc` stays unreadable to other users.
 
 ## 2. Other Linux hosts: manual install
 
@@ -99,7 +99,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tinyobserve
 ```
 
-The unit runs under a dynamic user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). Its config is passed as a credential, so the root-owned file stays unreadable to other users.
+The unit runs under a dynamic user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). At start and on reload, root copies `/etc/tinyobserve/config.toml` into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the file in `/etc` stays unreadable to other users.
 
 ## 3. Verify
 
@@ -470,6 +470,90 @@ MemoryMax=512M
 ```
 
 Then run `sudo systemctl restart tinyobserve`.
+
+### Monitors and Connectors
+
+The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve loads and validates them, but it does not evaluate Monitors yet (that comes with story #89) and it sends no notification yet. A config without `[alerting]` is valid.
+
+```toml
+[[alerting.connectors]]
+name = "phone"
+server = "https://ntfy.sh"
+topic = "your-topic"
+token_env = "NTFY_TOKEN"
+
+[[alerting.monitors]]
+name = "high-cpu"
+interval_secs = 60
+for = 3
+no_data = true
+connectors = ["phone"]
+condition = { comparison = ">", threshold = 90 }
+
+[alerting.monitors.query]
+metric = "system.cpu.utilization"
+aggregation = "avg"
+step_secs = 60
+by = ["host"]
+
+[alerting.monitors.query.attributes]
+state = "user"
+```
+
+A Connector has these keys:
+
+- `name`: unique name that Monitors refer to.
+- `server`: must start with `http://` or `https://`.
+- `topic`: must not be empty.
+- `token_env`: optional. The name of an environment variable that holds the token. The token itself never goes in the file, and a `token` key is refused.
+
+A Monitor has these keys:
+
+- `name`: unique name.
+- `interval_secs`: how often to evaluate, at least 1.
+- `for`: how many consecutive evaluations must match before it fires. At least 1, 1 by default.
+- `no_data`: `true` by default. Meant for windows with no data. It has no effect yet, because Monitors are not evaluated.
+- `connectors`: names of Connectors to notify. The list may be empty, and it is empty by default.
+- `condition`: a `comparison` (`>`, `>=`, `<` or `<=`) and a finite number `threshold`.
+- `query.metric`: the metric name.
+- `query.aggregation`: `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`.
+- `query.step_secs`: the width of one step, at least 1.
+- `query.by`: optional labels to group by. A label must not repeat.
+- `query.attributes`: optional table of attributes that a point must have. Values are strings, booleans or numbers.
+
+An invalid `[alerting]` section stops startup. The message starts with `alerting.` and names the setting, for example `alerting.monitors[0].connectors[0] "phone" is not a configured connector`.
+
+#### Set a Connector token
+
+Create a root-owned file that holds the token:
+
+```sh
+sudo install -m 0600 /dev/null /etc/tinyobserve/env
+echo 'NTFY_TOKEN=your-token' | sudo tee /etc/tinyobserve/env > /dev/null
+```
+
+Run `sudo systemctl edit tinyobserve` and add:
+
+```ini
+[Service]
+EnvironmentFile=/etc/tinyobserve/env
+```
+
+The service manager reads the file as root. A variable that `token_env` names must be set and not empty, otherwise the config is refused and the message names the variable. Environment changes need `sudo systemctl restart tinyobserve`.
+
+#### Apply a change without a restart
+
+Run:
+
+```sh
+sudo systemctl reload tinyobserve
+```
+
+This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors and Connectors stay in place.
+
+Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
+
+On a manual install, fetch the new unit file from the release when you upgrade, and run `sudo systemctl daemon-reload`. Without it, `reload` does not copy the config.
 
 ## 8. Upgrade
 
