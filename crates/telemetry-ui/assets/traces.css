@@ -364,7 +364,7 @@
   background: linear-gradient(to right, var(--color-grid) 1px, transparent 1px) 0 0 / 25% 100%;
 }
 
-.bar {
+.wbar {
   height: var(--bar-height);
   margin-left: calc(var(--start) * 100%);
   width: max(var(--bar-min), calc(var(--width) * 100%));
@@ -372,6 +372,6 @@
   background: var(--color-accent);
 }
 
-.bar-error {
+.wbar-error {
   background: var(--color-danger);
 }

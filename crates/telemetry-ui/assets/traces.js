@@ -416,7 +416,7 @@ window.routeTraces = (() => {
       const dur = el("span", "dur", fmtDuration(span));
       dur.append(el("span", "visually-hidden", ", starts at " + fmtDuration(begin)));
       line.append(name, dur);
-      const bar = el("div", s.status_code === 2 ? "bar bar-error" : "bar");
+      const bar = el("div", s.status_code === 2 ? "wbar wbar-error" : "wbar");
       const start = fraction(begin);
       bar.style.setProperty("--start", start);
       bar.style.setProperty("--width", Math.min(fraction(span), 1 - start));
