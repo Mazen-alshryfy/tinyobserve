@@ -127,8 +127,64 @@ jobs:
           path: dist/tinyobserve-${{ matrix.target }}
           if-no-files-found: error
 
-  publish:
+  package:
     needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tinyobserve-*-unknown-linux-musl
+          merge-multiple: true
+          path: bins
+      - name: Install cargo-deb
+        run: |
+          curl -fsSLO "https://github.com/kornelski/cargo-deb/releases/download/v${CARGO_DEB_VERSION}/cargo-deb_${CARGO_DEB_VERSION}-1_amd64.deb"
+          echo "c6bd0a4affaa232814cc615b2597457f1d44fdfe1c8ebd643f3a491a1f244040  cargo-deb_${CARGO_DEB_VERSION}-1_amd64.deb" | sha256sum -c
+          sudo apt-get install -y "./cargo-deb_${CARGO_DEB_VERSION}-1_amd64.deb"
+        env:
+          CARGO_DEB_VERSION: 3.8.0
+      - name: Build the packages
+        run: |
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            install -D -m0755 "bins/tinyobserve-$t" "target/$t/release/tinyobserve"
+            cargo deb -p tinyobserve --target "$t" --no-build --no-strip --output dist/
+            cargo deb -p tinyobserve --target "$t" --no-build --no-strip --deb-revision 2 --output ci/
+          done
+      - name: Check the packages
+        run: |
+          check() {
+            arch="$1"; triple="$2"
+            set -- dist/tinyobserve_*_"$arch".deb
+            test $# -eq 1
+            deb="$1"
+            test "$(dpkg-deb -f "$deb" Architecture)" = "$arch"
+            test "$(dpkg-deb -I "$deb" conffiles)" = /etc/tinyobserve/config.toml
+            dpkg-deb --fsys-tarfile "$deb" | tar -xO ./usr/bin/tinyobserve | cmp - "target/$triple/release/tinyobserve"
+            dpkg-deb -c "$deb" | grep -E -- '^-rw------- .* \./etc/tinyobserve/config\.toml$'
+            dpkg-deb -c "$deb" | grep -E -- '\./(usr/)?lib/systemd/system/tinyobserve\.service$'
+          }
+          check amd64 x86_64-unknown-linux-musl
+          check arm64 aarch64-unknown-linux-musl
+          ls -l dist ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tinyobserve-debs
+          path: dist/*.deb
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-upgrade-debs
+          path: ci/*.deb
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [build, package]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -136,10 +192,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: tinyobserve-*
           path: dist
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum tinyobserve-* > SHA256SUMS
+        run: cd dist && sha256sum tinyobserve* > SHA256SUMS
       - name: Create the release
         run: gh release create "$TAG" --repo "$REPO" --verify-tag --generate-notes dist/*
         env:
