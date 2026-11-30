@@ -4,13 +4,15 @@ const INDEX: &[u8] = include_bytes!("../assets/index.html");
 const CSS: &[u8] = include_bytes!("../assets/app.css");
 const JS: &[u8] = include_bytes!("../assets/app.js");
 const FAVICON: &[u8] = include_bytes!("../assets/favicon.svg");
+const UPLOT: &[u8] = include_bytes!("../assets/uplot.js");
 
 /// Returns the body and content type for an allowed path, `None` otherwise.
 pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     match path {
-        "/" => Some((INDEX, "text/html; charset=utf-8")),
+        "/" | "/metrics" => Some((INDEX, "text/html; charset=utf-8")),
         "/app.css" => Some((CSS, "text/css; charset=utf-8")),
         "/app.js" => Some((JS, "text/javascript; charset=utf-8")),
+        "/uplot.js" => Some((UPLOT, "text/javascript; charset=utf-8")),
         "/favicon.svg" => Some((FAVICON, "image/svg+xml")),
         _ => None,
     }
@@ -24,8 +26,10 @@ mod tests {
     fn allowed_paths_return_content() {
         for (path, ct) in [
             ("/", "text/html; charset=utf-8"),
+            ("/metrics", "text/html; charset=utf-8"),
             ("/app.css", "text/css; charset=utf-8"),
             ("/app.js", "text/javascript; charset=utf-8"),
+            ("/uplot.js", "text/javascript; charset=utf-8"),
             ("/favicon.svg", "image/svg+xml"),
         ] {
             let (body, got) = asset(path).unwrap();
@@ -36,14 +40,21 @@ mod tests {
 
     #[test]
     fn other_paths_are_rejected() {
-        for path in ["/index.html", "/../Cargo.toml", "/app.js?x", ""] {
+        for path in [
+            "/index.html",
+            "/../Cargo.toml",
+            "/app.js?x",
+            "",
+            "/metrics/",
+            "/uplot.min.js",
+        ] {
             assert!(asset(path).is_none(), "{path}");
         }
     }
 
     #[test]
     fn assets_reference_no_external_host() {
-        for body in [INDEX, CSS, JS, FAVICON] {
+        for body in [INDEX, CSS, JS, FAVICON, UPLOT] {
             // A standalone SVG needs its xmlns, which is a name and not a request.
             let text = String::from_utf8_lossy(body)
                 .to_lowercase()
@@ -56,21 +67,25 @@ mod tests {
 
     #[test]
     fn script_uses_no_html_parsing_sink() {
-        let script = String::from_utf8_lossy(JS);
-        for sink in [
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-            "eval(",
-            "new Function",
-        ] {
-            assert!(!script.contains(sink), "found {sink}");
+        for body in [JS, UPLOT] {
+            let script = String::from_utf8_lossy(body);
+            for sink in [
+                "innerHTML",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+                "eval(",
+                "new Function",
+            ] {
+                assert!(!script.contains(sink), "found {sink}");
+            }
         }
     }
 
     #[test]
     fn assets_stay_within_budget() {
-        assert!(INDEX.len() + CSS.len() + JS.len() + FAVICON.len() < 40 * 1024);
+        assert!(INDEX.len() + CSS.len() + JS.len() + FAVICON.len() < 48 * 1024);
+        assert!(UPLOT.len() < 56 * 1024);
+        assert!(UPLOT.starts_with(b"/*! uPlot 1.6.32"));
     }
 }
