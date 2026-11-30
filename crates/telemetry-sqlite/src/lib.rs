@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -129,7 +129,12 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS logs(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS logs_time ON logs(time);";
 
-type Job = (Vec<LogRecord>, oneshot::Sender<Result<(), String>>);
+type Reply = oneshot::Sender<Result<(), String>>;
+
+enum Job {
+    Append(Vec<LogRecord>, Reply),
+    Drop(Signal, u64, u64, Reply),
+}
 
 type ReadJob = (
     Query,
@@ -147,7 +152,7 @@ pub struct SqliteLogStore {
 impl SqliteLogStore {
     pub fn start(data_dir: &Path) -> Result<Self, Error> {
         let mut store = SqliteStore::open(data_dir)?;
-        let reader = SqliteStore::open(data_dir)?;
+        let reader = store.reader();
         let (reads, mut read_queue) = mpsc::channel::<ReadJob>(READ_QUEUE_DEPTH);
         thread::spawn(move || {
             while let Some((query, limit, after, reply)) = read_queue.blocking_recv() {
@@ -159,12 +164,33 @@ impl SqliteLogStore {
         });
         let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
         thread::spawn(move || {
-            while let Some((records, reply)) = queue.blocking_recv() {
-                let result = store.append(&records).map_err(|err| err.to_string());
-                if let Err(err) = &result {
-                    eprintln!("write failed: {err}");
+            while let Some(job) = queue.blocking_recv() {
+                match job {
+                    Job::Append(records, reply) => {
+                        let result = store.append(&records).map_err(|err| err.to_string());
+                        if let Err(err) = &result {
+                            eprintln!("write failed: {err}");
+                        }
+                        let _ = reply.send(result);
+                    }
+                    Job::Drop(signal, cutoff, now, reply) => {
+                        let result = match store.drop_before(signal, cutoff, now) {
+                            Ok(Dropped::Refused) => {
+                                eprintln!(
+                                    "retention refused for {}: every day file is expired, check the clock",
+                                    signal.as_str()
+                                );
+                                Ok(())
+                            }
+                            Ok(Dropped::Days(_)) => Ok(()),
+                            Err(err) => {
+                                eprintln!("retention failed for {}: {err}", signal.as_str());
+                                Err(err.to_string())
+                            }
+                        };
+                        let _ = reply.send(result);
+                    }
                 }
-                let _ = reply.send(result);
             }
         });
         Ok(Self { jobs, reads })
@@ -175,7 +201,7 @@ impl telemetry::LogStore for SqliteLogStore {
     async fn append(&self, records: Vec<LogRecord>) -> Result<(), telemetry::Error> {
         let (reply, committed) = oneshot::channel();
         self.jobs
-            .try_send((records, reply))
+            .try_send(Job::Append(records, reply))
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match committed.await {
             Ok(Ok(())) => Ok(()),
@@ -202,31 +228,182 @@ impl telemetry::LogStore for SqliteLogStore {
     }
 }
 
+/// Outcome of `SqliteStore::drop_before`. `Refused` means every partition had expired,
+/// so nothing was deleted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dropped {
+    Days(usize),
+    Refused,
+}
+
+const MAIN_EXT: &str = "sqlite";
+const SIDECAR_EXTS: [&str; 3] = ["sqlite-wal", "sqlite-shm", "sqlite-journal"];
+
+impl telemetry::PartitionStore for SqliteLogStore {
+    async fn drop_partitions_before(
+        &self,
+        signal: Signal,
+        cutoff_unix_nano: u64,
+        now_unix_nano: u64,
+    ) -> Result<(), telemetry::Error> {
+        let (reply, done) = oneshot::channel();
+        self.jobs
+            .send(Job::Drop(signal, cutoff_unix_nano, now_unix_nano, reply))
+            .await
+            .map_err(|_| telemetry::Error::StorageUnavailable)?;
+        match done.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
+        }
+    }
+}
+
+fn lock(files: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    files.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub struct SqliteStore {
-    dir: PathBuf,
+    root: PathBuf,
+    // Held while files are opened, read or deleted, so a reader never sees a half-dropped day.
+    files: Arc<Mutex<()>>,
     // ponytail: bounded by clearing the whole cache past MAX_CACHED_FILES, use an LRU if reopen cost shows up
     connections: HashMap<String, Connection>,
 }
 
 impl SqliteStore {
     pub fn open(data_dir: &Path) -> Result<Self, Error> {
-        let dir = data_dir.join(Signal::Logs.as_str());
-        fs::create_dir_all(&dir)?;
+        let root = data_dir.to_owned();
+        fs::create_dir_all(root.join(Signal::Logs.as_str()))?;
         Ok(Self {
-            dir,
+            root,
+            files: Arc::default(),
             connections: HashMap::new(),
         })
     }
 
+    fn reader(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            files: Arc::clone(&self.files),
+            connections: HashMap::new(),
+        }
+    }
+
     fn path(&self, day: &str) -> PathBuf {
-        self.dir.join(format!("{day}.sqlite"))
+        self.root
+            .join(Signal::Logs.as_str())
+            .join(format!("{day}.{MAIN_EXT}"))
+    }
+
+    /// Deletes whole days of `signal` older than the cutoff. Compares day indices only, and
+    /// refuses when that would leave no day file, which points at a wrong clock.
+    pub fn drop_before(
+        &mut self,
+        signal: Signal,
+        cutoff_unix_nano: u64,
+        now_unix_nano: u64,
+    ) -> Result<Dropped, Error> {
+        let files = Arc::clone(&self.files);
+        let _guard = lock(&files);
+        let dir = self.root.join(signal.as_str());
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Dropped::Days(0));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let today = now_unix_nano / NANOS_PER_DAY;
+        let cut = cutoff_unix_nano / NANOS_PER_DAY;
+
+        // Owned days up to today, mapped to the extensions of their owned files.
+        let mut days: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some((stem, ext)) = name.split_once('.') else {
+                continue;
+            };
+            let Some(ext) = std::iter::once(MAIN_EXT)
+                .chain(SIDECAR_EXTS)
+                .find(|known| *known == ext)
+            else {
+                continue;
+            };
+            let Some(index) = day_index(stem) else {
+                continue;
+            };
+            if index <= today {
+                days.entry(index).or_default().push(ext);
+            }
+        }
+
+        let expired: Vec<u64> = days.keys().copied().filter(|index| *index < cut).collect();
+        if expired.is_empty() {
+            return Ok(Dropped::Days(0));
+        }
+        let mut eligible = days.iter().filter(|(_, owned)| owned.contains(&MAIN_EXT));
+        if eligible.clone().next().is_some() && eligible.all(|(index, _)| *index < cut) {
+            return Ok(Dropped::Refused);
+        }
+
+        self.connections.clear();
+        for index in &expired {
+            let stem = day_name(*index);
+            let owned = &days[index];
+            let in_delete_order = std::iter::once(MAIN_EXT).chain(SIDECAR_EXTS);
+            for ext in in_delete_order.filter(|ext| owned.contains(ext)) {
+                match fs::remove_file(dir.join(format!("{stem}.{ext}"))) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    other => other?,
+                }
+            }
+        }
+        Ok(Dropped::Days(expired.len()))
+    }
+
+    // Sidecars left by a deleted day would be replayed into a fresh file of the same name.
+    fn clear_stale_sidecars(&self, main: &Path) -> Result<(), Error> {
+        match fs::symlink_metadata(main) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Ok(()),
+        }
+        for ext in SIDECAR_EXTS {
+            let sidecar = main.with_extension(ext);
+            match fs::symlink_metadata(&sidecar) {
+                Ok(meta) if meta.is_file() => match fs::remove_file(&sidecar) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    other => other?,
+                },
+                Ok(_) => {
+                    return Err(std::io::Error::other(format!(
+                        "{} is not a regular file",
+                        sidecar.display()
+                    ))
+                    .into());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
     }
 
     fn ensure_open(&mut self, day: &str) -> Result<(), Error> {
         if self.connections.contains_key(day) {
             return Ok(());
         }
-        let conn = Connection::open(self.path(day))?;
+        let files = Arc::clone(&self.files);
+        let _guard = lock(&files);
+        let path = self.path(day);
+        self.clear_stale_sidecars(&path)?;
+        let conn = Connection::open(path)?;
         conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(SCHEMA)?;
@@ -300,6 +477,7 @@ impl SqliteStore {
 
     /// Records with `time_unix_nano` in `range`, ascending by time.
     pub fn scan(&self, range: Range<u64>) -> Result<Vec<LogRecord>, Error> {
+        let _guard = lock(&self.files);
         if range.start >= range.end {
             return Ok(Vec::new());
         }
@@ -334,6 +512,7 @@ impl SqliteStore {
         budget: Budget,
         cancelled: impl Fn() -> bool,
     ) -> Result<Page, Error> {
+        let _guard = lock(&self.files);
         let empty = Page {
             records: Vec::new(),
             next: None,
@@ -519,6 +698,33 @@ fn day(time_unix_nano: u64) -> String {
 fn day_name(days_since_epoch: u64) -> String {
     let (year, month, day) = civil_from_days(days_since_epoch as i64);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Day number of a `YYYY-MM-DD` file stem, `None` for anything `day_name` would not write.
+fn day_index(stem: &str) -> Option<u64> {
+    let bytes = stem.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes.iter().enumerate().all(|(i, byte)| match i {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    if !shaped {
+        return None;
+    }
+    let part = |range: Range<usize>| stem[range].parse::<i64>().ok();
+    let days = days_from_civil(part(0..4)?, part(5..7)?, part(8..10)?);
+    let index = u64::try_from(days).ok()?;
+    (day_name(index) == stem).then_some(index)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let shifted_month = (month + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
@@ -1270,5 +1476,413 @@ mod tests {
         assert!(page.records.is_empty());
         assert!(page.next.is_none());
         assert_eq!(calls.get(), 4);
+    }
+
+    fn logs_dir(store: &SqliteStore) -> PathBuf {
+        store.root.join("logs")
+    }
+
+    fn put(dir: &Path, file: &str) {
+        fs::write(dir.join(file), b"x").unwrap();
+    }
+
+    fn put_days(dir: &Path, days: &[u64]) {
+        for index in days {
+            put(dir, &format!("{}.sqlite", day_name(*index)));
+        }
+    }
+
+    fn mains(dir: &Path) -> Vec<u64> {
+        let mut found: Vec<u64> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                day_index(name.strip_suffix(".sqlite")?)
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn drop_logs(store: &mut SqliteStore, cutoff: u64, now: u64) -> Dropped {
+        store.drop_before(Signal::Logs, cutoff, now).unwrap()
+    }
+
+    #[test]
+    fn day_index_round_trips() {
+        assert_eq!(day_index("1970-01-01"), Some(0));
+        for index in [1, 59, 11_016, 20_000, 2_932_896] {
+            assert_eq!(day_index(&day_name(index)), Some(index));
+        }
+    }
+
+    #[test]
+    fn day_index_rejects_everything_else() {
+        for stem in [
+            "",
+            "1969-12-31",
+            "2026-13-01",
+            "2026-02-30",
+            "2026-00-10",
+            "1970-1-01",
+            "1970-01-011",
+            "+970-01-01",
+            "1970/01/01",
+            "\u{ff11}970-01-01",
+            "1970-01-01 ",
+        ] {
+            assert_eq!(day_index(stem), None, "{stem}");
+        }
+    }
+
+    #[test]
+    fn drop_boundary_is_the_cutoff_day() {
+        let mut store = SqliteStore::open(&temp_dir("drop_boundary")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 1, 2, 3, 4, 5, 10]);
+        assert_eq!(drop_logs(&mut store, 3 * DAY, 10 * DAY), Dropped::Days(3));
+        assert_eq!(mains(&dir), [3, 4, 5, 10]);
+        assert_eq!(
+            drop_logs(&mut store, 4 * DAY - 1, 10 * DAY),
+            Dropped::Days(0)
+        );
+        assert_eq!(mains(&dir), [3, 4, 5, 10]);
+        assert_eq!(drop_logs(&mut store, 4 * DAY, 10 * DAY), Dropped::Days(1));
+        assert_eq!(mains(&dir), [4, 5, 10]);
+    }
+
+    #[test]
+    fn partial_expiry_keeps_the_rest() {
+        let mut store = SqliteStore::open(&temp_dir("drop_partial")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 8, 9, 10]);
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        assert_eq!(mains(&dir), [8, 9, 10]);
+    }
+
+    #[test]
+    fn all_expired_is_refused_and_deletes_nothing() {
+        let mut store = SqliteStore::open(&temp_dir("drop_refused")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 1, 2]);
+        put(&dir, "1970-01-01.sqlite-wal");
+        assert_eq!(
+            drop_logs(&mut store, 100 * DAY, 200 * DAY),
+            Dropped::Refused
+        );
+        assert_eq!(mains(&dir), [0, 1, 2]);
+        assert!(dir.join("1970-01-01.sqlite-wal").exists());
+    }
+
+    #[test]
+    fn future_stray_does_not_shield_stale_days() {
+        let mut store = SqliteStore::open(&temp_dir("drop_future_shield")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 1, 500]);
+        assert_eq!(
+            drop_logs(&mut store, 100 * DAY, 200 * DAY),
+            Dropped::Refused
+        );
+        assert_eq!(mains(&dir), [0, 1, 500]);
+    }
+
+    #[test]
+    fn future_stray_is_never_deleted() {
+        let mut store = SqliteStore::open(&temp_dir("drop_future_kept")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 1, 200, 500]);
+        assert_eq!(
+            drop_logs(&mut store, 100 * DAY, 200 * DAY),
+            Dropped::Days(2)
+        );
+        assert_eq!(mains(&dir), [200, 500]);
+    }
+
+    #[test]
+    fn sidecars_of_an_expired_day_go_with_it() {
+        let mut store = SqliteStore::open(&temp_dir("drop_sidecars")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 10]);
+        for ext in SIDECAR_EXTS {
+            put(&dir, &format!("1970-01-01.{ext}"));
+        }
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        assert_eq!(names(&dir), ["1970-01-11.sqlite"]);
+    }
+
+    #[test]
+    fn orphan_sidecars_are_cleaned_when_other_days_remain() {
+        let mut store = SqliteStore::open(&temp_dir("drop_orphans")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[10]);
+        put(&dir, "1970-01-01.sqlite-wal");
+        put(&dir, "1970-01-01.sqlite-shm");
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        assert_eq!(names(&dir), ["1970-01-11.sqlite"]);
+    }
+
+    #[test]
+    fn orphans_alone_are_cleaned_not_refused() {
+        let mut store = SqliteStore::open(&temp_dir("drop_orphans_alone")).unwrap();
+        let dir = logs_dir(&store);
+        put(&dir, "1970-01-01.sqlite-journal");
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        assert!(names(&dir).is_empty());
+    }
+
+    #[test]
+    fn files_not_owned_are_untouched() {
+        let mut store = SqliteStore::open(&temp_dir("drop_not_owned")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 10]);
+        for file in [
+            "notes.txt",
+            "2026-13-01.sqlite",
+            "1970-1-01.sqlite",
+            "x.sqlite.bak",
+            "1970-01-01.sqlite.bak",
+        ] {
+            put(&dir, file);
+        }
+        fs::create_dir(dir.join("1970-01-02.sqlite")).unwrap();
+        #[cfg(unix)]
+        {
+            put(&dir, "target.bin");
+            std::os::unix::fs::symlink(dir.join("target.bin"), dir.join("1970-01-03.sqlite"))
+                .unwrap();
+        }
+        let mut expected = names(&dir);
+        expected.retain(|name| name != "1970-01-01.sqlite");
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        assert_eq!(names(&dir), expected);
+        assert!(dir.join("1970-01-02.sqlite").is_dir());
+    }
+
+    #[test]
+    fn owned_sidecar_beside_a_symlinked_main_is_removed_alone() {
+        let mut store = SqliteStore::open(&temp_dir("drop_symlink_main")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[10]);
+        put(&dir, "1970-01-01.sqlite-wal");
+        #[cfg(unix)]
+        {
+            put(&dir, "target.bin");
+            std::os::unix::fs::symlink(dir.join("target.bin"), dir.join("1970-01-01.sqlite"))
+                .unwrap();
+        }
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        assert!(!dir.join("1970-01-01.sqlite-wal").exists());
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(dir.join("1970-01-01.sqlite"))
+                .unwrap()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn owned_sidecar_beside_a_main_directory_is_removed_alone() {
+        let mut store = SqliteStore::open(&temp_dir("drop_dir_main")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[10]);
+        put(&dir, "1970-01-01.sqlite-wal");
+        fs::create_dir(dir.join("1970-01-01.sqlite")).unwrap();
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        assert!(!dir.join("1970-01-01.sqlite-wal").exists());
+        assert!(dir.join("1970-01-01.sqlite").is_dir());
+    }
+
+    #[test]
+    fn absent_signal_dir_is_left_absent() {
+        let root = temp_dir("drop_absent");
+        let mut store = SqliteStore::open(&root).unwrap();
+        let dropped = store
+            .drop_before(Signal::Metrics, 5 * DAY, 10 * DAY)
+            .unwrap();
+        assert_eq!(dropped, Dropped::Days(0));
+        assert!(!root.join("metrics").exists());
+    }
+
+    #[test]
+    fn dropping_twice_is_idempotent() {
+        let mut store = SqliteStore::open(&temp_dir("drop_idempotent")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 1, 10]);
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(2));
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(0));
+        assert_eq!(mains(&dir), [10]);
+    }
+
+    #[test]
+    fn dropped_day_is_written_fresh_after_eviction() {
+        let mut store = SqliteStore::open(&temp_dir("drop_evict")).unwrap();
+        let dir = logs_dir(&store);
+        let resource = attrs("svc");
+        store.append(&[record(10, &resource)]).unwrap();
+        put_days(&dir, &[10]);
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        store.append(&[record(20, &resource)]).unwrap();
+        assert_eq!(store.scan(0..100).unwrap(), [record(20, &resource)]);
+    }
+
+    #[test]
+    fn stale_sidecars_are_cleared_before_a_day_is_recreated() {
+        let mut store = SqliteStore::open(&temp_dir("stale_wal")).unwrap();
+        let dir = logs_dir(&store);
+        put(&dir, "1970-01-01.sqlite-wal");
+        fs::write(dir.join("1970-01-01.sqlite-shm"), b"garbage garbage").unwrap();
+        fs::write(dir.join("1970-01-01.sqlite-wal"), b"garbage garbage").unwrap();
+        let resource = attrs("svc");
+        store.append(&[record(10, &resource)]).unwrap();
+        assert_eq!(store.scan(0..100).unwrap(), [record(10, &resource)]);
+        let wal = fs::read(dir.join("1970-01-01.sqlite-wal")).unwrap();
+        assert!(!wal.windows(7).any(|window| window == b"garbage"));
+    }
+
+    fn leave_orphans(name: &str) -> (SqliteStore, PathBuf) {
+        let store = SqliteStore::open(&temp_dir(name)).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[10]);
+        put(&dir, "1970-01-01.sqlite-wal");
+        put(&dir, "1970-01-01.sqlite-shm");
+        (store, dir)
+    }
+
+    #[test]
+    fn pass_after_an_interrupted_drop_removes_the_orphans() {
+        let (mut store, dir) = leave_orphans("crash_pass");
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        assert_eq!(names(&dir), ["1970-01-11.sqlite"]);
+    }
+
+    #[test]
+    fn append_after_an_interrupted_drop_ignores_the_orphans() {
+        let (mut store, _) = leave_orphans("crash_append");
+        let resource = attrs("svc");
+        store.append(&[record(20, &resource)]).unwrap();
+        assert_eq!(store.scan(0..100).unwrap(), [record(20, &resource)]);
+    }
+
+    #[test]
+    fn non_regular_sidecar_blocks_creating_the_day() {
+        let mut store = SqliteStore::open(&temp_dir("sidecar_dir")).unwrap();
+        let dir = logs_dir(&store);
+        fs::create_dir(dir.join("1970-01-01.sqlite-wal")).unwrap();
+        let resource = attrs("svc");
+        assert!(store.append(&[record(10, &resource)]).is_err());
+        assert!(!dir.join("1970-01-01.sqlite").exists());
+    }
+
+    fn drop_through_port(
+        store: &SqliteLogStore,
+        cutoff: u64,
+        now: u64,
+    ) -> Result<(), telemetry::Error> {
+        block_on(telemetry::PartitionStore::drop_partitions_before(
+            store,
+            Signal::Logs,
+            cutoff,
+            now,
+        ))
+    }
+
+    fn scan_days(store: &SqliteLogStore, end: u64) -> Result<Page, QueryError> {
+        block_on(telemetry::LogStore::scan(store, query(0, end), 1000, None))
+    }
+
+    #[test]
+    fn port_drops_old_days_and_keeps_recent_ones() {
+        let store = SqliteLogStore::start(&temp_dir("port_drop")).unwrap();
+        let resource = attrs("svc");
+        let records = vec![record(10, &resource), record(10 * DAY + 1, &resource)];
+        block_on(telemetry::LogStore::append(&store, records)).unwrap();
+
+        drop_through_port(&store, 5 * DAY, 10 * DAY + 2).unwrap();
+
+        let page = scan_days(&store, 11 * DAY).unwrap();
+        let times: Vec<_> = page.records.iter().map(|r| r.time_unix_nano).collect();
+        assert_eq!(times, [10 * DAY + 1]);
+    }
+
+    #[test]
+    fn dead_writer_cannot_drop() {
+        let (jobs, queue) = mpsc::channel(1);
+        drop(queue);
+        let (reads, _) = mpsc::channel(1);
+        let store = SqliteLogStore { jobs, reads };
+        assert!(matches!(
+            drop_through_port(&store, 5 * DAY, 10 * DAY),
+            Err(telemetry::Error::StorageUnavailable)
+        ));
+    }
+
+    #[test]
+    fn refused_pass_resolves_ok_and_deletes_nothing() {
+        let store = SqliteLogStore::start(&temp_dir("port_refused")).unwrap();
+        let resource = attrs("svc");
+        block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(10, &resource)],
+        ))
+        .unwrap();
+
+        drop_through_port(&store, 100 * DAY, 200 * DAY).unwrap();
+
+        assert_eq!(scan_days(&store, DAY).unwrap().records.len(), 1);
+    }
+
+    #[test]
+    fn searches_never_see_half_a_dropped_day() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store = SqliteLogStore::start(&temp_dir("drop_stress")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let end = now + DAY;
+        let resource = attrs("svc");
+        block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(now, &resource)],
+        ))
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let searcher = {
+            let (store, stop) = (store.clone(), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let page = scan_days(&store, end).unwrap();
+                    let old = page
+                        .records
+                        .iter()
+                        .filter(|r| r.time_unix_nano < DAY)
+                        .count();
+                    assert!(old == 0 || old == 2, "saw {old} records of the old day");
+                    assert!(page.records.len() > old, "today record missing");
+                }
+            })
+        };
+        for _ in 0..50 {
+            let batch = vec![
+                record(10, &resource),
+                record(20, &resource),
+                record(now, &resource),
+            ];
+            block_on(telemetry::LogStore::append(&store, batch)).unwrap();
+            drop_through_port(&store, DAY, now).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        searcher.join().unwrap();
     }
 }

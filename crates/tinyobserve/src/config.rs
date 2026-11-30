@@ -9,6 +9,8 @@ pub struct Config {
     pub ingest: tinyobserve_telemetry_otlp::Config,
     pub storage: tinyobserve_telemetry_sqlite::Config,
     pub api: Option<tinyobserve_telemetry_api::Config>,
+    #[serde(default)]
+    pub telemetry: tinyobserve_telemetry::Config,
 }
 
 const MOVED_KEYS: [(&str, &str, &str); 4] = [
@@ -34,6 +36,7 @@ impl Config {
         }
         let config: Config = toml::from_str(text)?;
         config.ingest.validate()?;
+        config.telemetry.validate()?;
         if let Some(api) = &config.api {
             api.validate()?;
             if api
@@ -149,6 +152,48 @@ mod tests {
             PathBuf::from("/var/lib/tinyobserve")
         );
         assert!(config.api.is_some());
+        let telemetry = &config.telemetry;
+        assert_eq!(telemetry.logs_retention_days, 7);
+        assert_eq!(telemetry.metrics_retention_days, 30);
+        assert_eq!(telemetry.traces_retention_days, 7);
+    }
+
+    fn with_telemetry(body: &str) -> String {
+        format!("[ingest]\ntokens = [\"a\"]\n[storage]\ndata_dir = \"/d\"\n[telemetry]\n{body}")
+    }
+
+    #[test]
+    fn missing_telemetry_section_gives_defaults() {
+        assert_eq!(
+            config("[\"a\"]").telemetry,
+            tinyobserve_telemetry::Config::default()
+        );
+    }
+
+    #[test]
+    fn partial_telemetry_section_fills_defaults() {
+        let telemetry = Config::parse(&with_telemetry("metrics_retention_days = 90"))
+            .unwrap()
+            .telemetry;
+        assert_eq!(telemetry.logs_retention_days, 7);
+        assert_eq!(telemetry.metrics_retention_days, 90);
+        assert_eq!(telemetry.traces_retention_days, 7);
+    }
+
+    #[test]
+    fn zero_retention_is_refused_naming_the_key() {
+        let message = parse_err(&with_telemetry("traces_retention_days = 0"));
+        assert!(message.contains("telemetry.traces_retention_days"));
+    }
+
+    #[test]
+    fn negative_retention_is_refused() {
+        assert!(Config::parse(&with_telemetry("logs_retention_days = -1")).is_err());
+    }
+
+    #[test]
+    fn unknown_telemetry_key_is_refused() {
+        assert!(Config::parse(&with_telemetry("extra = 1")).is_err());
     }
 
     #[test]

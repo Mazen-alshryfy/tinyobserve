@@ -15,3 +15,9 @@ listen = "127.0.0.1:8080"
 tokens = ["replace-with-api-token"]
 read_timeout_secs = 10
 search_timeout_secs = 10
+
+# How long each signal is kept, in days. A day is deleted once all of it is older.
+[telemetry]
+logs_retention_days = 7
+metrics_retention_days = 30
+traces_retention_days = 7
