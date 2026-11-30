@@ -116,6 +116,13 @@ mod tests {
                 Ok(())
             })
         }
+
+        fn drop_oldest_day(
+            &self,
+            _now_unix_nano: u64,
+        ) -> impl Future<Output = Result<bool, Error>> + Send {
+            std::future::ready(Ok(false))
+        }
     }
 
     fn run(config: Config, fail: Option<Signal>, now: u64) -> (Result<(), Error>, Calls) {

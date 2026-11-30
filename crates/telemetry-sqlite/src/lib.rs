@@ -134,6 +134,7 @@ type Reply = oneshot::Sender<Result<(), String>>;
 enum Job {
     Append(Vec<LogRecord>, Reply),
     Drop(Signal, u64, u64, Reply),
+    DropOldest(u64, oneshot::Sender<Result<bool, String>>),
 }
 
 type ReadJob = (
@@ -185,6 +186,20 @@ impl SqliteLogStore {
                             Ok(Dropped::Days(_)) => Ok(()),
                             Err(err) => {
                                 eprintln!("retention failed for {}: {err}", signal.as_str());
+                                Err(err.to_string())
+                            }
+                        };
+                        let _ = reply.send(result);
+                    }
+                    Job::DropOldest(now, reply) => {
+                        let result = match store.drop_oldest(now) {
+                            Ok(Some(day)) => {
+                                eprintln!("disk cap deleted {}", day_name(day));
+                                Ok(true)
+                            }
+                            Ok(None) => Ok(false),
+                            Err(err) => {
+                                eprintln!("disk cap failed: {err}");
                                 Err(err.to_string())
                             }
                         };
@@ -253,6 +268,19 @@ impl telemetry::PartitionStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match done.await {
             Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
+        }
+    }
+
+    async fn drop_oldest_day(&self, now_unix_nano: u64) -> Result<bool, telemetry::Error> {
+        let (reply, done) = oneshot::channel();
+        self.jobs
+            .send(Job::DropOldest(now_unix_nano, reply))
+            .await
+            .map_err(|_| telemetry::Error::StorageUnavailable)?;
+        match done.await {
+            Ok(Ok(dropped)) => Ok(dropped),
             Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
@@ -1969,6 +1997,34 @@ mod tests {
         let store = SqliteLogStore { jobs, reads };
         assert!(matches!(
             drop_through_port(&store, 5 * DAY, 10 * DAY),
+            Err(telemetry::Error::StorageUnavailable)
+        ));
+    }
+
+    #[test]
+    fn port_drops_the_oldest_day_but_never_today() {
+        let store = SqliteLogStore::start(&temp_dir("port_oldest")).unwrap();
+        let resource = attrs("svc");
+        let now = 10 * DAY + 2;
+        let records = vec![record(10, &resource), record(10 * DAY + 1, &resource)];
+        block_on(telemetry::LogStore::append(&store, records)).unwrap();
+
+        assert!(block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+        assert!(!block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+
+        let page = scan_days(&store, 11 * DAY).unwrap();
+        let times: Vec<_> = page.records.iter().map(|r| r.time_unix_nano).collect();
+        assert_eq!(times, [10 * DAY + 1]);
+    }
+
+    #[test]
+    fn dead_writer_cannot_drop_the_oldest_day() {
+        let (jobs, queue) = mpsc::channel(1);
+        drop(queue);
+        let (reads, _) = mpsc::channel(1);
+        let store = SqliteLogStore { jobs, reads };
+        assert!(matches!(
+            block_on(telemetry::PartitionStore::drop_oldest_day(&store, 10 * DAY)),
             Err(telemetry::Error::StorageUnavailable)
         ));
     }
