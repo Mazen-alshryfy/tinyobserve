@@ -697,9 +697,12 @@ h2 {
     flex: 1 1 16rem;
   }
 
-  .field-agg,
-  .field-step {
+  .field-agg {
     flex: 0 0 10rem;
+  }
+
+  .field-step {
+    flex: 0 0 12rem;
   }
 
   .field-by {
