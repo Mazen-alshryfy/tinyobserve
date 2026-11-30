@@ -1748,6 +1748,30 @@ mod tests {
         assert!(!wal.windows(7).any(|window| window == b"garbage"));
     }
 
+    fn leave_orphans(name: &str) -> (SqliteStore, PathBuf) {
+        let store = SqliteStore::open(&temp_dir(name)).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[10]);
+        put(&dir, "1970-01-01.sqlite-wal");
+        put(&dir, "1970-01-01.sqlite-shm");
+        (store, dir)
+    }
+
+    #[test]
+    fn pass_after_an_interrupted_drop_removes_the_orphans() {
+        let (mut store, dir) = leave_orphans("crash_pass");
+        assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
+        assert_eq!(names(&dir), ["1970-01-11.sqlite"]);
+    }
+
+    #[test]
+    fn append_after_an_interrupted_drop_ignores_the_orphans() {
+        let (mut store, _) = leave_orphans("crash_append");
+        let resource = attrs("svc");
+        store.append(&[record(20, &resource)]).unwrap();
+        assert_eq!(store.scan(0..100).unwrap(), [record(20, &resource)]);
+    }
+
     #[test]
     fn non_regular_sidecar_blocks_creating_the_day() {
         let mut store = SqliteStore::open(&temp_dir("sidecar_dir")).unwrap();
