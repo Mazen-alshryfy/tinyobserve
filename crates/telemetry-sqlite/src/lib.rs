@@ -148,6 +148,7 @@ type ReadJob = (
 pub struct SqliteLogStore {
     jobs: mpsc::Sender<Job>,
     reads: mpsc::Sender<ReadJob>,
+    data_dir: Arc<Path>,
 }
 
 impl SqliteLogStore {
@@ -208,7 +209,11 @@ impl SqliteLogStore {
                 }
             }
         });
-        Ok(Self { jobs, reads })
+        Ok(Self {
+            jobs,
+            reads,
+            data_dir: Arc::from(data_dir),
+        })
     }
 }
 
@@ -333,6 +338,62 @@ fn remove_day(dir: &Path, index: u64, owned: &[&str]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+impl telemetry::DiskSpace for SqliteLogStore {
+    async fn usage(&self) -> Result<telemetry::DiskUsage, telemetry::Error> {
+        statvfs_usage(&self.data_dir)
+    }
+}
+
+#[allow(clippy::useless_conversion)] // statvfs field widths differ between platforms
+fn statvfs_usage(path: &Path) -> Result<telemetry::DiskUsage, telemetry::Error> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| telemetry::Error::StorageUnavailable)?;
+    let mut raw = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: c_path is a valid NUL-terminated string and raw is a writable statvfs.
+    let status = unsafe { libc::statvfs(c_path.as_ptr(), raw.as_mut_ptr()) };
+    if status != 0 {
+        eprintln!(
+            "disk usage failed for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        return Err(telemetry::Error::StorageUnavailable);
+    }
+    // SAFETY: statvfs returned 0, so it filled the struct.
+    let raw = unsafe { raw.assume_init() };
+    usage_from_counters(
+        u64::from(raw.f_blocks),
+        u64::from(raw.f_bfree),
+        u64::from(raw.f_bavail),
+        u64::from(raw.f_frsize),
+    )
+}
+
+/// df semantics: used is blocks minus free, available is what an unprivileged writer can use.
+/// Counters that cannot describe a real filesystem are an error, never a benign result.
+fn usage_from_counters(
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    frsize: u64,
+) -> Result<telemetry::DiskUsage, telemetry::Error> {
+    if frsize == 0 || blocks == 0 || bfree > blocks {
+        return Err(telemetry::Error::StorageUnavailable);
+    }
+    let used_bytes = (blocks - bfree)
+        .checked_mul(frsize)
+        .ok_or(telemetry::Error::StorageUnavailable)?;
+    let available_bytes = bavail
+        .checked_mul(frsize)
+        .ok_or(telemetry::Error::StorageUnavailable)?;
+    Ok(telemetry::DiskUsage {
+        used_bytes,
+        available_bytes,
+    })
 }
 
 fn lock(files: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
@@ -1088,7 +1149,11 @@ mod tests {
         let (jobs, queue) = mpsc::channel(1);
         drop(queue);
         let (reads, _) = mpsc::channel(1);
-        let store = SqliteLogStore { jobs, reads };
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
         let resource = attrs("svc");
         let result = block_on(telemetry::LogStore::append(
             &store,
@@ -1106,7 +1171,11 @@ mod tests {
         let (jobs, _) = mpsc::channel(1);
         let (reads, queue) = mpsc::channel(1);
         drop(queue);
-        let store = SqliteLogStore { jobs, reads };
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
         assert!(matches!(
             scan_all(&store),
             Err(QueryError::StorageUnavailable)
@@ -1119,7 +1188,11 @@ mod tests {
         let (reads, _queue) = mpsc::channel(1);
         let (reply, _) = oneshot::channel();
         reads.try_send((query(0, 100), 1, None, reply)).unwrap();
-        let store = SqliteLogStore { jobs, reads };
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
         assert!(matches!(
             scan_all(&store),
             Err(QueryError::StorageUnavailable)
@@ -1958,6 +2031,47 @@ mod tests {
         assert_eq!(store.scan(0..11 * DAY).unwrap(), [today]);
     }
 
+    #[test]
+    fn counters_become_df_style_usage() {
+        let usage = usage_from_counters(100, 40, 30, 4096).unwrap();
+        assert_eq!(usage.used_bytes, 60 * 4096);
+        assert_eq!(usage.available_bytes, 30 * 4096);
+    }
+
+    #[test]
+    fn impossible_counters_are_errors() {
+        assert!(usage_from_counters(100, 40, 30, 0).is_err());
+        assert!(usage_from_counters(0, 0, 0, 4096).is_err());
+        assert!(usage_from_counters(100, 101, 0, 4096).is_err());
+    }
+
+    #[test]
+    fn available_above_free_is_tolerated() {
+        let usage = usage_from_counters(100, 40, 50, 1).unwrap();
+        assert_eq!(usage.available_bytes, 50);
+    }
+
+    #[test]
+    fn large_counters_do_not_overflow_or_they_error() {
+        let usage = usage_from_counters(u64::MAX / 4096, 0, 0, 4096).unwrap();
+        assert!(usage.used_bytes > 0);
+        assert!(usage_from_counters(u64::MAX, 0, 0, 2).is_err());
+    }
+
+    #[test]
+    fn real_directory_reports_usage() {
+        let dir = temp_dir("statvfs");
+        fs::create_dir_all(&dir).unwrap();
+        let usage = statvfs_usage(&dir).unwrap();
+        assert!(usage.used_bytes + usage.available_bytes > 0);
+    }
+
+    #[test]
+    fn missing_directory_is_an_error() {
+        let missing = temp_dir("statvfs_missing").join("nope");
+        assert!(statvfs_usage(&missing).is_err());
+    }
+
     fn drop_through_port(
         store: &SqliteLogStore,
         cutoff: u64,
@@ -1994,7 +2108,11 @@ mod tests {
         let (jobs, queue) = mpsc::channel(1);
         drop(queue);
         let (reads, _) = mpsc::channel(1);
-        let store = SqliteLogStore { jobs, reads };
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
         assert!(matches!(
             drop_through_port(&store, 5 * DAY, 10 * DAY),
             Err(telemetry::Error::StorageUnavailable)
@@ -2022,7 +2140,11 @@ mod tests {
         let (jobs, queue) = mpsc::channel(1);
         drop(queue);
         let (reads, _) = mpsc::channel(1);
-        let store = SqliteLogStore { jobs, reads };
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
         assert!(matches!(
             block_on(telemetry::PartitionStore::drop_oldest_day(&store, 10 * DAY)),
             Err(telemetry::Error::StorageUnavailable)
