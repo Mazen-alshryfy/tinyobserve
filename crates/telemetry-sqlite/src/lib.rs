@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tinyobserve_telemetry::{
     self as telemetry, Aggregator, AnyValue, Cursor, KeyValue, LogRecord, MetricKind, MetricLimits,
     MetricQuery, MetricResult, Number, Page, Point, PointValue, Query, QueryError, Signal, Span,
-    SpanEvent, SpanLink, Temporality, Trace, TraceRoot, TraceSummary,
+    SpanEvent, SpanLink, Temporality, Trace, TracePage, TraceQuery, TraceRoot, TraceSummary,
 };
 
 #[derive(Debug, Deserialize)]
@@ -1089,7 +1089,8 @@ impl SqliteStore {
         let Some(conns) = self.trace_days(&cancelled)? else {
             return Ok(None);
         };
-        let Some(summary) = summarize(&conns, trace_id, &cancelled)? else {
+        let Some(summary) = summarize(&conns, trace_id, &cancelled, &mut Examined::default())?
+        else {
             return Ok(None);
         };
         let mut spans = Vec::new();
@@ -1458,6 +1459,190 @@ impl SqliteStore {
             next: None,
         })
     }
+    /// Whether a span of `trace_id` at or above `cursor` matches `query`, so an earlier page
+    /// already handled the trace. `None` when cancelled.
+    fn handled_above(
+        &self,
+        query: &TraceQuery,
+        trace_id: &[u8],
+        last: u64,
+        cursor: Cursor,
+        cancelled: &impl Fn() -> bool,
+        examined: &mut Examined,
+    ) -> Result<Option<bool>, Error> {
+        let (cursor_time, cursor_rowid) = (
+            i64::try_from(cursor.time_unix_nano).unwrap_or(i64::MAX),
+            i64::try_from(cursor.sequence).unwrap_or(i64::MAX),
+        );
+        // The day of a span comes from its start time, so the cursor day is the first to check.
+        for day_index in cursor.time_unix_nano / NANOS_PER_DAY..=last / NANOS_PER_DAY {
+            if cancelled() {
+                return Ok(None);
+            }
+            let path = self.path(Signal::Traces, &day_name(day_index));
+            if !path.exists() {
+                continue;
+            }
+            let conn = open_read_only(&path, STATEMENT_DEADLINE)?;
+            let mut select = conn.prepare(
+                "SELECT start_time, end_time, name, resource_attributes,
+                    length(CAST(name AS BLOB)) + length(resource_attributes) + length(trace_id)
+                 FROM spans
+                 WHERE trace_id = ?1 AND start_time <= ?2
+                   AND (start_time > ?3 OR (start_time = ?3 AND rowid >= ?4))",
+            )?;
+            let mut rows = select.query(params![
+                trace_id,
+                i64::try_from(last)?,
+                cursor_time,
+                cursor_rowid
+            ])?;
+            while let Some(row) = rows.next()? {
+                if cancelled() {
+                    return Ok(None);
+                }
+                examined.rows += 1;
+                examined.bytes += usize::try_from(row.get::<_, i64>(4)?)?;
+                let resource = decode_attributes(&row.get::<_, Vec<u8>>(3)?)?;
+                if query.matches_span(
+                    u64::try_from(row.get::<_, i64>(0)?)?,
+                    u64::try_from(row.get::<_, i64>(1)?)?,
+                    &row.get::<_, String>(2)?,
+                    &resource,
+                ) {
+                    return Ok(Some(true));
+                }
+            }
+        }
+        Ok(Some(false))
+    }
+
+    /// Traces newest first by their newest matching span, at most `limit`, resuming strictly
+    /// after `after`. Summaries count spans of every day, in range or not.
+    pub fn search_traces(
+        &self,
+        query: &TraceQuery,
+        limit: usize,
+        after: Option<Cursor>,
+        budget: Budget,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<TracePage, Error> {
+        let _guard = lock(&self.files);
+        let empty = TracePage {
+            traces: Vec::new(),
+            next: None,
+        };
+        if query.start_unix_nano >= query.end_unix_nano {
+            return Ok(empty);
+        }
+        let last = (query.end_unix_nano - 1).min(i64::MAX as u64);
+        let top = after.map_or(last, |cursor| last.min(cursor.time_unix_nano));
+        let start = i64::try_from(query.start_unix_nano).unwrap_or(i64::MAX);
+        let (cursor_time, cursor_rowid) = after.map_or((i64::MAX, i64::MAX), |cursor| {
+            (
+                i64::try_from(cursor.time_unix_nano).unwrap_or(i64::MAX),
+                i64::try_from(cursor.sequence).unwrap_or(i64::MAX),
+            )
+        });
+
+        let mut traces = Vec::new();
+        let mut last_returned = None;
+        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+        let mut examined = Examined::default();
+        for day_index in (query.start_unix_nano / NANOS_PER_DAY..=top / NANOS_PER_DAY).rev() {
+            if cancelled() {
+                return Ok(empty);
+            }
+            let path = self.path(Signal::Traces, &day_name(day_index));
+            if !path.exists() {
+                continue;
+            }
+            let conn = open_read_only(&path, STATEMENT_DEADLINE)?;
+            // ponytail: the per-day sort is not cancellable inside the statement and is only
+            // bounded by one day file; the upgrade is a start_time index via a new ADR.
+            let mut select = conn.prepare(
+                "SELECT start_time, rowid, end_time, name, resource_attributes, trace_id,
+                    length(CAST(name AS BLOB)) + length(resource_attributes) + length(trace_id)
+                 FROM spans
+                 WHERE start_time >= ?1 AND start_time <= ?2
+                   AND (start_time < ?3 OR (start_time = ?3 AND rowid < ?4))
+                 ORDER BY start_time DESC, rowid DESC",
+            )?;
+            let mut rows = select.query(params![
+                start,
+                i64::try_from(last)?,
+                cursor_time,
+                cursor_rowid
+            ])?;
+            while let Some(row) = rows.next()? {
+                if cancelled() {
+                    return Ok(empty);
+                }
+                let span_start = u64::try_from(row.get::<_, i64>(0)?)?;
+                let here = Cursor {
+                    time_unix_nano: span_start,
+                    sequence: u64::try_from(row.get::<_, i64>(1)?)?,
+                };
+                examined.rows += 1;
+                examined.bytes += usize::try_from(row.get::<_, i64>(6)?)?;
+                let resource = decode_attributes(&row.get::<_, Vec<u8>>(4)?)?;
+                let trace_id = row.get::<_, Vec<u8>>(5)?;
+                let candidate = query.matches_span(
+                    span_start,
+                    u64::try_from(row.get::<_, i64>(2)?)?,
+                    &row.get::<_, String>(3)?,
+                    &resource,
+                ) && !seen.contains(&trace_id);
+                if candidate {
+                    seen.insert(trace_id.clone());
+                    let handled = match after {
+                        None => false,
+                        Some(cursor) => {
+                            match self.handled_above(
+                                query,
+                                &trace_id,
+                                last,
+                                cursor,
+                                &cancelled,
+                                &mut examined,
+                            )? {
+                                Some(handled) => handled,
+                                None => return Ok(empty),
+                            }
+                        }
+                    };
+                    if !handled {
+                        let Some(conns) = self.trace_days(&cancelled)? else {
+                            return Ok(empty);
+                        };
+                        let Some(summary) =
+                            summarize(&conns, &trace_id, &cancelled, &mut examined)?
+                        else {
+                            return Ok(empty);
+                        };
+                        if !query.errors_only || summary.error {
+                            if traces.len() == limit {
+                                return Ok(TracePage {
+                                    traces,
+                                    next: last_returned,
+                                });
+                            }
+                            last_returned = Some(here);
+                            traces.push(summary);
+                        }
+                    }
+                }
+                // ponytail: one candidate may overshoot the budget by the size of its trace
+                if examined.rows >= budget.rows || examined.bytes >= budget.examined_bytes {
+                    return Ok(TracePage {
+                        traces,
+                        next: Some(here),
+                    });
+                }
+            }
+        }
+        Ok(TracePage { traces, next: None })
+    }
 }
 
 fn any_to_wire(value: &AnyValue) -> wire::AnyValue {
@@ -1748,6 +1933,13 @@ fn open_read_only(path: &Path, deadline: Duration) -> Result<Connection, Error> 
     Ok(conn)
 }
 
+/// Rows and stored bytes read so far by one search page.
+#[derive(Default)]
+struct Examined {
+    rows: usize,
+    bytes: usize,
+}
+
 /// Exact summary of a trace over every day file. `None` when it has no span or the read
 /// was cancelled. A trace is incomplete without a root, or when a span names a parent that
 /// no day file holds.
@@ -1755,6 +1947,7 @@ fn summarize(
     conns: &[Connection],
     trace_id: &[u8],
     cancelled: &impl Fn() -> bool,
+    examined: &mut Examined,
 ) -> Result<Option<TraceSummary>, Error> {
     let (mut span_count, mut error) = (0u64, false);
     let (mut first, mut last) = (i64::MAX, 0i64);
@@ -1782,6 +1975,7 @@ fn summarize(
             continue;
         };
         span_count += u64::try_from(count)?;
+        examined.rows += usize::try_from(count)?;
         first = first.min(min);
         last = last.max(max);
         error |= failed != 0;
@@ -1804,16 +1998,20 @@ fn summarize(
             },
         );
         match found {
-            Ok((start, name, resource)) if root.as_ref().is_none_or(|(best, _)| start < *best) => {
-                let service = decode_attributes(&resource)?.into_iter().find_map(|kv| {
-                    match (kv.key.as_str(), kv.value) {
-                        ("service.name", Some(AnyValue::String(service))) => Some(service),
-                        _ => None,
-                    }
-                });
-                root = Some((start, TraceRoot { service, name }));
+            Ok((start, name, resource)) => {
+                examined.rows += 1;
+                examined.bytes += resource.len();
+                if root.as_ref().is_none_or(|(best, _)| start < *best) {
+                    let service = decode_attributes(&resource)?.into_iter().find_map(|kv| {
+                        match (kv.key.as_str(), kv.value) {
+                            ("service.name", Some(AnyValue::String(service))) => Some(service),
+                            _ => None,
+                        }
+                    });
+                    root = Some((start, TraceRoot { service, name }));
+                }
             }
-            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
             Err(err) => return Err(err.into()),
         }
 
@@ -1825,9 +2023,13 @@ fn summarize(
             if cancelled() {
                 return Ok(None);
             }
-            ids.insert(row.get::<_, Vec<u8>>(0)?);
+            let id = row.get::<_, Vec<u8>>(0)?;
+            let parent = row.get::<_, Vec<u8>>(1)?;
+            examined.rows += 1;
+            examined.bytes += id.len() + parent.len();
+            ids.insert(id);
             if !row.get::<_, bool>(2)? {
-                parents.push(row.get::<_, Vec<u8>>(1)?);
+                parents.push(parent);
             }
         }
     }
@@ -3980,6 +4182,335 @@ mod tests {
             ok.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
             0
         );
+    }
+
+    fn tspan(
+        trace: u8,
+        id: u8,
+        start: u64,
+        end: u64,
+        status: i32,
+        resource: &Arc<[KeyValue]>,
+    ) -> Span {
+        Span {
+            trace_id: vec![trace; 16],
+            span_id: vec![id; 8],
+            parent_span_id: Vec::new(),
+            name: "op".into(),
+            end_time_unix_nano: end,
+            status_code: status,
+            ..span(trace, start, resource)
+        }
+    }
+
+    fn tquery(start: u64, end: u64) -> TraceQuery {
+        TraceQuery {
+            start_unix_nano: start,
+            end_unix_nano: end,
+            service: None,
+            operation: None,
+            min_duration_nanos: None,
+            errors_only: false,
+        }
+    }
+
+    fn trace_store(name: &str, spans: Vec<Span>) -> (PathBuf, SqliteStore) {
+        let dir = temp_dir(name);
+        write_spans(&SqliteLogStore::start(&dir).unwrap(), spans);
+        let reader = SqliteStore::open(&dir).unwrap();
+        (dir, reader)
+    }
+
+    const WIDE: Budget = Budget {
+        rows: usize::MAX,
+        examined_bytes: usize::MAX,
+        kept_bytes: usize::MAX,
+    };
+
+    fn trace_pages(
+        store: &SqliteStore,
+        query: &TraceQuery,
+        limit: usize,
+        budget: Budget,
+    ) -> Vec<TracePage> {
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = store
+                .search_traces(query, limit, after, budget, || false)
+                .unwrap();
+            after = page.next;
+            out.push(page);
+            if after.is_none() {
+                return out;
+            }
+            assert!(out.len() < 100, "paging did not end");
+        }
+    }
+
+    fn trace_ids(pages: &[TracePage]) -> Vec<u8> {
+        pages
+            .iter()
+            .flat_map(|page| &page.traces)
+            .map(|summary| summary.trace_id[0])
+            .collect()
+    }
+
+    #[test]
+    fn traces_come_newest_first_whatever_the_insert_order() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_order",
+            vec![
+                tspan(1, 1, 30, 31, 0, &r),
+                tspan(2, 1, 10, 11, 0, &r),
+                tspan(3, 1, 20, 21, 0, &r),
+            ],
+        );
+        let pages = trace_pages(&store, &tquery(0, 100), 10, WIDE);
+        assert_eq!(trace_ids(&pages), [1, 3, 2]);
+    }
+
+    #[test]
+    fn equal_rowids_across_days_page_without_gap_or_duplicate() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_rowids",
+            vec![
+                tspan(1, 1, 10, 11, 0, &r),
+                tspan(2, 1, DAY + 10, DAY + 11, 0, &r),
+            ],
+        );
+        let pages = trace_pages(&store, &tquery(0, 2 * DAY), 1, WIDE);
+        assert_eq!(trace_ids(&pages), [2, 1]);
+    }
+
+    #[test]
+    fn a_trace_with_several_matching_spans_appears_once_at_its_newest() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_once",
+            vec![
+                tspan(1, 1, 10, 11, 0, &r),
+                tspan(1, 2, 20, 21, 0, &r),
+                tspan(1, 3, 30, 31, 0, &r),
+                tspan(2, 1, 25, 26, 0, &r),
+            ],
+        );
+        let pages = trace_pages(&store, &tquery(0, 100), 1, WIDE);
+        assert_eq!(trace_ids(&pages), [1, 2]);
+    }
+
+    #[test]
+    fn service_and_duration_must_hold_on_the_same_span() {
+        let mut slow = tspan(1, 2, 20, 120, 0, &attrs("b"));
+        slow.name = "op".into();
+        let (_, store) = trace_store(
+            "ts_same_span",
+            vec![tspan(1, 1, 10, 15, 0, &attrs("a")), slow],
+        );
+        let query = TraceQuery {
+            service: Some("a".into()),
+            min_duration_nanos: Some(50),
+            ..tquery(0, 100)
+        };
+        assert!(trace_ids(&trace_pages(&store, &query, 10, WIDE)).is_empty());
+        let query = TraceQuery {
+            service: Some("b".into()),
+            ..query
+        };
+        assert_eq!(trace_ids(&trace_pages(&store, &query, 10, WIDE)), [1]);
+    }
+
+    #[test]
+    fn errors_only_accepts_an_error_on_a_span_outside_the_range() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_error_outside",
+            vec![
+                tspan(1, 1, 10, 11, 0, &r),
+                tspan(1, 2, DAY + 10, DAY + 11, 2, &r),
+            ],
+        );
+        let query = TraceQuery {
+            errors_only: true,
+            ..tquery(0, DAY)
+        };
+        let pages = trace_pages(&store, &query, 10, WIDE);
+        let summary = &pages[0].traces[0];
+        assert!(summary.error);
+        assert_eq!(summary.span_count, 2);
+    }
+
+    #[test]
+    fn errors_only_rejects_a_trace_without_error_on_every_page() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_error_none",
+            vec![
+                tspan(1, 1, 30, 31, 0, &r),
+                tspan(2, 1, 25, 26, 2, &r),
+                tspan(3, 1, 20, 21, 2, &r),
+                tspan(1, 2, 10, 11, 0, &r),
+            ],
+        );
+        let query = TraceQuery {
+            errors_only: true,
+            ..tquery(0, 100)
+        };
+        assert_eq!(trace_ids(&trace_pages(&store, &query, 1, WIDE)), [2, 3]);
+        let plain = tquery(0, 100);
+        assert_eq!(trace_ids(&trace_pages(&store, &plain, 1, WIDE)), [1, 2, 3]);
+    }
+
+    #[test]
+    fn forged_cursors_stay_inside_the_range() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_forged",
+            vec![
+                tspan(1, 1, 10, 11, 0, &r),
+                tspan(2, 1, 20, 21, 0, &r),
+                tspan(3, 1, 30, 31, 0, &r),
+            ],
+        );
+        let page = |query: TraceQuery, time, sequence| {
+            let after = Cursor {
+                time_unix_nano: time,
+                sequence,
+            };
+            store
+                .search_traces(&query, 10, Some(after), WIDE, || false)
+                .unwrap()
+        };
+        let above = page(tquery(0, 25), 1000, 1);
+        assert_eq!(trace_ids(&[above]), [2, 1]);
+        let below = page(tquery(15, 40), 5, 1);
+        assert!(below.traces.is_empty());
+        assert_eq!(below.next, None);
+        let equal = page(tquery(0, 40), 20, 0);
+        assert_eq!(trace_ids(&[equal]), [1]);
+    }
+
+    #[test]
+    fn a_row_budget_of_one_still_pages_to_the_end() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_rows",
+            vec![
+                tspan(1, 1, 10, 11, 0, &r),
+                tspan(2, 1, 20, 21, 0, &r),
+                tspan(3, 1, 30, 31, 0, &r),
+            ],
+        );
+        let budget = Budget { rows: 1, ..WIDE };
+        let pages = trace_pages(&store, &tquery(0, 100), 10, budget);
+        assert_eq!(trace_ids(&pages), [3, 2, 1]);
+        assert!(pages.len() > 1);
+    }
+
+    #[test]
+    fn examined_bytes_end_a_page_after_the_candidate_finishes() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_bytes",
+            vec![tspan(1, 1, 10, 11, 0, &r), tspan(2, 1, 20, 21, 0, &r)],
+        );
+        let budget = Budget {
+            examined_bytes: 1,
+            ..WIDE
+        };
+        let pages = trace_pages(&store, &tquery(0, 100), 10, budget);
+        assert_eq!(pages[0].traces.len(), 1);
+        assert!(pages[0].next.is_some());
+        assert_eq!(trace_ids(&pages), [2, 1]);
+    }
+
+    #[test]
+    fn a_trace_bigger_than_the_row_budget_still_progresses() {
+        let r = attrs("svc");
+        let mut spans: Vec<_> = (1..=5)
+            .map(|n| tspan(1, n, u64::from(n), 50, 0, &r))
+            .collect();
+        spans.push(tspan(2, 1, 0, 1, 0, &r));
+        let (_, store) = trace_store("ts_big", spans);
+        let budget = Budget { rows: 2, ..WIDE };
+        let pages = trace_pages(&store, &tquery(0, 100), 10, budget);
+        assert_eq!(trace_ids(&pages), [1, 2]);
+        assert_eq!(pages[0].traces[0].span_count, 5);
+    }
+
+    #[test]
+    fn cancelling_at_any_point_returns_nothing_or_the_whole_page() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_cancel",
+            vec![
+                tspan(1, 1, 10, 11, 0, &r),
+                tspan(1, 2, 30, 31, 0, &r),
+                tspan(2, 1, 20, 21, 0, &r),
+            ],
+        );
+        let after = Some(Cursor {
+            time_unix_nano: 40,
+            sequence: 1,
+        });
+        for after in [None, after] {
+            let query = tquery(0, 100);
+            let full = store
+                .search_traces(&query, 10, after, WIDE, || false)
+                .unwrap();
+            assert!(!full.traces.is_empty());
+            assert!(
+                store
+                    .search_traces(&query, 10, after, WIDE, || true)
+                    .unwrap()
+                    .traces
+                    .is_empty()
+            );
+            let mut cut = false;
+            for allowed in 0..200 {
+                let calls = std::cell::Cell::new(0);
+                let page = store
+                    .search_traces(&query, 10, after, WIDE, || {
+                        calls.set(calls.get() + 1);
+                        calls.get() > allowed
+                    })
+                    .unwrap();
+                if page.traces.is_empty() {
+                    assert_eq!(page.next, None);
+                    cut = true;
+                } else {
+                    assert_eq!(page, full);
+                }
+            }
+            assert!(cut);
+        }
+    }
+
+    #[test]
+    fn summaries_count_spans_of_days_outside_the_range() {
+        let r = attrs("svc");
+        let (_, store) = trace_store(
+            "ts_outside",
+            vec![
+                tspan(1, 1, 10, 11, 0, &r),
+                tspan(1, 2, DAY + 10, DAY + 11, 0, &r),
+            ],
+        );
+        let pages = trace_pages(&store, &tquery(0, DAY), 10, WIDE);
+        assert_eq!(pages[0].traces[0].span_count, 2);
+    }
+
+    #[test]
+    fn trace_search_creates_no_files() {
+        let r = attrs("svc");
+        let (dir, store) = trace_store("ts_no_files", vec![tspan(1, 1, 10, 11, 0, &r)]);
+        let traces = dir.join("traces");
+        let before = names(&traces);
+        let pages = trace_pages(&store, &tquery(0, DAY), 10, WIDE);
+        assert_eq!(trace_ids(&pages), [1]);
+        assert_eq!(names(&traces), before);
     }
 
     #[test]
