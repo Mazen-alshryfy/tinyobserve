@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -129,7 +129,12 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS logs(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS logs_time ON logs(time);";
 
-type Job = (Vec<LogRecord>, oneshot::Sender<Result<(), String>>);
+type Reply = oneshot::Sender<Result<(), String>>;
+
+enum Job {
+    Append(Vec<LogRecord>, Reply),
+    Drop(Signal, u64, u64, Reply),
+}
 
 type ReadJob = (
     Query,
@@ -147,7 +152,7 @@ pub struct SqliteLogStore {
 impl SqliteLogStore {
     pub fn start(data_dir: &Path) -> Result<Self, Error> {
         let mut store = SqliteStore::open(data_dir)?;
-        let reader = SqliteStore::open(data_dir)?;
+        let reader = store.reader();
         let (reads, mut read_queue) = mpsc::channel::<ReadJob>(READ_QUEUE_DEPTH);
         thread::spawn(move || {
             while let Some((query, limit, after, reply)) = read_queue.blocking_recv() {
@@ -159,12 +164,33 @@ impl SqliteLogStore {
         });
         let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
         thread::spawn(move || {
-            while let Some((records, reply)) = queue.blocking_recv() {
-                let result = store.append(&records).map_err(|err| err.to_string());
-                if let Err(err) = &result {
-                    eprintln!("write failed: {err}");
+            while let Some(job) = queue.blocking_recv() {
+                match job {
+                    Job::Append(records, reply) => {
+                        let result = store.append(&records).map_err(|err| err.to_string());
+                        if let Err(err) = &result {
+                            eprintln!("write failed: {err}");
+                        }
+                        let _ = reply.send(result);
+                    }
+                    Job::Drop(signal, cutoff, now, reply) => {
+                        let result = match store.drop_before(signal, cutoff, now) {
+                            Ok(Dropped::Refused) => {
+                                eprintln!(
+                                    "retention refused for {}: every day file is expired, check the clock",
+                                    signal.as_str()
+                                );
+                                Ok(())
+                            }
+                            Ok(Dropped::Days(_)) => Ok(()),
+                            Err(err) => {
+                                eprintln!("retention failed for {}: {err}", signal.as_str());
+                                Err(err.to_string())
+                            }
+                        };
+                        let _ = reply.send(result);
+                    }
                 }
-                let _ = reply.send(result);
             }
         });
         Ok(Self { jobs, reads })
@@ -175,7 +201,7 @@ impl telemetry::LogStore for SqliteLogStore {
     async fn append(&self, records: Vec<LogRecord>) -> Result<(), telemetry::Error> {
         let (reply, committed) = oneshot::channel();
         self.jobs
-            .try_send((records, reply))
+            .try_send(Job::Append(records, reply))
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match committed.await {
             Ok(Ok(())) => Ok(()),
@@ -213,8 +239,34 @@ pub enum Dropped {
 const MAIN_EXT: &str = "sqlite";
 const SIDECAR_EXTS: [&str; 3] = ["sqlite-wal", "sqlite-shm", "sqlite-journal"];
 
+impl telemetry::PartitionStore for SqliteLogStore {
+    async fn drop_partitions_before(
+        &self,
+        signal: Signal,
+        cutoff_unix_nano: u64,
+        now_unix_nano: u64,
+    ) -> Result<(), telemetry::Error> {
+        let (reply, done) = oneshot::channel();
+        self.jobs
+            .send(Job::Drop(signal, cutoff_unix_nano, now_unix_nano, reply))
+            .await
+            .map_err(|_| telemetry::Error::StorageUnavailable)?;
+        match done.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
+        }
+    }
+}
+
+fn lock(files: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    files.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub struct SqliteStore {
     root: PathBuf,
+    // Held while files are opened, read or deleted, so a reader never sees a half-dropped day.
+    files: Arc<Mutex<()>>,
     // ponytail: bounded by clearing the whole cache past MAX_CACHED_FILES, use an LRU if reopen cost shows up
     connections: HashMap<String, Connection>,
 }
@@ -225,8 +277,17 @@ impl SqliteStore {
         fs::create_dir_all(root.join(Signal::Logs.as_str()))?;
         Ok(Self {
             root,
+            files: Arc::default(),
             connections: HashMap::new(),
         })
+    }
+
+    fn reader(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            files: Arc::clone(&self.files),
+            connections: HashMap::new(),
+        }
     }
 
     fn path(&self, day: &str) -> PathBuf {
@@ -243,6 +304,8 @@ impl SqliteStore {
         cutoff_unix_nano: u64,
         now_unix_nano: u64,
     ) -> Result<Dropped, Error> {
+        let files = Arc::clone(&self.files);
+        let _guard = lock(&files);
         let dir = self.root.join(signal.as_str());
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -336,6 +399,8 @@ impl SqliteStore {
         if self.connections.contains_key(day) {
             return Ok(());
         }
+        let files = Arc::clone(&self.files);
+        let _guard = lock(&files);
         let path = self.path(day);
         self.clear_stale_sidecars(&path)?;
         let conn = Connection::open(path)?;
@@ -412,6 +477,7 @@ impl SqliteStore {
 
     /// Records with `time_unix_nano` in `range`, ascending by time.
     pub fn scan(&self, range: Range<u64>) -> Result<Vec<LogRecord>, Error> {
+        let _guard = lock(&self.files);
         if range.start >= range.end {
             return Ok(Vec::new());
         }
@@ -446,6 +512,7 @@ impl SqliteStore {
         budget: Budget,
         cancelled: impl Fn() -> bool,
     ) -> Result<Page, Error> {
+        let _guard = lock(&self.files);
         let empty = Page {
             records: Vec::new(),
             next: None,
@@ -1689,5 +1756,109 @@ mod tests {
         let resource = attrs("svc");
         assert!(store.append(&[record(10, &resource)]).is_err());
         assert!(!dir.join("1970-01-01.sqlite").exists());
+    }
+
+    fn drop_through_port(
+        store: &SqliteLogStore,
+        cutoff: u64,
+        now: u64,
+    ) -> Result<(), telemetry::Error> {
+        block_on(telemetry::PartitionStore::drop_partitions_before(
+            store,
+            Signal::Logs,
+            cutoff,
+            now,
+        ))
+    }
+
+    fn scan_days(store: &SqliteLogStore, end: u64) -> Result<Page, QueryError> {
+        block_on(telemetry::LogStore::scan(store, query(0, end), 1000, None))
+    }
+
+    #[test]
+    fn port_drops_old_days_and_keeps_recent_ones() {
+        let store = SqliteLogStore::start(&temp_dir("port_drop")).unwrap();
+        let resource = attrs("svc");
+        let records = vec![record(10, &resource), record(10 * DAY + 1, &resource)];
+        block_on(telemetry::LogStore::append(&store, records)).unwrap();
+
+        drop_through_port(&store, 5 * DAY, 10 * DAY + 2).unwrap();
+
+        let page = scan_days(&store, 11 * DAY).unwrap();
+        let times: Vec<_> = page.records.iter().map(|r| r.time_unix_nano).collect();
+        assert_eq!(times, [10 * DAY + 1]);
+    }
+
+    #[test]
+    fn dead_writer_cannot_drop() {
+        let (jobs, queue) = mpsc::channel(1);
+        drop(queue);
+        let (reads, _) = mpsc::channel(1);
+        let store = SqliteLogStore { jobs, reads };
+        assert!(matches!(
+            drop_through_port(&store, 5 * DAY, 10 * DAY),
+            Err(telemetry::Error::StorageUnavailable)
+        ));
+    }
+
+    #[test]
+    fn refused_pass_resolves_ok_and_deletes_nothing() {
+        let store = SqliteLogStore::start(&temp_dir("port_refused")).unwrap();
+        let resource = attrs("svc");
+        block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(10, &resource)],
+        ))
+        .unwrap();
+
+        drop_through_port(&store, 100 * DAY, 200 * DAY).unwrap();
+
+        assert_eq!(scan_days(&store, DAY).unwrap().records.len(), 1);
+    }
+
+    #[test]
+    fn searches_never_see_half_a_dropped_day() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store = SqliteLogStore::start(&temp_dir("drop_stress")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let end = now + DAY;
+        let resource = attrs("svc");
+        block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(now, &resource)],
+        ))
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let searcher = {
+            let (store, stop) = (store.clone(), Arc::clone(&stop));
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let page = scan_days(&store, end).unwrap();
+                    let old = page
+                        .records
+                        .iter()
+                        .filter(|r| r.time_unix_nano < DAY)
+                        .count();
+                    assert!(old == 0 || old == 2, "saw {old} records of the old day");
+                    assert!(page.records.len() > old, "today record missing");
+                }
+            })
+        };
+        for _ in 0..50 {
+            let batch = vec![
+                record(10, &resource),
+                record(20, &resource),
+                record(now, &resource),
+            ];
+            block_on(telemetry::LogStore::append(&store, batch)).unwrap();
+            drop_through_port(&store, DAY, now).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        searcher.join().unwrap();
     }
 }
