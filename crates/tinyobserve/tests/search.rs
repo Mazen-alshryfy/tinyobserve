@@ -33,7 +33,7 @@ impl Server {
         fs::write(
             &config,
             format!(
-                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\n\n[storage]\ndata_dir = {:?}\n",
+                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = 99\n",
                 dir.join("data").display().to_string()
             ),
         )

@@ -115,7 +115,7 @@ async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
         return too_large();
     }
     let Ok(_permit) = Arc::clone(&state.permits).try_acquire_owned() else {
-        return unavailable(14, "too many requests in flight");
+        return unavailable(14, "too many requests in flight", "1");
     };
 
     let records = {
@@ -138,15 +138,20 @@ async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
             Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
         }
     };
-    match state.ingest.logs(records, received).await {
+    ingest_reply(state.ingest.logs(records, received).await)
+}
+
+fn ingest_reply(result: Result<(), IngestError>) -> Reply {
+    match result {
         Ok(()) => accepted(),
         Err(IngestError::TimestampOutOfRange) => refusal(
             StatusCode::BAD_REQUEST,
             3,
             "malformed payload: timestamp out of range",
         ),
-        Err(IngestError::StorageUnavailable) => unavailable(14, "writer is not available"),
-        Err(IngestError::WriteFailed(_)) => unavailable(14, "write failed"),
+        Err(IngestError::StorageUnavailable) => unavailable(14, "writer is not available", "1"),
+        Err(IngestError::WriteFailed(_)) => unavailable(14, "write failed", "1"),
+        Err(IngestError::DiskFull) => unavailable(14, "disk is above its cap", "10"),
     }
 }
 
@@ -193,11 +198,11 @@ fn too_large() -> Reply {
     refusal(StatusCode::PAYLOAD_TOO_LARGE, 8, "request is too large")
 }
 
-fn unavailable(code: i32, message: &str) -> Reply {
+fn unavailable(code: i32, message: &str, retry_after: &'static str) -> Reply {
     let mut response = refusal(StatusCode::SERVICE_UNAVAILABLE, code, message);
     response
         .headers_mut()
-        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        .insert(RETRY_AFTER, HeaderValue::from_static(retry_after));
     response
 }
 
@@ -211,4 +216,32 @@ fn unauthorized() -> Reply {
         .headers_mut()
         .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn retry_after(reply: &Reply) -> &str {
+        reply.headers()[RETRY_AFTER].to_str().unwrap()
+    }
+
+    #[test]
+    fn disk_full_is_503_with_a_longer_retry() {
+        let reply = ingest_reply(Err(IngestError::DiskFull));
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after(&reply), "10");
+    }
+
+    #[test]
+    fn other_storage_errors_keep_the_short_retry() {
+        for err in [
+            IngestError::StorageUnavailable,
+            IngestError::WriteFailed("x".into()),
+        ] {
+            let reply = ingest_reply(Err(err));
+            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(retry_after(&reply), "1");
+        }
+    }
 }

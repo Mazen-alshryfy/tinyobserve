@@ -512,6 +512,7 @@ dependencies = [
 name = "tinyobserve-telemetry-sqlite"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "prost",
  "rusqlite",
  "serde",

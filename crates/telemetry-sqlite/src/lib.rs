@@ -134,6 +134,7 @@ type Reply = oneshot::Sender<Result<(), String>>;
 enum Job {
     Append(Vec<LogRecord>, Reply),
     Drop(Signal, u64, u64, Reply),
+    DropOldest(u64, oneshot::Sender<Result<bool, String>>),
 }
 
 type ReadJob = (
@@ -147,6 +148,7 @@ type ReadJob = (
 pub struct SqliteLogStore {
     jobs: mpsc::Sender<Job>,
     reads: mpsc::Sender<ReadJob>,
+    data_dir: Arc<Path>,
 }
 
 impl SqliteLogStore {
@@ -190,10 +192,28 @@ impl SqliteLogStore {
                         };
                         let _ = reply.send(result);
                     }
+                    Job::DropOldest(now, reply) => {
+                        let result = match store.drop_oldest(now) {
+                            Ok(Some(day)) => {
+                                eprintln!("disk cap deleted {}", day_name(day));
+                                Ok(true)
+                            }
+                            Ok(None) => Ok(false),
+                            Err(err) => {
+                                eprintln!("disk cap failed: {err}");
+                                Err(err.to_string())
+                            }
+                        };
+                        let _ = reply.send(result);
+                    }
                 }
             }
         });
-        Ok(Self { jobs, reads })
+        Ok(Self {
+            jobs,
+            reads,
+            data_dir: Arc::from(data_dir),
+        })
     }
 }
 
@@ -257,6 +277,123 @@ impl telemetry::PartitionStore for SqliteLogStore {
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
+
+    async fn drop_oldest_day(&self, now_unix_nano: u64) -> Result<bool, telemetry::Error> {
+        let (reply, done) = oneshot::channel();
+        self.jobs
+            .send(Job::DropOldest(now_unix_nano, reply))
+            .await
+            .map_err(|_| telemetry::Error::StorageUnavailable)?;
+        match done.await {
+            Ok(Ok(dropped)) => Ok(dropped),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
+        }
+    }
+}
+
+/// Owned days up to `today`, mapped to the extensions of their owned files.
+fn owned_days(dir: &Path, today: u64) -> Result<BTreeMap<u64, Vec<&'static str>>, Error> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut days: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some((stem, ext)) = name.split_once('.') else {
+            continue;
+        };
+        let Some(ext) = std::iter::once(MAIN_EXT)
+            .chain(SIDECAR_EXTS)
+            .find(|known| *known == ext)
+        else {
+            continue;
+        };
+        let Some(index) = day_index(stem) else {
+            continue;
+        };
+        if index <= today {
+            days.entry(index).or_default().push(ext);
+        }
+    }
+    Ok(days)
+}
+
+/// Removes the main file first, then the sidecars.
+fn remove_day(dir: &Path, index: u64, owned: &[&str]) -> Result<(), Error> {
+    let stem = day_name(index);
+    let in_delete_order = std::iter::once(MAIN_EXT).chain(SIDECAR_EXTS);
+    for ext in in_delete_order.filter(|ext| owned.contains(ext)) {
+        match fs::remove_file(dir.join(format!("{stem}.{ext}"))) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
+impl telemetry::DiskSpace for SqliteLogStore {
+    async fn usage(&self) -> Result<telemetry::DiskUsage, telemetry::Error> {
+        statvfs_usage(&self.data_dir)
+    }
+}
+
+#[allow(clippy::useless_conversion)] // statvfs field widths differ between platforms
+fn statvfs_usage(path: &Path) -> Result<telemetry::DiskUsage, telemetry::Error> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| telemetry::Error::StorageUnavailable)?;
+    let mut raw = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: c_path is a valid NUL-terminated string and raw is a writable statvfs.
+    let status = unsafe { libc::statvfs(c_path.as_ptr(), raw.as_mut_ptr()) };
+    if status != 0 {
+        eprintln!(
+            "disk usage failed for {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        return Err(telemetry::Error::StorageUnavailable);
+    }
+    // SAFETY: statvfs returned 0, so it filled the struct.
+    let raw = unsafe { raw.assume_init() };
+    usage_from_counters(
+        u64::from(raw.f_blocks),
+        u64::from(raw.f_bfree),
+        u64::from(raw.f_bavail),
+        u64::from(raw.f_frsize),
+    )
+}
+
+/// df semantics: used is blocks minus free, available is what an unprivileged writer can use.
+/// Counters that cannot describe a real filesystem are an error, never a benign result.
+fn usage_from_counters(
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    frsize: u64,
+) -> Result<telemetry::DiskUsage, telemetry::Error> {
+    if frsize == 0 || blocks == 0 || bfree > blocks {
+        return Err(telemetry::Error::StorageUnavailable);
+    }
+    let used_bytes = (blocks - bfree)
+        .checked_mul(frsize)
+        .ok_or(telemetry::Error::StorageUnavailable)?;
+    let available_bytes = bavail
+        .checked_mul(frsize)
+        .ok_or(telemetry::Error::StorageUnavailable)?;
+    Ok(telemetry::DiskUsage {
+        used_bytes,
+        available_bytes,
+    })
 }
 
 fn lock(files: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
@@ -307,42 +444,9 @@ impl SqliteStore {
         let files = Arc::clone(&self.files);
         let _guard = lock(&files);
         let dir = self.root.join(signal.as_str());
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Dropped::Days(0));
-            }
-            Err(err) => return Err(err.into()),
-        };
         let today = now_unix_nano / NANOS_PER_DAY;
         let cut = cutoff_unix_nano / NANOS_PER_DAY;
-
-        // Owned days up to today, mapped to the extensions of their owned files.
-        let mut days: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Some((stem, ext)) = name.split_once('.') else {
-                continue;
-            };
-            let Some(ext) = std::iter::once(MAIN_EXT)
-                .chain(SIDECAR_EXTS)
-                .find(|known| *known == ext)
-            else {
-                continue;
-            };
-            let Some(index) = day_index(stem) else {
-                continue;
-            };
-            if index <= today {
-                days.entry(index).or_default().push(ext);
-            }
-        }
+        let days = owned_days(&dir, today)?;
 
         let expired: Vec<u64> = days.keys().copied().filter(|index| *index < cut).collect();
         if expired.is_empty() {
@@ -355,17 +459,39 @@ impl SqliteStore {
 
         self.connections.clear();
         for index in &expired {
-            let stem = day_name(*index);
-            let owned = &days[index];
-            let in_delete_order = std::iter::once(MAIN_EXT).chain(SIDECAR_EXTS);
-            for ext in in_delete_order.filter(|ext| owned.contains(ext)) {
-                match fs::remove_file(dir.join(format!("{stem}.{ext}"))) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    other => other?,
-                }
-            }
+            remove_day(&dir, *index, &days[index])?;
         }
         Ok(Dropped::Days(expired.len()))
+    }
+
+    /// Deletes the oldest day found across all signals, from every signal that has it.
+    /// Never deletes today or later days. Returns the deleted day index, or `None`.
+    pub fn drop_oldest(&mut self, now_unix_nano: u64) -> Result<Option<u64>, Error> {
+        let files = Arc::clone(&self.files);
+        let _guard = lock(&files);
+        let today = now_unix_nano / NANOS_PER_DAY;
+        let mut inventories = Vec::new();
+        for signal in Signal::ALL {
+            let dir = self.root.join(signal.as_str());
+            let days = owned_days(&dir, today)?;
+            inventories.push((dir, days));
+        }
+        let Some(oldest) = inventories
+            .iter()
+            .filter_map(|(_, days)| days.keys().next().copied())
+            .filter(|index| *index < today)
+            .min()
+        else {
+            return Ok(None);
+        };
+
+        self.connections.clear();
+        for (dir, days) in &inventories {
+            if let Some(owned) = days.get(&oldest) {
+                remove_day(dir, oldest, owned)?;
+            }
+        }
+        Ok(Some(oldest))
     }
 
     // Sidecars left by a deleted day would be replayed into a fresh file of the same name.
@@ -1023,7 +1149,11 @@ mod tests {
         let (jobs, queue) = mpsc::channel(1);
         drop(queue);
         let (reads, _) = mpsc::channel(1);
-        let store = SqliteLogStore { jobs, reads };
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
         let resource = attrs("svc");
         let result = block_on(telemetry::LogStore::append(
             &store,
@@ -1041,7 +1171,11 @@ mod tests {
         let (jobs, _) = mpsc::channel(1);
         let (reads, queue) = mpsc::channel(1);
         drop(queue);
-        let store = SqliteLogStore { jobs, reads };
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
         assert!(matches!(
             scan_all(&store),
             Err(QueryError::StorageUnavailable)
@@ -1054,7 +1188,11 @@ mod tests {
         let (reads, _queue) = mpsc::channel(1);
         let (reply, _) = oneshot::channel();
         reads.try_send((query(0, 100), 1, None, reply)).unwrap();
-        let store = SqliteLogStore { jobs, reads };
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
         assert!(matches!(
             scan_all(&store),
             Err(QueryError::StorageUnavailable)
@@ -1782,6 +1920,158 @@ mod tests {
         assert!(!dir.join("1970-01-01.sqlite").exists());
     }
 
+    fn signal_dir(store: &SqliteStore, signal: Signal) -> PathBuf {
+        let dir = store.root.join(signal.as_str());
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn oldest_day_across_signals_goes_first() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_first")).unwrap();
+        let logs = signal_dir(&store, Signal::Logs);
+        let metrics = signal_dir(&store, Signal::Metrics);
+        put_days(&logs, &[3, 10]);
+        put_days(&metrics, &[2, 10]);
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(2));
+        assert_eq!(mains(&metrics), [10]);
+        assert_eq!(mains(&logs), [3, 10]);
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(3));
+        assert_eq!(mains(&logs), [10]);
+    }
+
+    #[test]
+    fn same_day_is_removed_from_every_signal() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_all")).unwrap();
+        let logs = signal_dir(&store, Signal::Logs);
+        let metrics = signal_dir(&store, Signal::Metrics);
+        let traces = signal_dir(&store, Signal::Traces);
+        for dir in [&logs, &metrics] {
+            put_days(dir, &[2, 5]);
+        }
+        put_days(&traces, &[5, 10]);
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(2));
+        assert_eq!(mains(&logs), [5]);
+        assert_eq!(mains(&metrics), [5]);
+        assert_eq!(mains(&traces), [5, 10]);
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(5));
+        assert_eq!(mains(&logs), []);
+        assert_eq!(mains(&metrics), []);
+        assert_eq!(mains(&traces), [10]);
+    }
+
+    #[test]
+    fn today_and_later_days_are_never_dropped() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_today")).unwrap();
+        let logs = signal_dir(&store, Signal::Logs);
+        let metrics = signal_dir(&store, Signal::Metrics);
+        put_days(&logs, &[10, 11]);
+        put_days(&metrics, &[10]);
+        assert_eq!(store.drop_oldest(10 * DAY + 5).unwrap(), None);
+        assert_eq!(mains(&logs), [10, 11]);
+        assert_eq!(mains(&metrics), [10]);
+    }
+
+    #[test]
+    fn missing_signal_dirs_are_skipped() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_missing")).unwrap();
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), None);
+    }
+
+    #[test]
+    fn foreign_entries_of_an_old_day_stay() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_foreign")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 10]);
+        put(&dir, "1970-01-01.sqlite.bak");
+        put(&dir, "1970-01-01.txt");
+        put(&dir, "1970-1-01.sqlite");
+        put(&dir, "x1970-01-01.sqlite");
+        put(&dir, "target.bin");
+        fs::create_dir(dir.join("1970-01-01.sqlite-wal")).unwrap();
+        std::os::unix::fs::symlink(dir.join("target.bin"), dir.join("1970-01-01.sqlite-shm"))
+            .unwrap();
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(0));
+        assert_eq!(
+            names(&dir),
+            [
+                "1970-01-01.sqlite-shm",
+                "1970-01-01.sqlite-wal",
+                "1970-01-01.sqlite.bak",
+                "1970-01-01.txt",
+                "1970-01-11.sqlite",
+                "1970-1-01.sqlite",
+                "target.bin",
+                "x1970-01-01.sqlite",
+            ]
+        );
+    }
+
+    #[test]
+    fn orphan_sidecars_of_an_old_day_are_removed() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_orphans")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[10]);
+        put(&dir, "1970-01-01.sqlite-wal");
+        put(&dir, "1970-01-01.sqlite-shm");
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(0));
+        assert_eq!(names(&dir), ["1970-01-11.sqlite"]);
+    }
+
+    #[test]
+    fn append_for_today_works_after_drop_oldest() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_append")).unwrap();
+        let resource = attrs("svc");
+        let old = record(2 * DAY, &resource);
+        let today = record(10 * DAY + 1, &resource);
+        store.append(&[old]).unwrap();
+        assert_eq!(store.drop_oldest(10 * DAY + 2).unwrap(), Some(2));
+        store.append(std::slice::from_ref(&today)).unwrap();
+        assert_eq!(store.drop_oldest(10 * DAY + 2).unwrap(), None);
+        assert_eq!(store.scan(0..11 * DAY).unwrap(), [today]);
+    }
+
+    #[test]
+    fn counters_become_df_style_usage() {
+        let usage = usage_from_counters(100, 40, 30, 4096).unwrap();
+        assert_eq!(usage.used_bytes, 60 * 4096);
+        assert_eq!(usage.available_bytes, 30 * 4096);
+    }
+
+    #[test]
+    fn impossible_counters_are_errors() {
+        assert!(usage_from_counters(100, 40, 30, 0).is_err());
+        assert!(usage_from_counters(0, 0, 0, 4096).is_err());
+        assert!(usage_from_counters(100, 101, 0, 4096).is_err());
+    }
+
+    #[test]
+    fn available_above_free_is_tolerated() {
+        let usage = usage_from_counters(100, 40, 50, 1).unwrap();
+        assert_eq!(usage.available_bytes, 50);
+    }
+
+    #[test]
+    fn large_counters_do_not_overflow_or_they_error() {
+        let usage = usage_from_counters(u64::MAX / 4096, 0, 0, 4096).unwrap();
+        assert!(usage.used_bytes > 0);
+        assert!(usage_from_counters(u64::MAX, 0, 0, 2).is_err());
+    }
+
+    #[test]
+    fn real_directory_reports_usage() {
+        let dir = temp_dir("statvfs");
+        fs::create_dir_all(&dir).unwrap();
+        let usage = statvfs_usage(&dir).unwrap();
+        assert!(usage.used_bytes + usage.available_bytes > 0);
+    }
+
+    #[test]
+    fn missing_directory_is_an_error() {
+        let missing = temp_dir("statvfs_missing").join("nope");
+        assert!(statvfs_usage(&missing).is_err());
+    }
+
     fn drop_through_port(
         store: &SqliteLogStore,
         cutoff: u64,
@@ -1818,9 +2108,45 @@ mod tests {
         let (jobs, queue) = mpsc::channel(1);
         drop(queue);
         let (reads, _) = mpsc::channel(1);
-        let store = SqliteLogStore { jobs, reads };
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
         assert!(matches!(
             drop_through_port(&store, 5 * DAY, 10 * DAY),
+            Err(telemetry::Error::StorageUnavailable)
+        ));
+    }
+
+    #[test]
+    fn port_drops_the_oldest_day_but_never_today() {
+        let store = SqliteLogStore::start(&temp_dir("port_oldest")).unwrap();
+        let resource = attrs("svc");
+        let now = 10 * DAY + 2;
+        let records = vec![record(10, &resource), record(10 * DAY + 1, &resource)];
+        block_on(telemetry::LogStore::append(&store, records)).unwrap();
+
+        assert!(block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+        assert!(!block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+
+        let page = scan_days(&store, 11 * DAY).unwrap();
+        let times: Vec<_> = page.records.iter().map(|r| r.time_unix_nano).collect();
+        assert_eq!(times, [10 * DAY + 1]);
+    }
+
+    #[test]
+    fn dead_writer_cannot_drop_the_oldest_day() {
+        let (jobs, queue) = mpsc::channel(1);
+        drop(queue);
+        let (reads, _) = mpsc::channel(1);
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
+        assert!(matches!(
+            block_on(telemetry::PartitionStore::drop_oldest_day(&store, 10 * DAY)),
             Err(telemetry::Error::StorageUnavailable)
         ));
     }

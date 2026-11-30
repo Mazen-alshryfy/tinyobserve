@@ -1,0 +1,312 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::{Error, PartitionStore};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+}
+
+impl DiskUsage {
+    /// Exactly at the cap is not above. An empty total counts as above, so the gate fails closed.
+    fn above(&self, cap_percent: u8) -> bool {
+        let total = u128::from(self.used_bytes) + u128::from(self.available_bytes);
+        total == 0 || u128::from(self.used_bytes) * 100 > u128::from(cap_percent) * total
+    }
+}
+
+pub trait DiskSpace: Send + Sync {
+    fn usage(&self) -> impl Future<Output = Result<DiskUsage, Error>> + Send;
+}
+
+/// Tells ingest whether the disk is full. Starts closed until a measurement is under the cap.
+#[derive(Clone, Debug)]
+pub struct DiskGate(Arc<AtomicBool>);
+
+impl Default for DiskGate {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+impl DiskGate {
+    #[cfg(test)]
+    pub fn open() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_full(&self, full: bool) {
+        self.0.store(full, Ordering::SeqCst);
+    }
+}
+
+pub struct DiskCap<S, D> {
+    store: S,
+    space: D,
+    cap_percent: u8,
+    gate: DiskGate,
+}
+
+impl<S: PartitionStore, D: DiskSpace> DiskCap<S, D> {
+    pub fn new(store: S, space: D, cap_percent: u8) -> Self {
+        Self {
+            store,
+            space,
+            cap_percent,
+            gate: DiskGate::default(),
+        }
+    }
+
+    pub fn gate(&self) -> DiskGate {
+        self.gate.clone()
+    }
+
+    /// Deletes the oldest days until usage is at or under the cap. The gate closes before the
+    /// first deletion and opens only after a measurement at or under the cap.
+    pub async fn enforce(&self, now_unix_nano: u64) -> Result<(), Error> {
+        if !self.space.usage().await?.above(self.cap_percent) {
+            self.gate.set_full(false);
+            return Ok(());
+        }
+        self.gate.set_full(true);
+        while self.store.drop_oldest_day(now_unix_nano).await? {
+            if !self.space.usage().await?.above(self.cap_percent) {
+                self.gate.set_full(false);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::Signal;
+
+    fn usage(used: u64, available: u64) -> Result<DiskUsage, Error> {
+        Ok(DiskUsage {
+            used_bytes: used,
+            available_bytes: available,
+        })
+    }
+
+    fn above(used: u64, available: u64, cap: u8) -> bool {
+        DiskUsage {
+            used_bytes: used,
+            available_bytes: available,
+        }
+        .above(cap)
+    }
+
+    const OVER: (u64, u64) = (90, 10);
+    const UNDER: (u64, u64) = (50, 50);
+
+    struct Space(Mutex<VecDeque<Result<DiskUsage, Error>>>);
+
+    impl DiskSpace for Space {
+        fn usage(&self) -> impl Future<Output = Result<DiskUsage, Error>> + Send {
+            std::future::ready(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected usage"),
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct Store {
+        drops: Mutex<VecDeque<Result<bool, Error>>>,
+        calls: Mutex<usize>,
+        gate: Mutex<Option<DiskGate>>,
+    }
+
+    impl PartitionStore for Store {
+        fn drop_partitions_before(
+            &self,
+            _signal: Signal,
+            _cutoff_unix_nano: u64,
+            _now_unix_nano: u64,
+        ) -> impl Future<Output = Result<(), Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn drop_oldest_day(
+            &self,
+            _now_unix_nano: u64,
+        ) -> impl Future<Output = Result<bool, Error>> + Send {
+            *self.calls.lock().unwrap() += 1;
+            let gate = self.gate.lock().unwrap();
+            assert!(
+                gate.as_ref().unwrap().is_full(),
+                "gate open during deletion"
+            );
+            std::future::ready(
+                self.drops
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected drop"),
+            )
+        }
+    }
+
+    fn cap(
+        measures: Vec<Result<DiskUsage, Error>>,
+        drops: Vec<Result<bool, Error>>,
+    ) -> DiskCap<Store, Space> {
+        let store = Store {
+            drops: Mutex::new(drops.into()),
+            ..Store::default()
+        };
+        let cap = DiskCap::new(store, Space(Mutex::new(measures.into())), 80);
+        *cap.store.gate.lock().unwrap() = Some(cap.gate());
+        cap
+    }
+
+    fn enforce(cap: &DiskCap<Store, Space>) -> Result<(), Error> {
+        let mut future = std::pin::pin!(cap.enforce(0));
+        let Poll::Ready(result) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("enforce did not finish in one poll");
+        };
+        result
+    }
+
+    fn calls(cap: &DiskCap<Store, Space>) -> usize {
+        *cap.store.calls.lock().unwrap()
+    }
+
+    #[test]
+    fn gate_starts_closed() {
+        assert!(DiskGate::default().is_full());
+        assert!(!DiskGate::open().is_full());
+        assert!(cap(vec![], vec![]).gate().is_full());
+    }
+
+    #[test]
+    fn under_cap_opens_the_gate_and_drops_nothing() {
+        let cap = cap(vec![usage(UNDER.0, UNDER.1)], vec![]);
+        enforce(&cap).unwrap();
+        assert!(!cap.gate().is_full());
+        assert_eq!(calls(&cap), 0);
+    }
+
+    #[test]
+    fn exactly_at_the_cap_is_not_above() {
+        assert!(!above(80, 20, 80));
+        assert!(above(81, 19, 80));
+        let cap = cap(vec![usage(80, 20)], vec![]);
+        enforce(&cap).unwrap();
+        assert!(!cap.gate().is_full());
+        assert_eq!(calls(&cap), 0);
+    }
+
+    #[test]
+    fn above_then_under_after_one_drop() {
+        let cap = cap(
+            vec![usage(OVER.0, OVER.1), usage(UNDER.0, UNDER.1)],
+            vec![Ok(true)],
+        );
+        enforce(&cap).unwrap();
+        assert_eq!(calls(&cap), 1);
+        assert!(!cap.gate().is_full());
+    }
+
+    #[test]
+    fn keeps_dropping_while_above() {
+        let cap = cap(
+            vec![usage(90, 10), usage(85, 15), usage(50, 50)],
+            vec![Ok(true), Ok(true)],
+        );
+        enforce(&cap).unwrap();
+        assert_eq!(calls(&cap), 2);
+        assert!(!cap.gate().is_full());
+    }
+
+    #[test]
+    fn above_with_nothing_left_keeps_the_gate_closed() {
+        let cap = cap(vec![usage(OVER.0, OVER.1)], vec![Ok(false)]);
+        enforce(&cap).unwrap();
+        assert!(cap.gate().is_full());
+    }
+
+    #[test]
+    fn later_pass_under_cap_resumes() {
+        let cap = cap(
+            vec![usage(OVER.0, OVER.1), usage(UNDER.0, UNDER.1)],
+            vec![Ok(false)],
+        );
+        enforce(&cap).unwrap();
+        assert!(cap.gate().is_full());
+        enforce(&cap).unwrap();
+        assert!(!cap.gate().is_full());
+    }
+
+    #[test]
+    fn usage_error_at_bootstrap_leaves_the_gate_closed() {
+        let cap = cap(vec![Err(Error::StorageUnavailable)], vec![]);
+        assert!(enforce(&cap).is_err());
+        assert!(cap.gate().is_full());
+    }
+
+    #[test]
+    fn usage_error_while_open_leaves_it_open() {
+        let cap = cap(
+            vec![usage(UNDER.0, UNDER.1), Err(Error::StorageUnavailable)],
+            vec![],
+        );
+        enforce(&cap).unwrap();
+        assert!(enforce(&cap).is_err());
+        assert!(!cap.gate().is_full());
+    }
+
+    #[test]
+    fn usage_error_after_a_drop_keeps_the_gate_closed() {
+        let cap = cap(
+            vec![usage(OVER.0, OVER.1), Err(Error::StorageUnavailable)],
+            vec![Ok(true)],
+        );
+        assert!(enforce(&cap).is_err());
+        assert!(cap.gate().is_full());
+    }
+
+    #[test]
+    fn drop_error_closes_the_gate_and_is_returned() {
+        let cap = cap(
+            vec![usage(UNDER.0, UNDER.1), usage(OVER.0, OVER.1)],
+            vec![Err(Error::WriteFailed("boom".into()))],
+        );
+        enforce(&cap).unwrap();
+        assert!(!cap.gate().is_full());
+        assert!(matches!(enforce(&cap), Err(Error::WriteFailed(_))));
+        assert!(cap.gate().is_full());
+    }
+
+    #[test]
+    fn zero_total_counts_as_above() {
+        assert!(above(0, 0, 80));
+        let cap = cap(vec![usage(0, 0)], vec![Ok(false)]);
+        enforce(&cap).unwrap();
+        assert!(cap.gate().is_full());
+    }
+
+    #[test]
+    fn huge_values_do_not_overflow() {
+        assert!(above(u64::MAX, 1, 99));
+    }
+}

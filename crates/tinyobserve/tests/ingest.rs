@@ -21,6 +21,7 @@ const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
 const LONG_TIMEOUT_SECS: u64 = 60;
 const DAY: u64 = 86_400_000_000_000;
+const TEST_DISK_CAP_PERCENT: u8 = 99;
 
 struct Server {
     child: Child,
@@ -35,16 +36,30 @@ impl Server {
 
     fn start_with_timeout(test: &str, read_timeout_secs: u64) -> Server {
         let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
-        Server::launch(test, read_timeout_secs)
+        Server::launch(test, read_timeout_secs, TEST_DISK_CAP_PERCENT)
     }
 
-    fn restart(mut self, test: &str) -> Server {
+    fn restart(self, test: &str) -> Server {
+        self.restart_with_cap(test, TEST_DISK_CAP_PERCENT)
+    }
+
+    fn restart_with_cap(mut self, test: &str, disk_cap_percent: u8) -> Server {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        Server::launch(test, LONG_TIMEOUT_SECS)
+        Server::launch(test, LONG_TIMEOUT_SECS, disk_cap_percent)
     }
 
-    fn launch(test: &str, read_timeout_secs: u64) -> Server {
+    fn day_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.data_dir.join("logs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".sqlite"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn launch(test: &str, read_timeout_secs: u64, disk_cap_percent: u8) -> Server {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
         fs::create_dir_all(&dir).unwrap();
         let data_dir = dir.join("data");
@@ -52,7 +67,7 @@ impl Server {
         fs::write(
             &config,
             format!(
-                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n\n[storage]\ndata_dir = {:?}\n",
+                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\", \"other\"]\nread_timeout_secs = {read_timeout_secs}\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = {disk_cap_percent}\n",
                 data_dir.display().to_string()
             ),
         )
@@ -674,6 +689,37 @@ fn confirmed_logs_survive_kill_and_restart() {
             assert_eq!(record.observed_time_unix_nano, 0);
         }
     }
+}
+
+#[test]
+fn disk_above_cap_keeps_today_and_refuses_ingest() {
+    const TEST: &str = "disk_cap";
+    let server = Server::start(TEST);
+    let (old_id, today_id, refused_id) = (unique_id(), unique_id(), unique_id());
+    let records = vec![
+        timonier_record(0, &old_id, now_nanos() - 3 * DAY, 0),
+        timonier_record(1, &today_id, now_nanos(), 0),
+    ];
+    assert_eq!(server.post_valid(&export(records)).status, 200);
+    let both = server.day_files();
+    assert_eq!(both.len(), 2);
+
+    // A cap of 1 relies on the host disk being more than 1% used.
+    let server = server.restart_with_cap(TEST, 1);
+    assert_eq!(server.day_files(), [both[1].clone()]);
+
+    let refused = server.post_valid(&timonier_batch(&[&refused_id]));
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.header("retry-after"), Some("10"));
+    let status = refused.status_message();
+    assert_eq!(status.code, 14);
+    assert_eq!(status.message, "disk is above its cap");
+
+    let records = server.stored();
+    assert_eq!(correlation_ids(&records), [today_id]);
+
+    let server = Server::launch(TEST, LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT);
+    server.expect_ok();
 }
 
 #[test]
