@@ -15,6 +15,7 @@ window.routeTraces = (() => {
   let current = "";
   let controller = null;
   let pickSpan = null;
+  let depth = 0;
   const BAD_ID = "This link does not hold a valid trace ID. A trace ID is 32 hexadecimal characters.";
   const NOT_FOUND = "No spans are stored for this trace ID. It may be older than the retention period, or the ID may be wrong.";
   const SLOW = "Opening the trace took too long. Try again in a moment.";
@@ -28,8 +29,12 @@ window.routeTraces = (() => {
     const secs = Number(n / 1000000000n);
     if (secs >= 3600) return `${Math.floor(secs / 3600)} h ${Math.floor((secs % 3600) / 60)} min`;
     if (secs >= 60) return `${Math.floor(secs / 60)} min ${secs % 60} s`;
-    const [unit, size] = [["s", 1e9], ["ms", 1e6], ["µs", 1e3]].find(([, size]) => n >= BigInt(size)) || ["ns", 1];
-    return `${Number((Number(n) / size).toPrecision(3))} ${unit}`;
+    const units = [["s", 1e9], ["ms", 1e6], ["µs", 1e3], ["ns", 1]];
+    let at = units.findIndex(([, size]) => n >= BigInt(size));
+    const show = () => Number((Number(n) / units[at][1]).toPrecision(3));
+    if (at < 0) at = 3;
+    if (show() >= 1000 && at > 0) at--;
+    return `${show()} ${units[at][0]}`;
   }
 
   function minMs(text) {
@@ -504,7 +509,7 @@ window.routeTraces = (() => {
       li.setAttribute("aria-selected", "true");
       li.tabIndex = 0;
       showDetail(n);
-      if (write) history.replaceState(null, "", `#trace=${current}&span=${n.span.span_id}`);
+      if (write) history.replaceState(history.state, "", `#trace=${current}&span=${n.span.span_id}`);
       li.scrollIntoView({ block: "nearest" });
     };
     tree.addEventListener("click", (event) => {
@@ -551,6 +556,7 @@ window.routeTraces = (() => {
       }
       tree.replaceChildren(...visible(tops).map(rowOf));
       sync();
+      sel.li.focus();
     });
 
     const deep = rows.length > 500;
@@ -560,7 +566,7 @@ window.routeTraces = (() => {
     const first = tops.find((n) => !n.orphan) || rows[0];
     const pick = (id, write) => {
       const hit = id && rows.find((n) => n.span.span_id === id);
-      select(hit || first, write);
+      select(hit || (!id && sel) || first, write);
       return hit;
     };
     return { tree, expand, deep, pick };
@@ -585,6 +591,7 @@ window.routeTraces = (() => {
 
   function draw(data) {
     const spans = data.spans;
+    if (!spans.length) return traceFail(NOT_FOUND, false);
     let t0 = null;
     let end = 0n;
     for (const s of spans) {
@@ -706,7 +713,7 @@ window.routeTraces = (() => {
 
   function back() {
     if (shown) {
-      history.back();
+      history.go(-depth);
     } else {
       history.pushState(null, "", location.pathname + location.search);
       route();
@@ -717,17 +724,20 @@ window.routeTraces = (() => {
     const params = new URLSearchParams(location.hash.slice(1));
     const id = params.get("trace")?.toLowerCase();
     if (id !== undefined) {
+      depth = history.state?.d ?? depth + 1;
+      history.replaceState({ d: depth }, "");
       if (id === current && pickSpan) pickSpan(params.get("span")?.toLowerCase(), false)?.li.focus();
       else open(id);
       return;
     }
     controller?.abort();
     pickSpan = null;
+    depth = 0;
     showView(false);
     if (!searched) run();
   }
 
-  return () => {
+  const start = () => {
     if (!built) {
       built = true;
       build();
@@ -735,4 +745,14 @@ window.routeTraces = (() => {
     }
     route();
   };
+  start.reset = () => {
+    controller?.abort();
+    [pickSpan, query, cursor, current, searched, count, loading] = [null, null, null, "", false, 0, false];
+    names.services.clear();
+    names.operations.clear();
+    if (!built) return;
+    for (const id of ["traces-list", "trace-head", "trace-body"]) $(id).replaceChildren();
+    for (const id of ["traces-empty", "traces-error", "traces-more", "trace-error"]) $(id).hidden = true;
+  };
+  return start;
 })();

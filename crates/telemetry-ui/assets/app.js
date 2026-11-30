@@ -106,6 +106,7 @@ function showView(name) {
 function showSignin(notice) {
   state.controller?.abort();
   state.names?.abort();
+  window.routeTraces?.reset();
   showView("signin");
   $("signin-notice").hidden = !notice;
   $("signin-notice").textContent = notice || "";
