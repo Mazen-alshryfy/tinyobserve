@@ -183,8 +183,123 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  smoke-deb:
+    name: deb smoke (${{ matrix.arch }})
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Download the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tinyobserve-debs
+          path: debs
+      - name: Download the upgrade packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-upgrade-debs
+          path: ci
+      - name: Install, upgrade, remove and purge
+        shell: bash
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          conf=/etc/tinyobserve/config.toml
+
+          wait_ready() {
+            curl --silent --show-error --fail --output /dev/null \
+              --retry 30 --retry-delay 1 --retry-connrefused \
+              http://127.0.0.1:8080/
+          }
+          post_record() {
+            curl --silent --show-error --fail --output /dev/null \
+              --retry 10 --retry-delay 1 --retry-connrefused \
+              --header "Authorization: Bearer $1" \
+              --header 'Content-Type: application/x-protobuf' \
+              --data-binary @rec.bin \
+              http://127.0.0.1:4318/v1/logs
+          }
+          one_deb() {
+            set -- "$1"/tinyobserve_*_"$ARCH".deb
+            test $# -eq 1
+            echo "$1"
+          }
+          check_modes() {
+            test "$(sudo stat -c %a /etc/tinyobserve)" = 700
+            test "$(sudo stat -c %a "$conf")" = 600
+          }
+          printf '\x0a\x04\x12\x02\x12\x00' > rec.bin
+
+          # Install
+          sudo apt-get install -y "./$(one_deb debs)"
+          systemd-analyze verify /usr/lib/systemd/system/tinyobserve.service
+          test "$(systemctl is-enabled tinyobserve)" = enabled
+          test "$(systemctl is-active tinyobserve)" = active
+          check_modes
+          tokens="$(sudo awk -F'"' '/^tokens = /{print $2}' "$conf")"
+          ingest="$(echo "$tokens" | sed -n 1p)"
+          api="$(echo "$tokens" | sed -n 2p)"
+          test -n "$ingest"
+          test -n "$api"
+          test "$ingest" != "$api"
+          case "$ingest$api" in *replace-with*) exit 1 ;; esac
+          wait_ready
+          post_record "$ingest"
+          test -n "$(sudo find /var/lib/private/tinyobserve -name '*.sqlite')"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/)" = 200
+          now="$(date +%s)"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            --request POST http://127.0.0.1:8080/api/logs/search \
+            --header "Authorization: Bearer $api" \
+            --header 'Content-Type: application/json' \
+            --data "{\"start_unix_nano\": \"$(( (now - 3600) * 1000000000 ))\", \"end_unix_nano\": \"$(( (now + 60) * 1000000000 ))\", \"limit\": 5}")" = 200
+
+          # Upgrade keeps the edited config and restarts the service
+          echo '# local edit' | sudo tee -a "$conf" > /dev/null
+          before="$(systemctl show -p InvocationID --value tinyobserve)"
+          sudo apt-get install -y "./$(one_deb ci)"
+          sudo grep -qxF '# local edit' "$conf"
+          sudo grep -qF "$ingest" "$conf"
+          sudo grep -qF "$api" "$conf"
+          check_modes
+          test -z "$(sudo find /etc/tinyobserve -name '*.dpkg-*')"
+          case "$(dpkg-query -W -f '${Version}' tinyobserve)" in *-2) ;; *) exit 1 ;; esac
+          test "$(systemctl show -p InvocationID --value tinyobserve)" != "$before"
+          test "$(systemctl is-active tinyobserve)" = active
+          wait_ready
+          post_record "$ingest"
+
+          # Remove keeps the config and the data
+          sudo apt-get remove -y tinyobserve
+          test "$(systemctl is-active tinyobserve || true)" != active
+          test "$(systemctl is-enabled tinyobserve || true)" != enabled
+          test ! -e /usr/bin/tinyobserve
+          sudo grep -qxF '# local edit' "$conf"
+          sudo test -d /var/lib/private/tinyobserve
+
+          # Purge deletes both
+          sudo apt-get purge -y tinyobserve
+          sudo test ! -e /etc/tinyobserve
+          sudo test ! -e /var/lib/private/tinyobserve
+          sudo test ! -e /var/lib/tinyobserve
+          if dpkg-query -W -f '${Status}' tinyobserve 2>/dev/null | grep -qE 'ok (installed|config-files)'; then
+            exit 1
+          fi
+        env:
+          ARCH: ${{ matrix.arch }}
+      - name: Service log
+        if: failure()
+        run: sudo journalctl -u tinyobserve --no-pager
+
   publish:
-    needs: [build, package]
+    needs: [build, package, smoke-deb]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
