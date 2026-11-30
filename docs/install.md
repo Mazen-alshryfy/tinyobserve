@@ -154,7 +154,13 @@ service:
 
 The exporter appends `/v1/logs` to the endpoint. tinyobserve accepts only `application/x-protobuf` with a bearer token, so `encoding: proto` is required.
 
-tinyobserve answers 413 when a request holds more than 50,000 records, a body over 4 MiB, or more than 8 MiB once decoded. The collector does not retry a batch rejected with 413, so those logs are lost. Keep `send_batch_max_size` modest. At 2048 records, a batch stays under the 8 MiB decoded limit while records average under 4 KiB. Lower the value if your records are larger.
+tinyobserve answers 413 in these cases:
+
+- The request holds more than 50,000 records.
+- The body is over 4 MiB, or over 8 MiB once decoded.
+- The records, once expanded in memory, exceed a 16 MiB budget. Each record counts the resource and scope data it shares with its batch, so this can happen below 8 MiB decoded when large resource attributes repeat across many records.
+
+The collector does not retry a batch rejected with 413, so those logs are lost. Keep `send_batch_max_size` modest to stay under these limits. At 2048 records, a batch stays under the 8 MiB decoded limit while records average under 4 KiB. Lower the value if your records are larger or carry large resource attributes.
 
 Restart the collector and confirm it runs:
 
@@ -173,9 +179,9 @@ ssh -N -L 8080:127.0.0.1:8080 user@vm
 
 Browse `http://127.0.0.1:8080/` and sign in with the API token.
 
-## 7. Check real logs
+## 7. Check timonier's real logs
 
-Send the logs of the real workload through the collector for a few minutes, then run these checks on the VM.
+Send timonier's real logs through the collector for a few minutes. Then run these checks on the VM to confirm every record is stored with its attributes.
 
 Query the search API with the API token. The two timestamps are required, in nanoseconds since the Unix epoch. This example covers the last hour:
 
