@@ -9,6 +9,7 @@ mod config;
 mod metrics;
 mod server;
 mod session;
+mod traces;
 
 pub use config::{Config, ConfigError};
 pub use server::{run, serve};
