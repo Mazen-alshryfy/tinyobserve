@@ -405,13 +405,14 @@ pub struct SqliteStore {
     // Held while files are opened, read or deleted, so a reader never sees a half-dropped day.
     files: Arc<Mutex<()>>,
     // ponytail: bounded by clearing the whole cache past MAX_CACHED_FILES, use an LRU if reopen cost shows up
-    connections: HashMap<String, Connection>,
+    connections: HashMap<(Signal, String), Connection>,
 }
 
 impl SqliteStore {
     pub fn open(data_dir: &Path) -> Result<Self, Error> {
         let root = data_dir.to_owned();
         fs::create_dir_all(root.join(Signal::Logs.as_str()))?;
+        fs::create_dir_all(root.join(Signal::Metrics.as_str()))?;
         Ok(Self {
             root,
             files: Arc::default(),
@@ -427,9 +428,9 @@ impl SqliteStore {
         }
     }
 
-    fn path(&self, day: &str) -> PathBuf {
+    fn path(&self, signal: Signal, day: &str) -> PathBuf {
         self.root
-            .join(Signal::Logs.as_str())
+            .join(signal.as_str())
             .join(format!("{day}.{MAIN_EXT}"))
     }
 
@@ -521,19 +522,24 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn ensure_open(&mut self, day: &str) -> Result<(), Error> {
-        if self.connections.contains_key(day) {
+    fn ensure_open(&mut self, signal: Signal, day: &str) -> Result<(), Error> {
+        let key = (signal, day.to_owned());
+        if self.connections.contains_key(&key) {
             return Ok(());
         }
+        let schema = match signal {
+            Signal::Logs => SCHEMA,
+            Signal::Metrics | Signal::Traces => unreachable!("no schema for {signal:?} yet"),
+        };
         let files = Arc::clone(&self.files);
         let _guard = lock(&files);
-        let path = self.path(day);
+        let path = self.path(signal, day);
         self.clear_stale_sidecars(&path)?;
         let conn = Connection::open(path)?;
         conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.execute_batch(SCHEMA)?;
-        self.connections.insert(day.to_owned(), conn);
+        conn.execute_batch(schema)?;
+        self.connections.insert(key, conn);
         Ok(())
     }
 
@@ -550,13 +556,13 @@ impl SqliteStore {
                 .push(record);
         }
         for day in by_day.keys() {
-            self.ensure_open(day)?;
+            self.ensure_open(Signal::Logs, day)?;
         }
 
         let mut last_resource: Option<(Arc<[KeyValue]>, Vec<u8>)> = None;
         // ponytail: commits across day files aren't atomic; a failure after the first commit makes a retry duplicate earlier days
         for (day, records) in &by_day {
-            let Some(conn) = self.connections.get_mut(day) else {
+            let Some(conn) = self.connections.get_mut(&(Signal::Logs, day.clone())) else {
                 continue;
             };
             let tx = conn.transaction()?;
@@ -611,7 +617,7 @@ impl SqliteStore {
         let end = i64::try_from(range.end).unwrap_or(i64::MAX);
         let mut out = Vec::new();
         for day_index in range.start / NANOS_PER_DAY..=(range.end - 1) / NANOS_PER_DAY {
-            let path = self.path(&day_name(day_index));
+            let path = self.path(Signal::Logs, &day_name(day_index));
             if !path.exists() {
                 continue;
             }
@@ -665,7 +671,7 @@ impl SqliteStore {
             if cancelled() {
                 return Ok(empty);
             }
-            let path = self.path(&day_name(day_index));
+            let path = self.path(Signal::Logs, &day_name(day_index));
             if !path.exists() {
                 continue;
             }
@@ -1844,10 +1850,17 @@ mod tests {
         let root = temp_dir("drop_absent");
         let mut store = SqliteStore::open(&root).unwrap();
         let dropped = store
-            .drop_before(Signal::Metrics, 5 * DAY, 10 * DAY)
+            .drop_before(Signal::Traces, 5 * DAY, 10 * DAY)
             .unwrap();
         assert_eq!(dropped, Dropped::Days(0));
-        assert!(!root.join("metrics").exists());
+        assert!(!root.join("traces").exists());
+    }
+
+    #[test]
+    fn open_creates_the_metrics_directory() {
+        let root = temp_dir("open_metrics_dir");
+        SqliteStore::open(&root).unwrap();
+        assert!(root.join("metrics").is_dir());
     }
 
     #[test]
