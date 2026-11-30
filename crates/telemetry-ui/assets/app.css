@@ -500,6 +500,7 @@ h2 {
 
 #chart-region {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
 }
 
@@ -585,10 +586,15 @@ h2 {
 }
 
 .legend input {
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin: 0;
   accent-color: var(--color-accent);
 }
 
 .sample {
+  flex: none;
   width: 1.5rem;
 }
 
@@ -599,6 +605,7 @@ h2 {
 
 .gval {
   flex-basis: 100%;
+  padding-left: calc(2.75rem + 2 * var(--space-2));
 }
 
 .table-box {
@@ -622,7 +629,7 @@ h2 {
   font-family: var(--font-mono);
 }
 
-.table-box th[scope="row"],
+.table-box th:first-child,
 .table-box caption {
   text-align: left;
 }
@@ -648,6 +655,7 @@ h2 {
   .gval {
     flex-basis: auto;
     margin-left: auto;
+    padding-left: 0;
   }
 
   .filters {
@@ -728,7 +736,8 @@ h2 {
     justify-items: center;
   }
 
-  #search-button {
+  #search-button,
+  #show-button {
     width: auto;
     margin-top: calc(var(--leading) * 1rem + var(--space-1));
   }

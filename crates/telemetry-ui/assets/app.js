@@ -801,8 +801,8 @@ function show(idx) {
 }
 
 function paint(group) {
-  group.sample.hidden = group.slot < 0;
-  group.sample.style.borderTop = `var(--chart-line) ${DASH_STYLES[group.slot % 3]} var(--color-series-${group.slot + 1})`;
+  const on = group.slot >= 0;
+  group.sample.style.borderTop = `var(--chart-line) ${DASH_STYLES[group.slot % 3]} ${on ? `var(--color-series-${group.slot + 1})` : "transparent"}`;
 }
 
 function toggle(group, box) {
@@ -843,9 +843,9 @@ function isolated(values) {
   return values.flatMap((_, i) => (!empty(i) && empty(i - 1) && empty(i + 1) ? [i] : []));
 }
 
-function buildTable(drawn) {
+function buildTable(drawn, summary) {
   const table = el("table");
-  table.append(el("caption", "", $("chart").getAttribute("aria-label")));
+  table.append(el("caption", "", summary));
   const head = el("tr");
   head.append(Object.assign(el("th", "", "Time"), { scope: "col" }));
   for (const group of drawn) head.append(Object.assign(el("th", "", group.name), { scope: "col" }));
@@ -870,10 +870,9 @@ function draw() {
   const { query } = view;
   const kind = (id) => $(id).selectedOptions[0].textContent;
   const chart = $("chart");
-  chart.setAttribute(
-    "aria-label",
-    `Chart of ${query.name}, ${kind("agg")}${query.by.length ? ", by " + query.by.join(", ") : ""}, ${kind("range").toLowerCase()}, ${drawn.length} ${drawn.length === 1 ? "line" : "lines"}. Values are in the data table below.`,
-  );
+  const span = $("range").value === "custom" ? "between " + between(nanos(query.span[0]), nanos(query.span[1])) : kind("range").toLowerCase();
+  const summary = `Chart of ${query.name}, ${kind("agg")}${query.by.length ? ", by " + query.by.join(", ") : ""}, ${span}, ${drawn.length} ${drawn.length === 1 ? "line" : "lines"}.`;
+  chart.setAttribute("aria-label", summary + " Values are in the data table below.");
   const range = (u, min, max) => {
     if (min === null) return [0, 1];
     const pad = (max - min) * 0.1 || 1;
@@ -887,7 +886,7 @@ function draw() {
       cursor: { y: false, drag: { x: false, y: false }, points: { size: 6 } },
       hooks: { setCursor: [(u) => show(u.cursor.idx ?? null)] },
       scales: { y: { range } },
-      axes: [axis, { ...axis, values: (u, splits) => splits.map((v) => fmt(v, "")) }],
+      axes: [{ ...axis, space: 90, values: (u, splits) => splits.map((t) => when(t * 1000)) }, { ...axis, values: (u, splits) => splits.map((v) => fmt(v, "")) }],
       series: [
         {},
         ...drawn.map((group) => {
@@ -902,7 +901,7 @@ function draw() {
   );
   for (const canvas of chart.querySelectorAll("canvas")) canvas.setAttribute("aria-hidden", "true");
   show(null);
-  if ($("data-table").open) buildTable(drawn);
+  if ($("data-table").open) buildTable(drawn, summary);
 }
 
 function showResult(data, query) {
@@ -917,7 +916,7 @@ function showResult(data, query) {
   const xs = data.timestamps_unix_nano.map((t) => Number(t) / 1e9);
   const groups = data.groups
     .map((g) => ({ name: groupName(g.labels, query.name), values: g.values, max: Math.max(...g.values.filter((v) => v !== null)) }))
-    .sort((a, b) => b.max - a.max);
+    .sort((a, b) => (b.max > a.max) - (b.max < a.max));
   groups.forEach((group, i) => (group.slot = i < 8 ? i : -1));
   const unit = unitLabel(descriptor(query.name)?.unit ?? "", query.agg);
   view = {
