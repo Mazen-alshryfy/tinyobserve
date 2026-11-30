@@ -14,12 +14,13 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-use tinyobserve_telemetry::{LogStore, QueryError, Search};
+use tinyobserve_telemetry::{LogStore, MetricStore, QueryError, Search};
 
 use crate::config::Config;
+use crate::metrics::{encode_metrics, encode_names, parse_metrics_request, parse_names_request};
 use crate::{Assets, MAX_BODY_BYTES, encode_page, parse_request, session};
 
 const MAX_IN_FLIGHT: usize = 4;
@@ -36,7 +37,7 @@ struct State<S> {
     assets: Option<Assets>,
 }
 
-pub async fn serve<S: LogStore + 'static>(
+pub async fn serve<S: LogStore + MetricStore + 'static>(
     config: Config,
     search: Search<S>,
     assets: Option<Assets>,
@@ -46,7 +47,7 @@ pub async fn serve<S: LogStore + 'static>(
     run(listener, config, search, assets).await
 }
 
-pub async fn run<S: LogStore + 'static>(
+pub async fn run<S: LogStore + MetricStore + 'static>(
     listener: TcpListener,
     config: Config,
     search: Search<S>,
@@ -85,10 +86,12 @@ pub async fn run<S: LogStore + 'static>(
     }
 }
 
-async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+async fn handle<S: LogStore + MetricStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
     let path = request.uri().path();
     let mut reply = match path {
         "/api/logs/search" => search(state, request).await,
+        "/api/metrics/query" => metrics_query(state, request).await,
+        "/api/metrics/names" => metrics_names(state, request).await,
         "/api/session" => session(state, request).await,
         _ => {
             if request.method() == Method::GET
@@ -171,26 +174,56 @@ async fn login<S>(state: &State<S>, request: Request<Incoming>, secure: bool) ->
     no_content(&session::set_cookie(&login.token, secure))
 }
 
-async fn search<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+/// Checks method, token and content type, takes a permit, then reads the body.
+/// The permit must be held until the reply is built.
+async fn read_request<S>(
+    state: &State<S>,
+    request: Request<Incoming>,
+) -> Result<(Bytes, OwnedSemaphorePermit), Reply> {
     if request.method() != Method::POST {
-        return error(StatusCode::METHOD_NOT_ALLOWED, "use POST");
+        return Err(error(StatusCode::METHOD_NOT_ALLOWED, "use POST"));
     }
     if !authorized(state, &request) {
-        return unauthorized();
+        return Err(unauthorized());
     }
     if !media_type_is_json(&request) {
-        return error(
+        return Err(error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "content-type must be application/json",
-        );
+        ));
     }
-    let Ok(_permit) = Arc::clone(&state.permits).try_acquire_owned() else {
-        return unavailable("too many requests in flight");
+    let Ok(permit) = Arc::clone(&state.permits).try_acquire_owned() else {
+        return Err(unavailable("too many requests in flight"));
     };
-
     let read_timeout = Duration::from_secs(state.config.read_timeout_secs);
-    let body = match read_body(request, read_timeout).await {
-        Ok(body) => body,
+    let body = read_body(request, read_timeout).await?;
+    Ok((body, permit))
+}
+
+fn query_error(err: QueryError) -> Reply {
+    match err {
+        QueryError::InvalidQuery(message) => error(StatusCode::BAD_REQUEST, message),
+        QueryError::StorageUnavailable => unavailable("storage is not available"),
+        QueryError::ReadFailed(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "search failed"),
+    }
+}
+
+async fn answer<T>(
+    timeout_secs: u64,
+    timed_out: &str,
+    work: impl Future<Output = Result<T, QueryError>>,
+    encode: impl FnOnce(T) -> Vec<u8>,
+) -> Reply {
+    match timeout(Duration::from_secs(timeout_secs), work).await {
+        Ok(Ok(value)) => json(StatusCode::OK, encode(value)),
+        Ok(Err(err)) => query_error(err),
+        Err(_) => unavailable(timed_out),
+    }
+}
+
+async fn search<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+    let (body, _permit) = match read_request(state, request).await {
+        Ok(read) => read,
         Err(reply) => return reply,
     };
     let (query, limit, after) = match parse_request(&body) {
@@ -198,17 +231,51 @@ async fn search<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
         Err(message) => return error(StatusCode::BAD_REQUEST, &message),
     };
     drop(body);
+    answer(
+        state.config.search_timeout_secs,
+        "search timed out",
+        state.search.logs(query, limit, after),
+        encode_page,
+    )
+    .await
+}
 
-    let search_timeout = Duration::from_secs(state.config.search_timeout_secs);
-    match timeout(search_timeout, state.search.logs(query, limit, after)).await {
-        Ok(Ok(page)) => json(StatusCode::OK, encode_page(page)),
-        Ok(Err(QueryError::InvalidQuery(message))) => error(StatusCode::BAD_REQUEST, message),
-        Ok(Err(QueryError::StorageUnavailable)) => unavailable("storage is not available"),
-        Ok(Err(QueryError::ReadFailed(_))) => {
-            error(StatusCode::INTERNAL_SERVER_ERROR, "search failed")
-        }
-        Err(_) => unavailable("search timed out"),
-    }
+async fn metrics_query<S: MetricStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+    let (body, _permit) = match read_request(state, request).await {
+        Ok(read) => read,
+        Err(reply) => return reply,
+    };
+    let query = match parse_metrics_request(&body) {
+        Ok(query) => query,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
+    drop(body);
+    answer(
+        state.config.search_timeout_secs,
+        "query timed out",
+        state.search.metrics(query),
+        encode_metrics,
+    )
+    .await
+}
+
+async fn metrics_names<S: MetricStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+    let (body, _permit) = match read_request(state, request).await {
+        Ok(read) => read,
+        Err(reply) => return reply,
+    };
+    let (start, end) = match parse_names_request(&body) {
+        Ok(range) => range,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
+    drop(body);
+    answer(
+        state.config.search_timeout_secs,
+        "query timed out",
+        state.search.metric_names(start, end),
+        encode_names,
+    )
+    .await
 }
 
 fn media_type_is_json(request: &Request<Incoming>) -> bool {

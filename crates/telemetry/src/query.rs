@@ -1,4 +1,6 @@
-use crate::{AnyValue, KeyValue, LogRecord, LogStore};
+use crate::{
+    AnyValue, KeyValue, LogRecord, LogStore, MAX_STEPS, MetricQuery, MetricResult, MetricStore,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
@@ -40,15 +42,67 @@ pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 1000;
 pub const MAX_RANGE_NANOS: u64 = 31 * 86_400_000_000_000;
 
+pub const MAX_NAMES: usize = 1000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricNames {
+    pub names: Vec<String>,
+    pub truncated: bool,
+}
+
 pub struct Search<S> {
     store: S,
 }
 
-impl<S: LogStore> Search<S> {
+impl<S> Search<S> {
     pub fn new(store: S) -> Self {
         Self { store }
     }
+}
 
+/// Returns `end` clamped so a record stamped i64::MAX stays inside the half-open range.
+fn checked_range(start: u64, end: u64) -> Result<u64, QueryError> {
+    let end = end.min(i64::MAX as u64 + 1);
+    if start >= end {
+        return Err(QueryError::InvalidQuery("start must be before end"));
+    }
+    if end - start > MAX_RANGE_NANOS {
+        return Err(QueryError::InvalidQuery("range must not exceed 31 days"));
+    }
+    Ok(end)
+}
+
+impl<S: MetricStore> Search<S> {
+    pub async fn metrics(&self, mut query: MetricQuery) -> Result<MetricResult, QueryError> {
+        if query.name.is_empty() {
+            return Err(QueryError::InvalidQuery("metric name must not be empty"));
+        }
+        if query.step_nanos == 0 {
+            return Err(QueryError::InvalidQuery("step must be at least 1"));
+        }
+        query.end_unix_nano = checked_range(query.start_unix_nano, query.end_unix_nano)?;
+        if query.steps()? > MAX_STEPS {
+            return Err(QueryError::InvalidQuery(
+                "too many steps, use a larger step",
+            ));
+        }
+        let by = &query.by;
+        if by.iter().enumerate().any(|(i, key)| by[..i].contains(key)) {
+            return Err(QueryError::InvalidQuery("by labels must be distinct"));
+        }
+        self.store.aggregate(query).await
+    }
+
+    pub async fn metric_names(&self, start: u64, end: u64) -> Result<MetricNames, QueryError> {
+        let end = checked_range(start, end)?;
+        let mut names = self.store.names(start, end, MAX_NAMES + 1).await?;
+        let truncated = names.len() > MAX_NAMES;
+        names.truncate(MAX_NAMES);
+        Ok(MetricNames { names, truncated })
+    }
+}
+
+impl<S: LogStore> Search<S> {
     pub async fn logs(
         &self,
         mut query: Query,
@@ -59,19 +113,12 @@ impl<S: LogStore> Search<S> {
         if limit == 0 {
             return Err(QueryError::InvalidQuery("limit must be at least 1"));
         }
-        // One past i64::MAX keeps a record stamped i64::MAX inside the half-open range.
-        query.end_unix_nano = query.end_unix_nano.min(i64::MAX as u64 + 1);
-        if query.start_unix_nano >= query.end_unix_nano {
-            return Err(QueryError::InvalidQuery("start must be before end"));
-        }
-        if query.end_unix_nano - query.start_unix_nano > MAX_RANGE_NANOS {
-            return Err(QueryError::InvalidQuery("range must not exceed 31 days"));
-        }
+        query.end_unix_nano = checked_range(query.start_unix_nano, query.end_unix_nano)?;
         self.store.scan(query, limit.min(MAX_LIMIT), after).await
     }
 }
 
-fn has(attributes: &[KeyValue], key: &str, value: &AnyValue) -> bool {
+pub(crate) fn has(attributes: &[KeyValue], key: &str, value: &AnyValue) -> bool {
     attributes
         .iter()
         .any(|kv| kv.key == key && kv.value.as_ref() == Some(value))

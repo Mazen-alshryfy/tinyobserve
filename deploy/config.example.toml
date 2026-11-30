@@ -8,7 +8,7 @@ read_timeout_secs = 10
 # Keep in sync with StateDirectory in the systemd unit.
 data_dir = "/var/lib/tinyobserve"
 
-# Optional. Serves the search API and the web UI.
+# Optional. Serves the query API and the web UI.
 [api]
 listen = "127.0.0.1:8080"
 # Replace before use. Must differ from every ingest token.

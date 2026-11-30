@@ -6,6 +6,7 @@ use serde_json::{Map, Number, Value};
 use tinyobserve_telemetry::{AnyValue, Cursor, KeyValue, LogRecord, Page, Query};
 
 mod config;
+mod metrics;
 mod server;
 mod session;
 
