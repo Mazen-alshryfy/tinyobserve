@@ -20,6 +20,7 @@ use tinyobserve_telemetry_sqlite::SqliteStore;
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
 const LONG_TIMEOUT_SECS: u64 = 60;
+const DAY: u64 = 86_400_000_000_000;
 
 struct Server {
     child: Child,
@@ -628,7 +629,7 @@ fn requests_beyond_the_in_flight_limit_get_service_unavailable() {
 #[test]
 fn confirmed_logs_survive_kill_and_restart() {
     const TEST: &str = "survive_kill";
-    const OBSERVED: u64 = 1_700_000_000_000_000_000;
+    let observed = now_nanos() - 2 * DAY;
     let server = Server::start(TEST);
     let mut confirmed = Vec::new();
 
@@ -641,7 +642,7 @@ fn confirmed_logs_survive_kill_and_restart() {
     let records = observed_only
         .iter()
         .enumerate()
-        .map(|(index, id)| timonier_record(index, id, 0, OBSERVED))
+        .map(|(index, id)| timonier_record(index, id, 0, observed))
         .collect();
     assert_eq!(server.post_valid(&export(records)).status, 200);
     confirmed.extend(observed_only.clone());
@@ -666,13 +667,63 @@ fn confirmed_logs_survive_kill_and_restart() {
 
     for (id, record) in correlation_ids(&records).iter().zip(&records) {
         if observed_only.contains(id) {
-            assert_eq!(record.time_unix_nano, OBSERVED);
-            assert_eq!(record.observed_time_unix_nano, OBSERVED);
+            assert_eq!(record.time_unix_nano, observed);
+            assert_eq!(record.observed_time_unix_nano, observed);
         } else if *id == both_zero {
             assert!((before..=after).contains(&record.time_unix_nano));
             assert_eq!(record.observed_time_unix_nano, 0);
         }
     }
+}
+
+#[test]
+fn expired_day_files_are_deleted_at_startup() {
+    const TEST: &str = "retention_startup";
+    let server = Server::start(TEST);
+    server.expect_ok();
+    let data = server.data_dir.clone();
+    let today = fs::read_dir(data.join("logs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .find(|name| name.to_string_lossy().ends_with(".sqlite"))
+        .unwrap();
+
+    for dir in ["metrics", "traces"] {
+        fs::create_dir_all(data.join(dir)).unwrap();
+    }
+    for file in [
+        "logs/1970-01-01.sqlite",
+        "logs/1970-01-01.sqlite-wal",
+        "logs/1970-01-01.sqlite-shm",
+        "logs/notes.txt",
+        "logs/1970-13-01.sqlite",
+        "metrics/1970-01-01.sqlite",
+        "traces/1970-01-01.sqlite",
+        "traces/9999-12-31.sqlite",
+    ] {
+        fs::write(data.join(file), b"x").unwrap();
+    }
+
+    let server = server.restart(TEST);
+
+    for gone in [
+        "1970-01-01.sqlite",
+        "1970-01-01.sqlite-wal",
+        "1970-01-01.sqlite-shm",
+    ] {
+        assert!(!data.join("logs").join(gone).exists(), "{gone}");
+    }
+    assert!(data.join("logs").join(today).exists());
+    for kept in [
+        "logs/notes.txt",
+        "logs/1970-13-01.sqlite",
+        "metrics/1970-01-01.sqlite",
+        "traces/1970-01-01.sqlite",
+        "traces/9999-12-31.sqlite",
+    ] {
+        assert!(data.join(kept).exists(), "{kept}");
+    }
+    server.expect_ok();
 }
 
 #[test]
