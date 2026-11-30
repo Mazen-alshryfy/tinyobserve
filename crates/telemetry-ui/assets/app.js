@@ -7,12 +7,14 @@ const SEVERITIES = [[21, "FATAL"], [17, "ERROR"], [13, "WARN"], [9, "INFO"], [5,
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const SESSION_ENDED = "Your session has ended. Enter the token again.";
 const NETWORK_ERROR = "Can't reach tinyobserve. Check your connection, then try again.";
+const SEARCH_SLOW = "The search took too long. Try a shorter time range or add a filter.";
 const BUSY_SENTENCES = {
-  "search timed out": "The search took too long. Try a shorter time range or add a filter.",
+  "search timed out": SEARCH_SLOW,
+  "storage read timed out": SEARCH_SLOW,
   "too many requests in flight": "The server is busy with other searches. Try again in a moment.",
   "query timed out": "The query took too long. Try a shorter time range, a larger step or a filter.",
   "storage is not available":
-    "The log storage is not available. Check that tinyobserve is running correctly, then try again.",
+    "The storage is not available. Check that tinyobserve is running correctly, then try again.",
 };
 
 const $ = (id) => document.getElementById(id);
