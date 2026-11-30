@@ -1,5 +1,7 @@
 mod query;
 pub use query::*;
+mod retention;
+pub use retention::*;
 
 use std::sync::Arc;
 
@@ -11,6 +13,8 @@ pub enum Signal {
 }
 
 impl Signal {
+    pub const ALL: [Signal; 3] = [Signal::Logs, Signal::Metrics, Signal::Traces];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Signal::Logs => "logs",
