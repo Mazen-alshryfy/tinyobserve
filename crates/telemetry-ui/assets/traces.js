@@ -8,9 +8,22 @@ window.routeTraces = (() => {
   let cursor = null;
   let count = 0;
   let loading = false;
+  let searched = false;
+  let shown = false;
+  let inTrace = false;
+  let opener = null;
+  let current = "";
+  let controller = null;
+  const BAD_ID = "This link does not hold a valid trace ID. A trace ID is 32 hexadecimal characters.";
+  const NOT_FOUND = "No spans are stored for this trace ID. It may be older than the retention period, or the ID may be wrong.";
+  const SLOW = "Opening the trace took too long. Try again in a moment.";
+
+  const plural = (n) => `${n} span${n === 1 ? "" : "s"}`;
+  const cap = () => Number(getComputedStyle(document.documentElement).getPropertyValue("--indent-cap"));
 
   function fmtDuration(value) {
     const n = BigInt(value);
+    if (!n) return "0 ms";
     const secs = Number(n / 1000000000n);
     if (secs >= 3600) return `${Math.floor(secs / 3600)} h ${Math.floor((secs % 3600) / 60)} min`;
     if (secs >= 60) return `${Math.floor(secs / 60)} min ${secs % 60} s`;
@@ -90,8 +103,36 @@ window.routeTraces = (() => {
       Object.assign(el("p", "end-note"), { id: "traces-end", tabIndex: -1, hidden: true }),
       moreError,
     );
+    const results = Object.assign(el("div", "results"), { id: "traces-results" });
+    results.append(notice, panel, list, more);
+
+    const view = Object.assign(el("div", "trace-view"), { id: "trace-view", hidden: true });
+    const status = Object.assign(el("p", "status"), { id: "trace-status", tabIndex: -1 });
+    status.setAttribute("role", "status");
+    const failed = Object.assign(el("div", "error-panel"), { id: "trace-error", hidden: true });
+    failed.setAttribute("role", "alert");
+    failed.append(
+      Object.assign(el("h2", "", "Can't open the trace"), { id: "trace-error-heading", tabIndex: -1 }),
+      Object.assign(el("p"), { id: "trace-error-text" }),
+      button("trace-retry", "Try again"),
+    );
+    view.append(
+      button("trace-back", "Back to results"),
+      Object.assign(el("h2"), { id: "trace-title", tabIndex: -1 }),
+      Object.assign(el("div", "trace-head"), { id: "trace-head" }),
+      status,
+      failed,
+      Object.assign(el("div", "trace-body"), { id: "trace-body" }),
+    );
     $("traces-status").before(form);
-    $("traces-status").after(notice, panel, list, more);
+    $("traces-status").after(results, view);
+
+    $("trace-back").addEventListener("click", back);
+    $("trace-retry").addEventListener("click", () => open(current));
+    list.addEventListener("click", (event) => {
+      opener = event.target.closest("a") || opener;
+    });
+    window.addEventListener("hashchange", route);
 
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -102,6 +143,7 @@ window.routeTraces = (() => {
     $("traces-more-retry").addEventListener("click", () => run(true));
     window.matchMedia("(min-width: 48rem)").addEventListener("change", () => {
       for (const time of list.querySelectorAll("time")) time.textContent = rowTime(new Date(time.dateTime));
+      for (const label of $("trace-body").querySelectorAll(".lvl")) label.hidden = Number(label.dataset.depth) <= cap();
     });
   }
 
@@ -155,9 +197,8 @@ window.routeTraces = (() => {
     const name = root
       ? el("span", "tname", root.name + (trace.incomplete ? " (incomplete)" : ""))
       : el("span", "tname muted", "(root span missing)");
-    const spans = `${trace.span_count} span${trace.span_count === 1 ? "" : "s"}`;
     const link = Object.assign(el("a"), { href: "#trace=" + trace.trace_id });
-    link.append(time, status, service, name, el("span", "dur", fmtDuration(trace.duration_nanos)), el("span", "spans", spans));
+    link.append(time, status, service, name, el("span", "dur", fmtDuration(trace.duration_nanos)), el("span", "spans", plural(trace.span_count)));
     const li = el("li");
     li.append(link);
     return li;
@@ -249,7 +290,8 @@ window.routeTraces = (() => {
       if (!more) {
         query = body;
         state.last = [millis(body.start_unix_nano), millis(body.end_unix_nano)];
-        history.replaceState(null, "", "?" + params);
+        searched = true;
+        history.replaceState(null, "", "?" + params + location.hash);
         updateNav();
       }
       render(data, body, more);
@@ -263,12 +305,302 @@ window.routeTraces = (() => {
     }
   }
 
+  function buildTree(spans) {
+    const nodes = spans.map((span, i) => ({
+      span,
+      i,
+      start: BigInt(span.start_time_unix_nano),
+      depth: 0,
+      parent: null,
+      children: [],
+      orphan: false,
+    }));
+    const byId = new Map();
+    for (const n of nodes) if (!byId.has(n.span.span_id)) byId.set(n.span.span_id, n);
+    const order = (a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.i - b.i);
+    const pending = new Map(nodes.map((n) => [n, []]));
+    const tops = [];
+    for (const n of nodes) {
+      const id = n.span.parent_span_id;
+      const root = /^0*$/.test(id);
+      const parent = root ? null : byId.get(id);
+      if (parent) pending.get(parent).push(n);
+      else {
+        n.orphan = !root;
+        tops.push(n);
+      }
+    }
+    const rows = [];
+    const seen = new Set();
+    const visit = (top) => {
+      const stack = [top];
+      while (stack.length) {
+        const n = stack.pop();
+        if (seen.has(n)) continue;
+        seen.add(n);
+        rows.push(n);
+        const kids = pending.get(n).filter((c) => !seen.has(c)).sort(order);
+        kids.forEach((c, k) => Object.assign(c, { parent: n, depth: n.depth + 1, pos: k + 1, size: kids.length }));
+        n.children = kids;
+        for (let k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+      }
+    };
+    tops.sort(order).forEach(visit);
+    for (const n of nodes.slice().sort(order)) {
+      if (seen.has(n)) continue;
+      n.orphan = true;
+      tops.push(n);
+      visit(n);
+    }
+    tops.forEach((n, k) => Object.assign(n, { pos: k + 1, size: tops.length }));
+    return { rows, tops };
+  }
+
+  function visible(nodes) {
+    const out = [];
+    const stack = nodes.slice().reverse();
+    while (stack.length) {
+      const n = stack.pop();
+      out.push(n);
+      if (n.open) for (let k = n.children.length - 1; k >= 0; k--) stack.push(n.children[k]);
+    }
+    return out;
+  }
+
+  function drawTree({ rows, tops }, t0, total) {
+    const tree = el("ul");
+    tree.setAttribute("role", "tree");
+    tree.setAttribute("aria-labelledby", "trace-title");
+    const expand = Object.assign(el("button", "button", "Expand all"), { type: "button" });
+    const sync = () => {
+      expand.hidden = !rows.some((n) => n.children.length && !n.open);
+    };
+    const fraction = (value) => (total ? Number((value * 1000000n) / total) / 1e6 : 0);
+    const service = (n) => n.span.resource_attributes?.["service.name"];
+
+    const makeRow = (n) => {
+      const s = n.span;
+      const begin = n.start - t0;
+      const length = BigInt(s.end_time_unix_nano) - n.start;
+      const span = length > 0n ? length : 0n;
+      const li = el("li");
+      li.node = n;
+      li.style.setProperty("--depth", n.depth);
+      for (const [key, value] of [["role", "treeitem"], ["aria-level", n.depth + 1], ["aria-setsize", n.size], ["aria-posinset", n.pos], ["aria-selected", n === tops[0]], ["tabindex", n === tops[0] ? 0 : -1]]) {
+        li.setAttribute(key, value);
+      }
+      if (n.children.length) li.setAttribute("aria-expanded", Boolean(n.open));
+      const twisty = el("span", "twisty");
+      twisty.setAttribute("aria-hidden", "true");
+      const line = el("div", "line");
+      line.append(twisty);
+      const label = Object.assign(el("span", "lvl", "L" + (n.depth + 1)), { hidden: n.depth <= cap() });
+      label.dataset.depth = n.depth;
+      label.setAttribute("aria-hidden", "true");
+      line.append(label);
+      if (s.status_code === 2) line.append(el("span", "sev sev-error", "ERROR"));
+      if (n.orphan) line.append(el("span", "orph", "(parent missing)"));
+      const name = el("span", "sname");
+      name.append(el("span", "sn", s.name));
+      const svc = service(n);
+      if (svc !== undefined && (!n.parent || svc !== service(n.parent))) name.append(" ", el("span", "rsvc", String(svc)));
+      line.append(name, el("span", "dur", fmtDuration(span)), el("span", "visually-hidden", ", starts at " + fmtDuration(begin)));
+      const bar = el("div", s.status_code === 2 ? "bar bar-error" : "bar");
+      const start = fraction(begin);
+      bar.style.setProperty("--start", start);
+      bar.style.setProperty("--width", Math.min(fraction(span), 1 - start));
+      const track = el("div", "track");
+      track.setAttribute("aria-hidden", "true");
+      track.append(bar);
+      li.append(line, track);
+      return li;
+    };
+    const rowOf = (n) => (n.li ??= makeRow(n));
+
+    const toggle = (n) => {
+      if (n.open) {
+        const gone = visible(n.children);
+        n.open = false;
+        for (const d of gone) d.li.remove();
+      } else {
+        n.open = true;
+        n.li.after(...visible(n.children).map(rowOf));
+      }
+      n.li.setAttribute("aria-expanded", n.open);
+      sync();
+    };
+    tree.addEventListener("click", (event) => {
+      const n = event.target.closest(".twisty")?.closest("li").node;
+      if (n?.children.length) toggle(n);
+    });
+    expand.addEventListener("click", () => {
+      for (const n of rows) {
+        if (!n.children.length) continue;
+        n.open = true;
+        n.li?.setAttribute("aria-expanded", "true");
+      }
+      tree.replaceChildren(...visible(tops).map(rowOf));
+      sync();
+    });
+
+    const deep = rows.length > 500;
+    for (const n of rows) n.open = n.children.length > 0 && (!deep || n.depth < 1);
+    tree.append(...visible(tops).map(rowOf));
+    sync();
+    return { tree, expand, deep };
+  }
+
+  function drawAxis(total) {
+    const axis = el("div", "axis");
+    axis.setAttribute("aria-hidden", "true");
+    for (let k = 0; k <= (total ? 4 : 0); k++) {
+      const tick = el("span", "tick", fmtDuration((total * BigInt(k)) / 4n));
+      tick.style.setProperty("--at", k / 4);
+      axis.append(tick);
+    }
+    return axis;
+  }
+
+  function notice(heading, text) {
+    const box = el("div", "notice");
+    box.append(el("h2", "", heading), el("p", "", text));
+    return box;
+  }
+
+  function draw(data) {
+    const spans = data.spans;
+    let t0 = null;
+    let end = 0n;
+    for (const s of spans) {
+      const [from, to] = [BigInt(s.start_time_unix_nano), BigInt(s.end_time_unix_nano)];
+      if (t0 === null || from < t0) t0 = from;
+      if (to > end) end = to;
+    }
+    t0 ??= 0n;
+    const total = end > t0 ? end - t0 : 0n;
+    const root = data.root;
+    const tree = drawTree(buildTree(spans), t0, total);
+    const title = root ? root.name : "Trace without a root span";
+    document.title = `Trace ${root ? root.name : data.trace_id.slice(0, 8)} · tinyobserve`;
+    $("trace-title").textContent = title;
+
+    const meta = el("p", "meta");
+    if (data.error) meta.append(el("span", "sev sev-error", "ERROR"));
+    const date = new Date(millis(data.start_unix_nano));
+    meta.append(
+      el("span", root?.service ? "" : "muted", root?.service || "(no service)"),
+      el("span", "", rowTime(date)),
+      el("span", "", fmtDuration(data.duration_nanos)),
+      el("span", "", plural(data.span_count)),
+    );
+    const id = el("p", "trace-id");
+    id.append(el("span", "", "Trace ID "), el("span", "", data.trace_id));
+    const head = $("trace-head");
+    head.replaceChildren(meta, id);
+    const returned = spans.length.toLocaleString("en-US");
+    if (data.truncated) {
+      head.append(
+        notice(
+          "This trace is too large to show whole",
+          `Showing the first ${returned} of ${data.span_count.toLocaleString("en-US")} spans, earliest first. Spans after that are left out.`,
+        ),
+      );
+    }
+    if (data.incomplete && (!data.truncated || !root)) {
+      head.append(
+        notice(
+          "Part of this trace is missing",
+          'Some spans of this trace are not stored, often because retention deleted an older day. Spans whose parent is missing are shown at the top level and marked "(parent missing)".',
+        ),
+      );
+    }
+    const note = data.truncated
+      ? `Showing ${returned} of ${data.span_count.toLocaleString("en-US")} spans.`
+      : plural(data.span_count) + ".";
+    $("trace-status").textContent = `${note} ${tree.deep ? "Levels 3 and deeper are collapsed. " : ""}Times are in ${TZ}.`;
+    $("trace-body").replaceChildren(tree.expand, drawAxis(total), tree.tree);
+    $("trace-title").focus();
+  }
+
+  async function traceFailure(response) {
+    const message = await errorMessage(response);
+    if (response.status === 404) return NOT_FOUND;
+    if (response.status === 503 && ["query timed out", "storage read timed out"].includes(message)) return SLOW;
+    if (response.status === 503 && BUSY_SENTENCES[message]) return BUSY_SENTENCES[message];
+    if (response.status === 400) return `The server refused the request: ${message}.`;
+    return "The server could not open the trace. Check the tinyobserve logs, then try again.";
+  }
+
+  function traceFail(sentence, retry) {
+    $("trace-title").textContent = "Trace";
+    $("trace-head").replaceChildren();
+    $("trace-body").replaceChildren();
+    $("trace-error-text").textContent = sentence;
+    $("trace-retry").hidden = !retry;
+    $("trace-error").hidden = false;
+    $("trace-status").textContent = "The trace did not load.";
+    $("trace-error-heading").focus();
+  }
+
+  function showView(trace) {
+    for (const id of ["traces-form", "traces-status", "traces-results"]) $(id).hidden = trace;
+    $("trace-view").hidden = !trace;
+    if (!trace) {
+      document.title = "Traces · tinyobserve";
+      if (inTrace) (opener?.isConnected ? opener : $("traces-title")).focus();
+      shown = true;
+    }
+    inTrace = trace;
+  }
+
+  async function open(id) {
+    controller?.abort();
+    showView(true);
+    current = id;
+    $("trace-error").hidden = true;
+    $("trace-title").textContent = "Loading trace";
+    $("trace-head").replaceChildren();
+    $("trace-body").replaceChildren();
+    document.title = `Trace ${id.slice(0, 8)} · tinyobserve`;
+    if (!/^[0-9a-f]{32}$/.test(id)) return traceFail(BAD_ID, false);
+    $("trace-status").textContent = "Loading trace…";
+    const mine = (controller = new AbortController());
+    try {
+      const response = await post("/api/traces/get", { trace_id: id }, mine.signal);
+      if (response.status === 401) {
+        showSignin(flag() ? SESSION_ENDED : "");
+        return;
+      }
+      if (!response.ok) return traceFail(await traceFailure(response), response.status !== 404);
+      draw(await response.json());
+    } catch (err) {
+      if (!mine.signal.aborted) traceFail(NETWORK_ERROR, true);
+    }
+  }
+
+  function back() {
+    if (shown) {
+      history.back();
+    } else {
+      history.pushState(null, "", location.pathname + location.search);
+      route();
+    }
+  }
+
+  function route() {
+    const id = new URLSearchParams(location.hash.slice(1)).get("trace");
+    if (id !== null) return open(id.toLowerCase());
+    controller?.abort();
+    showView(false);
+    if (!searched) run();
+  }
+
   return () => {
     if (!built) {
       built = true;
       build();
       readQuery();
     }
-    run();
+    route();
   };
 })();

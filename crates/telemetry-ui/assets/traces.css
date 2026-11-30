@@ -138,3 +138,178 @@
     white-space: nowrap;
   }
 }
+
+.results {
+  display: contents;
+}
+
+.trace-view,
+.trace-head,
+.trace-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.trace-view > .button {
+  align-self: flex-start;
+}
+
+.trace-body > .button {
+  align-self: flex-end;
+}
+
+#trace-title {
+  font-size: var(--text-title);
+  overflow-wrap: anywhere;
+}
+
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-3);
+  font-size: var(--text-small);
+}
+
+.trace-id {
+  color: var(--color-text-muted);
+  font-size: var(--text-small);
+}
+
+.trace-id span + span {
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.axis {
+  position: relative;
+  height: 1.25rem;
+  margin: 0 var(--space-3);
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+}
+
+.tick {
+  position: absolute;
+  left: calc(var(--at) * 100%);
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.tick:first-child {
+  transform: none;
+}
+
+.tick:last-child:not(:first-child) {
+  transform: translateX(-100%);
+}
+
+@media (max-width: 47.99rem) {
+  .tick:nth-child(even) {
+    display: none;
+  }
+}
+
+[role="tree"] {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+[role="tree"] li {
+  display: grid;
+  gap: var(--space-1);
+  min-height: var(--target);
+  padding: var(--space-2) var(--space-3);
+}
+
+[role="tree"] li:hover,
+[role="tree"] li[aria-selected="true"] {
+  background: var(--color-surface);
+}
+
+[role="tree"] li[aria-selected="true"] {
+  box-shadow: inset var(--focus-width) 0 0 var(--color-accent);
+}
+
+[role="tree"] li:focus-visible {
+  outline-offset: calc(-1 * var(--focus-width));
+}
+
+.line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding-left: calc(min(var(--depth), var(--indent-cap)) * var(--indent));
+  font-size: var(--text-small);
+}
+
+.line .dur {
+  flex: none;
+  margin-left: auto;
+}
+
+.twisty {
+  flex: none;
+  align-self: stretch;
+  width: 1.5rem;
+  min-height: 1.5rem;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+[aria-expanded] > .line .twisty::before {
+  content: "\25B8";
+}
+
+[aria-expanded="true"] > .line .twisty::before {
+  content: "\25BE";
+}
+
+.lvl,
+.orph,
+.rsvc {
+  color: var(--color-text-muted);
+}
+
+.lvl,
+.orph {
+  flex: none;
+}
+
+.lvl {
+  font-family: var(--font-mono);
+}
+
+.sname {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sn {
+  color: var(--color-text);
+  font-family: var(--font-mono);
+}
+
+.track {
+  height: var(--bar-height);
+  overflow: hidden;
+  background: linear-gradient(to right, var(--color-grid) 1px, transparent 1px) 0 0 / 25% 100%;
+}
+
+.bar {
+  height: var(--bar-height);
+  margin-left: calc(var(--start) * 100%);
+  width: max(var(--bar-min), calc(var(--width) * 100%));
+  border-radius: var(--radius);
+  background: var(--color-accent);
+}
+
+.bar-error {
+  background: var(--color-danger);
+}
