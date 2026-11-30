@@ -84,13 +84,18 @@ pub(crate) fn encode_metrics(result: MetricResult) -> Vec<u8> {
 }
 
 pub(crate) fn encode_names(names: MetricNames) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "names": names.names, "truncated": names.truncated }))
+    let metrics: Vec<_> = names
+        .metrics
+        .iter()
+        .map(|m| serde_json::json!({ "name": m.name, "kind": m.kind.as_str(), "unit": m.unit }))
+        .collect();
+    serde_json::to_vec(&serde_json::json!({ "metrics": metrics, "truncated": names.truncated }))
         .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
-    use tinyobserve_telemetry::{AnyValue, MetricGroup};
+    use tinyobserve_telemetry::{AnyValue, MetricGroup, MetricName, MetricNameKind};
 
     use super::*;
 
@@ -249,13 +254,20 @@ mod tests {
     #[test]
     fn encodes_names() {
         let json: Value = serde_json::from_slice(&encode_names(MetricNames {
-            names: vec!["a".into(), "b".into()],
+            metrics: vec![MetricName {
+                name: "a".into(),
+                kind: MetricNameKind::UpDownCounter,
+                unit: "By".into(),
+            }],
             truncated: true,
         }))
         .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"names": ["a", "b"], "truncated": true})
+            serde_json::json!({
+                "metrics": [{"name": "a", "kind": "updowncounter", "unit": "By"}],
+                "truncated": true
+            })
         );
     }
 }

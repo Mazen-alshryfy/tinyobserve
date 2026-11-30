@@ -183,13 +183,13 @@ pub trait MetricStore: Send + Sync {
         query: MetricQuery,
     ) -> impl Future<Output = Result<MetricResult, QueryError>> + Send;
 
-    /// Distinct metric names with a series in the range, ascending, at most `limit`.
+    /// Distinct (name, kind, unit) entries with a series in the range, ascending, at most `limit`.
     fn names(
         &self,
         start_unix_nano: u64,
         end_unix_nano: u64,
         limit: usize,
-    ) -> impl Future<Output = Result<Vec<String>, QueryError>> + Send;
+    ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send;
 }
 
 pub trait TraceStore: Send + Sync {
@@ -541,7 +541,7 @@ mod tests {
             _: u64,
             _: u64,
             _: usize,
-        ) -> impl Future<Output = Result<Vec<String>, QueryError>> + Send {
+        ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send {
             std::future::ready(Err(QueryError::StorageUnavailable))
         }
     }
@@ -574,9 +574,15 @@ mod tests {
             start: u64,
             end: u64,
             limit: usize,
-        ) -> impl Future<Output = Result<Vec<String>, QueryError>> + Send {
+        ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send {
             self.names.lock().unwrap().push((start, end, limit));
-            std::future::ready(Ok((0..self.name_count).map(|i| format!("m{i}")).collect()))
+            std::future::ready(Ok((0..self.name_count)
+                .map(|i| MetricName {
+                    name: format!("m{i}"),
+                    kind: MetricNameKind::Gauge,
+                    unit: String::new(),
+                })
+                .collect()))
         }
     }
 
@@ -699,7 +705,7 @@ mod tests {
         let names = result.unwrap();
         assert_eq!(calls, vec![(0, 100, MAX_NAMES + 1)]);
         assert!(names.truncated);
-        assert_eq!(names.names.len(), MAX_NAMES);
+        assert_eq!(names.metrics.len(), MAX_NAMES);
         let (result, _) = names_search(MAX_NAMES, 0, 100);
         assert!(!result.unwrap().truncated);
     }
