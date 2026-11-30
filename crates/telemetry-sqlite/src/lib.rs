@@ -234,6 +234,11 @@ const KIND_GAUGE: i64 = 1;
 const KIND_SUM: i64 = 2;
 const KIND_HISTOGRAM: i64 = 3;
 
+#[cfg(any(test, all(feature = "fault-injection", debug_assertions)))]
+pub const PANIC_WRITER: &str = "tinyobserve-fault-panic-writer";
+#[cfg(any(test, all(feature = "fault-injection", debug_assertions)))]
+pub const FAIL_WRITE: &str = "tinyobserve-fault-fail-write";
+
 type Reply = oneshot::Sender<Result<(), String>>;
 
 fn reply_write(result: Result<(), Error>, failures: &mut usize, reply: Reply) -> bool {
@@ -725,6 +730,16 @@ impl SqliteStore {
     }
 
     fn append(&mut self, records: &[LogRecord]) -> Result<(), Error> {
+        // Test-only triggers, absent from release builds.
+        #[cfg(any(test, all(feature = "fault-injection", debug_assertions)))]
+        for record in records {
+            if record.severity_text == PANIC_WRITER {
+                panic!("fault injection: writer panic");
+            }
+            if record.severity_text == FAIL_WRITE {
+                return Err(std::io::Error::other("injected write failure").into());
+            }
+        }
         if self.connections.len() > MAX_CACHED_FILES {
             self.connections.clear();
         }
@@ -1807,6 +1822,57 @@ mod tests {
         }
         let (keep_going, reply) = run(fail());
         assert!(!keep_going && reply.is_err());
+    }
+
+    fn poison(severity_text: &str, time: u64) -> LogRecord {
+        LogRecord {
+            severity_text: severity_text.into(),
+            ..record(time, &attrs("svc"))
+        }
+    }
+
+    fn stored_times(dir: &Path) -> Vec<u64> {
+        let reader = SqliteStore::open(dir).unwrap();
+        pages(&reader, &query(0, 100), 10)
+            .into_iter()
+            .flat_map(|page| page.records)
+            .map(|record| record.time_unix_nano)
+            .collect()
+    }
+
+    #[test]
+    fn failing_writes_stop_the_writer() {
+        let dir = temp_dir("failing_writes");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        block_on(telemetry::LogStore::append(&store, vec![poison("INFO", 1)])).unwrap();
+        for time in 2..2 + MAX_WRITE_FAILURES as u64 {
+            let result = block_on(telemetry::LogStore::append(
+                &store,
+                vec![poison(FAIL_WRITE, time)],
+            ));
+            assert!(matches!(result, Err(telemetry::Error::WriteFailed(_))));
+        }
+        block_on(store.writer_stopped());
+        let result = block_on(telemetry::LogStore::append(
+            &store,
+            vec![poison("INFO", 50)],
+        ));
+        assert!(matches!(result, Err(telemetry::Error::StorageUnavailable)));
+        assert_eq!(stored_times(&dir), [1]);
+    }
+
+    #[test]
+    fn panicking_writer_stops_and_never_acknowledges() {
+        let dir = temp_dir("panicking_writer");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        block_on(telemetry::LogStore::append(&store, vec![poison("INFO", 1)])).unwrap();
+        let result = block_on(telemetry::LogStore::append(
+            &store,
+            vec![poison(PANIC_WRITER, 2)],
+        ));
+        assert!(matches!(result, Err(telemetry::Error::WriteFailed(_))));
+        block_on(store.writer_stopped());
+        assert_eq!(stored_times(&dir), [1]);
     }
 
     fn scan_all(store: &SqliteLogStore) -> Result<Page, QueryError> {
