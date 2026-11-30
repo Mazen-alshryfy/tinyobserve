@@ -13,6 +13,7 @@ DynamicUser=yes
 StateDirectory=tinyobserve
 StateDirectoryMode=0700
 UMask=0077
+# on-failure, not on-abnormal: a dead storage writer exits with status 1.
 Restart=on-failure
 RestartSec=5s
 # Starting point, not load tested.
