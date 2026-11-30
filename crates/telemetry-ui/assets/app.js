@@ -649,6 +649,8 @@ async function loadNames() {
   state.names?.abort();
   const controller = new AbortController();
   state.names = controller;
+  state.metrics = [];
+  $("metric-names").replaceChildren();
   let failed = false;
   let truncated = false;
   try {
@@ -734,7 +736,7 @@ function readQuery() {
   state.last = [start, end];
   const label = (id) => $(id).selectedOptions[0].textContent;
   const when = $("range").value === "custom" ? null : label("range").toLowerCase();
-  return { body, url, name, step, by, agg: body.aggregation, aggText: label("agg"), when, span: [start, end] };
+  return { body, url, name, step, by, agg: body.aggregation, aggText: label("agg"), unit: descriptor(name)?.unit ?? "", when, span: [start, end] };
 }
 
 function showPanel(sentence) {
@@ -921,7 +923,7 @@ function showResult(data, query) {
     .map((g) => ({ name: groupName(g.labels, query.name), values: g.values, max: Math.max(...g.values.filter((v) => v !== null)) }))
     .sort((a, b) => (b.max > a.max) - (b.max < a.max));
   groups.forEach((group, i) => (group.slot = i < 8 ? i : -1));
-  const unit = unitLabel(descriptor(query.name)?.unit ?? "", query.agg);
+  const unit = unitLabel(query.unit, query.agg);
   view = {
     xs,
     groups,
