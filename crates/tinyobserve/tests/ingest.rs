@@ -12,8 +12,11 @@ use prost::Message;
 use tinyobserve_telemetry as telemetry;
 use tinyobserve_telemetry_otlp::any_value::Value;
 use tinyobserve_telemetry_otlp::{
-    AnyValue, ExportLogsServiceRequest, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
-    MAX_DECODED_BYTES, MAX_ITEMS, MAX_RECORDS, Resource, ResourceLogs, ScopeLogs, Status,
+    AnyValue, Empty, ExportLogsServiceRequest, ExportMetricsServiceRequest,
+    ExportMetricsServiceResponse, Gauge, Histogram, HistogramDataPoint, InstrumentationScope,
+    KeyValue, LogRecord, MAX_BODY_BYTES, MAX_DECODED_BYTES, MAX_ITEMS, MAX_POINTS, MAX_RECORDS,
+    Metric, NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ScopeLogs, ScopeMetrics,
+    SetAside, Status, Sum, metric, number_data_point,
 };
 use tinyobserve_telemetry_sqlite::SqliteStore;
 
@@ -49,8 +52,8 @@ impl Server {
         Server::launch(test, LONG_TIMEOUT_SECS, disk_cap_percent)
     }
 
-    fn day_files(&self) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(self.data_dir.join("logs"))
+    fn day_files(&self, signal: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.data_dir.join(signal))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .filter(|name| name.ends_with(".sqlite"))
@@ -100,10 +103,18 @@ impl Server {
     }
 
     fn post(&self, headers: &[(&str, &str)], body: &[u8]) -> Response {
+        self.post_to("/v1/logs", headers, body)
+    }
+
+    fn post_to(&self, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
         let mut headers = headers.to_vec();
         let length = body.len().to_string();
         headers.push(("content-length", &length));
-        exchange(self.addr, "POST", "/v1/logs", &headers, body)
+        exchange(self.addr, "POST", path, &headers, body)
+    }
+
+    fn post_metrics(&self, body: &[u8]) -> Response {
+        self.post_to("/v1/metrics", &[AUTH, PROTO], body)
     }
 
     fn post_valid(&self, body: &[u8]) -> Response {
@@ -117,6 +128,15 @@ impl Server {
 
     fn stored_files(&self) -> usize {
         fs::read_dir(self.data_dir.join("logs")).unwrap().count()
+    }
+
+    fn stored_points(mut self) -> Vec<telemetry::Point> {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        SqliteStore::open(&self.data_dir)
+            .unwrap()
+            .scan_metrics(0..i64::MAX as u64 + 1)
+            .unwrap()
     }
 
     fn stored(mut self) -> Vec<telemetry::LogRecord> {
@@ -701,12 +721,12 @@ fn disk_above_cap_keeps_today_and_refuses_ingest() {
         timonier_record(1, &today_id, now_nanos(), 0),
     ];
     assert_eq!(server.post_valid(&export(records)).status, 200);
-    let both = server.day_files();
+    let both = server.day_files("logs");
     assert_eq!(both.len(), 2);
 
     // A cap of 1 relies on the host disk being more than 1% used.
     let server = server.restart_with_cap(TEST, 1);
-    assert_eq!(server.day_files(), [both[1].clone()]);
+    assert_eq!(server.day_files("logs"), [both[1].clone()]);
 
     let refused = server.post_valid(&timonier_batch(&[&refused_id]));
     assert_eq!(refused.status, 503);
@@ -851,4 +871,366 @@ fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "condition not reached in time");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn attribute(key: &str, value: &str) -> KeyValue {
+    KeyValue {
+        key: key.into(),
+        value: string(value),
+    }
+}
+
+fn number_point(time: u64, value: i64) -> NumberDataPoint {
+    NumberDataPoint {
+        start_time_unix_nano: time - 1_000,
+        time_unix_nano: time,
+        value: Some(number_data_point::Value::AsInt(value)),
+        attributes: vec![attribute("http.route", "/health")],
+        ..Default::default()
+    }
+}
+
+fn named(name: &str, unit: &str, data: metric::Data) -> Metric {
+    Metric {
+        name: name.into(),
+        unit: unit.into(),
+        data: Some(data),
+    }
+}
+
+fn resource_metrics(service: &str, metrics: Vec<Metric>) -> ResourceMetrics {
+    ResourceMetrics {
+        resource: Some(Resource {
+            attributes: vec![attribute("service.name", service)],
+        }),
+        scope_metrics: vec![ScopeMetrics {
+            scope: None,
+            metrics,
+        }],
+    }
+}
+
+fn export_metrics(resource_metrics: Vec<ResourceMetrics>) -> Vec<u8> {
+    ExportMetricsServiceRequest { resource_metrics }.encode_to_vec()
+}
+
+fn timonier_metrics(now: u64) -> Vec<u8> {
+    let sum = |monotonic, value| Sum {
+        data_points: vec![number_point(now, value)],
+        aggregation_temporality: 2,
+        is_monotonic: monotonic,
+    };
+    let histogram = Histogram {
+        data_points: vec![HistogramDataPoint {
+            start_time_unix_nano: now - 1_000,
+            time_unix_nano: now,
+            count: 3,
+            sum: Some(0.9),
+            bucket_counts: vec![1, 1, 1, 0],
+            explicit_bounds: vec![0.1, 0.5, 1.0],
+            attributes: vec![attribute("http.route", "/health")],
+            min: Some(0.1),
+            max: Some(0.5),
+            ..Default::default()
+        }],
+        aggregation_temporality: 2,
+    };
+    export_metrics(vec![resource_metrics(
+        "timonier",
+        vec![
+            named(
+                "process.memory.usage",
+                "By",
+                metric::Data::Gauge(Gauge {
+                    data_points: vec![number_point(now, 1024)],
+                }),
+            ),
+            named(
+                "http.server.request.count",
+                "1",
+                metric::Data::Sum(sum(true, 10)),
+            ),
+            named(
+                "http.server.request.duration",
+                "s",
+                metric::Data::Histogram(histogram),
+            ),
+            named(
+                "db.client.connection.count",
+                "1",
+                metric::Data::Sum(sum(false, 4)),
+            ),
+        ],
+    )])
+}
+
+fn gauge_metric(name: &str, now: u64, value: i64) -> Metric {
+    named(
+        name,
+        "1",
+        metric::Data::Gauge(Gauge {
+            data_points: vec![number_point(now, value)],
+        }),
+    )
+}
+
+fn set_aside_metrics(exponential: usize, summaries: usize) -> Vec<Metric> {
+    let points = |count| SetAside {
+        data_points: vec![Empty {}; count],
+    };
+    vec![
+        named(
+            "e",
+            "1",
+            metric::Data::ExponentialHistogram(points(exponential)),
+        ),
+        named("s", "1", metric::Data::Summary(points(summaries))),
+    ]
+}
+
+fn find<'a>(points: &'a [telemetry::Point], name: &str) -> &'a telemetry::Point {
+    points.iter().find(|point| &*point.name == name).unwrap()
+}
+
+fn service_of(point: &telemetry::Point) -> &telemetry::AnyValue {
+    point.resource_attributes[0].value.as_ref().unwrap()
+}
+
+fn assert_disk_full(response: &Response) {
+    assert_eq!(response.status, 503);
+    assert_eq!(response.header("retry-after"), Some("10"));
+    let status = response.status_message();
+    assert_eq!(status.code, 14);
+    assert_eq!(status.message, "disk is above its cap");
+}
+
+fn partial_success(response: &Response) -> (i64, String) {
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.header("content-type"),
+        Some("application/x-protobuf")
+    );
+    let reply = ExportMetricsServiceResponse::decode(response.body.as_slice()).unwrap();
+    let partial = reply.partial_success.unwrap();
+    (partial.rejected_data_points, partial.error_message)
+}
+
+#[test]
+fn timonier_metrics_are_stored_with_none_set_aside() {
+    let server = Server::start("metrics_stored");
+    let response = server.post_metrics(&timonier_metrics(now_nanos()));
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.header("content-type"),
+        Some("application/x-protobuf")
+    );
+    assert!(response.body.is_empty());
+
+    let points = server.stored_points();
+    assert_eq!(points.len(), 4);
+    for point in &points {
+        assert_eq!(
+            service_of(point),
+            &telemetry::AnyValue::String("timonier".into())
+        );
+        assert_eq!(
+            point.attributes,
+            [telemetry::KeyValue {
+                key: "http.route".into(),
+                value: Some(telemetry::AnyValue::String("/health".into())),
+            }]
+        );
+    }
+    let gauge = find(&points, "process.memory.usage");
+    assert_eq!(&*gauge.unit, "By");
+    assert_eq!(
+        gauge.value,
+        telemetry::PointValue::Gauge(telemetry::Number::Int(1024))
+    );
+    let sum = |monotonic, value| telemetry::PointValue::Sum {
+        value: telemetry::Number::Int(value),
+        monotonic,
+        temporality: telemetry::Temporality::Cumulative,
+    };
+    assert_eq!(
+        find(&points, "http.server.request.count").value,
+        sum(true, 10)
+    );
+    assert_eq!(
+        find(&points, "db.client.connection.count").value,
+        sum(false, 4)
+    );
+    assert_eq!(
+        find(&points, "http.server.request.duration").value,
+        telemetry::PointValue::Histogram {
+            histogram: telemetry::Histogram {
+                count: 3,
+                sum: Some(0.9),
+                min: Some(0.1),
+                max: Some(0.5),
+                bucket_counts: vec![1, 1, 1, 0],
+                explicit_bounds: vec![0.1, 0.5, 1.0],
+            },
+            temporality: telemetry::Temporality::Cumulative,
+        }
+    );
+}
+
+#[test]
+fn gzip_metrics_are_accepted_and_stored() {
+    let server = Server::start("metrics_gzip");
+    let body = gzip(&timonier_metrics(now_nanos()));
+    let response = server.post_to(
+        "/v1/metrics",
+        &[AUTH, PROTO, ("content-encoding", "gzip")],
+        &body,
+    );
+    assert_eq!(response.status, 200);
+    assert_eq!(server.stored_points().len(), 4);
+}
+
+#[test]
+fn metrics_need_a_valid_token() {
+    let server = Server::start("metrics_unauthorized");
+    let body = timonier_metrics(now_nanos());
+    for headers in [vec![("authorization", "Bearer nope"), PROTO], vec![PROTO]] {
+        let response = server.post_to("/v1/metrics", &headers, &body);
+        assert_eq!(response.status, 401);
+        assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+    }
+    assert!(server.day_files("metrics").is_empty());
+    assert_eq!(server.post_metrics(&body).status, 200);
+}
+
+#[test]
+fn too_many_data_points_are_refused() {
+    let server = Server::start("metrics_many_points");
+    let gauge = Gauge {
+        data_points: vec![NumberDataPoint::default(); MAX_POINTS + 1],
+    };
+    let body = export_metrics(vec![resource_metrics(
+        "timonier",
+        vec![named("m", "1", metric::Data::Gauge(gauge))],
+    )]);
+    let response = server.post_metrics(&body);
+    assert_eq!(response.status, 413);
+    assert_eq!(response.status_message().code, 8);
+    assert_eq!(
+        server.post_metrics(&timonier_metrics(now_nanos())).status,
+        200
+    );
+}
+
+#[test]
+fn exponential_histograms_and_summaries_are_set_aside() {
+    let server = Server::start("metrics_set_aside");
+    let now = now_nanos();
+    let mut metrics = vec![gauge_metric("kept", now, 1)];
+    metrics.extend(set_aside_metrics(2, 1));
+    let response =
+        server.post_metrics(&export_metrics(vec![resource_metrics("timonier", metrics)]));
+    let (rejected, message) = partial_success(&response);
+    assert_eq!(rejected, 3);
+    assert!(!message.is_empty());
+
+    let points = server.stored_points();
+    assert_eq!(points.len(), 1);
+    assert_eq!(&*points[0].name, "kept");
+}
+
+#[test]
+fn same_metric_from_two_resources_stays_separate() {
+    let server = Server::start("metrics_two_resources");
+    let now = now_nanos();
+    let body = export_metrics(vec![
+        resource_metrics("a", vec![gauge_metric("m", now, 1)]),
+        resource_metrics("b", vec![gauge_metric("m", now, 2)]),
+    ]);
+    assert_eq!(server.post_metrics(&body).status, 200);
+
+    let points = server.stored_points();
+    assert_eq!(points.len(), 2);
+    let service = |name: &str| telemetry::AnyValue::String(name.into());
+    let value = |point: &telemetry::Point| point.value.clone();
+    assert_eq!(service_of(&points[0]), &service("a"));
+    assert_eq!(
+        value(&points[0]),
+        telemetry::PointValue::Gauge(telemetry::Number::Int(1))
+    );
+    assert_eq!(service_of(&points[1]), &service("b"));
+    assert_eq!(
+        value(&points[1]),
+        telemetry::PointValue::Gauge(telemetry::Number::Int(2))
+    );
+}
+
+#[test]
+fn disk_above_cap_covers_metrics() {
+    const TEST: &str = "metrics_disk_cap";
+    let server = Server::start(TEST);
+    let now = now_nanos();
+    let body = |time, value| {
+        export_metrics(vec![resource_metrics(
+            "timonier",
+            vec![gauge_metric("m", time, value)],
+        )])
+    };
+    assert_eq!(server.post_metrics(&body(now - 3 * DAY, 1)).status, 200);
+    assert_eq!(server.post_metrics(&body(now, 2)).status, 200);
+    let both = server.day_files("metrics");
+    assert_eq!(both.len(), 2);
+
+    // A cap of 1 relies on the host disk being more than 1% used.
+    let server = server.restart_with_cap(TEST, 1);
+    assert_eq!(server.day_files("metrics"), [both[1].clone()]);
+
+    assert_disk_full(&server.post_metrics(&body(now, 3)));
+
+    let points = server.stored_points();
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        points[0].value,
+        telemetry::PointValue::Gauge(telemetry::Number::Int(2))
+    );
+}
+
+#[test]
+fn all_set_aside_batch_is_acknowledged_when_disk_is_full() {
+    const TEST: &str = "metrics_set_aside_full";
+    let server = Server::start(TEST).restart_with_cap(TEST, 1);
+    let kept = export_metrics(vec![resource_metrics(
+        "timonier",
+        vec![gauge_metric("m", now_nanos(), 1)],
+    )]);
+    assert_disk_full(&server.post_metrics(&kept));
+
+    // A batch with no storable points never touches storage, so the closed gate does not apply.
+    let only_set_aside =
+        export_metrics(vec![resource_metrics("timonier", set_aside_metrics(2, 1))]);
+    let (rejected, _) = partial_success(&server.post_metrics(&only_set_aside));
+    assert_eq!(rejected, 3);
+    assert!(server.stored_points().is_empty());
+}
+
+#[test]
+fn expired_metrics_day_files_are_deleted_at_startup() {
+    const TEST: &str = "metrics_retention_startup";
+    let server = Server::start(TEST);
+    assert_eq!(
+        server.post_metrics(&timonier_metrics(now_nanos())).status,
+        200
+    );
+    let data = server.data_dir.clone();
+    let today = server.day_files("metrics").remove(0);
+    for file in ["1970-01-01.sqlite", "1970-01-01.sqlite-wal"] {
+        fs::write(data.join("metrics").join(file), b"x").unwrap();
+    }
+
+    let server = server.restart(TEST);
+
+    for gone in ["1970-01-01.sqlite", "1970-01-01.sqlite-wal"] {
+        assert!(!data.join("metrics").join(gone).exists(), "{gone}");
+    }
+    assert!(data.join("metrics").join(today).exists());
+    assert_eq!(server.stored_points().len(), 4);
 }

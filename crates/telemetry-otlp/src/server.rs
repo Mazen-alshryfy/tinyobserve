@@ -17,10 +17,14 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use tinyobserve_telemetry::{Error as IngestError, Ingest, LogStore};
+use tinyobserve_telemetry::{
+    Error as IngestError, Ingest, LogRecord, LogStore, MetricStore, Point, Signal,
+};
 
 use crate::config::Config;
-use crate::{DecodeError, MAX_BODY_BYTES, Status};
+use crate::{
+    DecodeError, ExportMetricsPartialSuccess, ExportMetricsServiceResponse, MAX_BODY_BYTES, Status,
+};
 
 const MAX_IN_FLIGHT: usize = 4;
 const PROTOBUF: &str = "application/x-protobuf";
@@ -37,7 +41,7 @@ fn read_timeout<S>(state: &State<S>) -> Duration {
     Duration::from_secs(state.config.read_timeout_secs)
 }
 
-pub async fn serve<S: LogStore + 'static>(
+pub async fn serve<S: LogStore + MetricStore + 'static>(
     config: Config,
     ingest: Ingest<S>,
 ) -> std::io::Result<()> {
@@ -75,11 +79,13 @@ pub async fn serve<S: LogStore + 'static>(
     }
 }
 
-async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+async fn handle<S: LogStore + MetricStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
     let received = now_nanos();
-    if request.uri().path() != "/v1/logs" {
-        return refusal(StatusCode::NOT_FOUND, 5, "unknown path");
-    }
+    let signal = match request.uri().path() {
+        "/v1/logs" => Signal::Logs,
+        "/v1/metrics" => Signal::Metrics,
+        _ => return refusal(StatusCode::NOT_FOUND, 5, "unknown path"),
+    };
     if request.method() != Method::POST {
         return refusal(StatusCode::METHOD_NOT_ALLOWED, 12, "use POST");
     }
@@ -118,7 +124,7 @@ async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
         return unavailable(14, "too many requests in flight", "1");
     };
 
-    let records = {
+    let batch = {
         let collecting = Limited::new(request.into_body(), MAX_BODY_BYTES).collect();
         let body = match timeout(read_timeout(state), collecting).await {
             Ok(Ok(collected)) => collected.to_bytes(),
@@ -126,19 +132,58 @@ async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
             Ok(Err(err)) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
             Err(_) => return refusal(StatusCode::REQUEST_TIMEOUT, 4, "request body timed out"),
         };
-        let decoded = match crate::decode(&body, gzip) {
-            Ok(decoded) => decoded,
-            Err(DecodeError::TooLarge) => return too_large(),
-            Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
-        };
-        drop(body);
-        match crate::into_records(decoded) {
-            Ok(records) => records,
+        match decode_batch(signal, body, gzip) {
+            Ok(batch) => batch,
             Err(DecodeError::TooLarge) => return too_large(),
             Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
         }
     };
-    ingest_reply(state.ingest.logs(records, received).await)
+    match batch {
+        Batch::Logs(records) => ingest_reply(state.ingest.logs(records, received).await),
+        Batch::Metrics(points, set_aside) => {
+            metrics_reply(state.ingest.metrics(points, received).await, set_aside)
+        }
+    }
+}
+
+enum Batch {
+    Logs(Vec<LogRecord>),
+    Metrics(Vec<Point>, u64),
+}
+
+// The raw body is dropped before conversion so it is not held next to the expanded batch.
+fn decode_batch(signal: Signal, body: Bytes, gzip: bool) -> Result<Batch, DecodeError> {
+    match signal {
+        Signal::Metrics => {
+            let decoded = crate::decode_metrics(&body, gzip)?;
+            drop(body);
+            let (points, set_aside) = crate::into_points(decoded)?;
+            Ok(Batch::Metrics(points, set_aside))
+        }
+        _ => {
+            let decoded = crate::decode(&body, gzip)?;
+            drop(body);
+            Ok(Batch::Logs(crate::into_records(decoded)?))
+        }
+    }
+}
+
+// Only called after the commit, so the client never hears about a partial success that was lost.
+fn metrics_reply(result: Result<(), IngestError>, set_aside: u64) -> Reply {
+    if result.is_err() || set_aside == 0 {
+        return ingest_reply(result);
+    }
+    let message = format!(
+        "set aside {set_aside} data points: exponential histograms and summaries are not supported"
+    );
+    eprintln!("{message}");
+    let body = ExportMetricsServiceResponse {
+        partial_success: Some(ExportMetricsPartialSuccess {
+            rejected_data_points: i64::try_from(set_aside).unwrap_or(i64::MAX),
+            error_message: message,
+        }),
+    };
+    protobuf_response(StatusCode::OK, body.encode_to_vec())
 }
 
 fn ingest_reply(result: Result<(), IngestError>) -> Reply {
@@ -224,6 +269,42 @@ mod tests {
 
     fn retry_after(reply: &Reply) -> &str {
         reply.headers()[RETRY_AFTER].to_str().unwrap()
+    }
+
+    fn body_of(reply: Reply) -> Vec<u8> {
+        let mut collecting = std::pin::pin!(reply.into_body().collect());
+        let std::task::Poll::Ready(collected) = collecting
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        else {
+            panic!("body was not ready");
+        };
+        collected.unwrap().to_bytes().to_vec()
+    }
+
+    #[test]
+    fn set_aside_points_are_reported_as_a_partial_success() {
+        let reply = metrics_reply(Ok(()), 3);
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()[CONTENT_TYPE], PROTOBUF);
+        let response = ExportMetricsServiceResponse::decode(body_of(reply).as_slice()).unwrap();
+        let partial = response.partial_success.unwrap();
+        assert_eq!(partial.rejected_data_points, 3);
+        assert!(!partial.error_message.is_empty());
+    }
+
+    #[test]
+    fn nothing_set_aside_is_an_empty_ok() {
+        let reply = metrics_reply(Ok(()), 0);
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(body_of(reply).is_empty());
+    }
+
+    #[test]
+    fn a_failed_commit_never_reports_a_partial_success() {
+        let reply = metrics_reply(Err(IngestError::DiskFull), 3);
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after(&reply), "10");
     }
 
     #[test]

@@ -12,7 +12,8 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use tinyobserve_telemetry::{
-    self as telemetry, AnyValue, Cursor, KeyValue, LogRecord, Page, Query, QueryError, Signal,
+    self as telemetry, AnyValue, Cursor, KeyValue, LogRecord, Number, Page, Point, PointValue,
+    Query, QueryError, Signal, Temporality,
 };
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +110,23 @@ mod wire {
         #[prost(message, repeated, tag = "1")]
         pub values: Vec<KeyValue>,
     }
+
+    // Tags follow OTLP HistogramDataPoint.
+    #[derive(Clone, PartialEq, Message)]
+    pub struct Histogram {
+        #[prost(fixed64, tag = "4")]
+        pub count: u64,
+        #[prost(double, optional, tag = "5")]
+        pub sum: Option<f64>,
+        #[prost(fixed64, repeated, tag = "6")]
+        pub bucket_counts: Vec<u64>,
+        #[prost(double, repeated, tag = "7")]
+        pub explicit_bounds: Vec<f64>,
+        #[prost(double, optional, tag = "11")]
+        pub min: Option<f64>,
+        #[prost(double, optional, tag = "12")]
+        pub max: Option<f64>,
+    }
 }
 
 // Rows are only appended and files never vacuumed, so rowids stay stable
@@ -129,10 +147,36 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS logs(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS logs_time ON logs(time);";
 
+// A Series is one metric of one resource with one set of point attributes. Its id is a hash, so
+// the rare 64-bit collision is accepted.
+const METRICS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS series(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    monotonic INTEGER NOT NULL,
+    temporality INTEGER NOT NULL,
+    resource_attributes BLOB NOT NULL,
+    attributes BLOB NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS points(
+    series INTEGER NOT NULL,
+    time INTEGER NOT NULL,
+    start_time INTEGER NOT NULL,
+    flags INTEGER NOT NULL,
+    value ANY
+) STRICT;
+CREATE INDEX IF NOT EXISTS points_series_time ON points(series, time);";
+
+const KIND_GAUGE: i64 = 1;
+const KIND_SUM: i64 = 2;
+const KIND_HISTOGRAM: i64 = 3;
+
 type Reply = oneshot::Sender<Result<(), String>>;
 
 enum Job {
     Append(Vec<LogRecord>, Reply),
+    AppendMetrics(Vec<Point>, Reply),
     Drop(Signal, u64, u64, Reply),
     DropOldest(u64, oneshot::Sender<Result<bool, String>>),
 }
@@ -170,6 +214,13 @@ impl SqliteLogStore {
                 match job {
                     Job::Append(records, reply) => {
                         let result = store.append(&records).map_err(|err| err.to_string());
+                        if let Err(err) = &result {
+                            eprintln!("write failed: {err}");
+                        }
+                        let _ = reply.send(result);
+                    }
+                    Job::AppendMetrics(points, reply) => {
+                        let result = store.append_metrics(&points).map_err(|err| err.to_string());
                         if let Err(err) = &result {
                             eprintln!("write failed: {err}");
                         }
@@ -244,6 +295,20 @@ impl telemetry::LogStore for SqliteLogStore {
             Ok(Ok(page)) => Ok(page),
             Ok(Err(message)) => Err(QueryError::ReadFailed(message)),
             Err(_) => Err(QueryError::ReadFailed("reader stopped".into())),
+        }
+    }
+}
+
+impl telemetry::MetricStore for SqliteLogStore {
+    async fn append(&self, points: Vec<Point>) -> Result<(), telemetry::Error> {
+        let (reply, committed) = oneshot::channel();
+        self.jobs
+            .try_send(Job::AppendMetrics(points, reply))
+            .map_err(|_| telemetry::Error::StorageUnavailable)?;
+        match committed.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
 }
@@ -405,13 +470,14 @@ pub struct SqliteStore {
     // Held while files are opened, read or deleted, so a reader never sees a half-dropped day.
     files: Arc<Mutex<()>>,
     // ponytail: bounded by clearing the whole cache past MAX_CACHED_FILES, use an LRU if reopen cost shows up
-    connections: HashMap<String, Connection>,
+    connections: HashMap<(Signal, String), Connection>,
 }
 
 impl SqliteStore {
     pub fn open(data_dir: &Path) -> Result<Self, Error> {
         let root = data_dir.to_owned();
         fs::create_dir_all(root.join(Signal::Logs.as_str()))?;
+        fs::create_dir_all(root.join(Signal::Metrics.as_str()))?;
         Ok(Self {
             root,
             files: Arc::default(),
@@ -427,9 +493,9 @@ impl SqliteStore {
         }
     }
 
-    fn path(&self, day: &str) -> PathBuf {
+    fn path(&self, signal: Signal, day: &str) -> PathBuf {
         self.root
-            .join(Signal::Logs.as_str())
+            .join(signal.as_str())
             .join(format!("{day}.{MAIN_EXT}"))
     }
 
@@ -521,19 +587,25 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn ensure_open(&mut self, day: &str) -> Result<(), Error> {
-        if self.connections.contains_key(day) {
+    fn ensure_open(&mut self, signal: Signal, day: &str) -> Result<(), Error> {
+        let key = (signal, day.to_owned());
+        if self.connections.contains_key(&key) {
             return Ok(());
         }
+        let schema = match signal {
+            Signal::Logs => SCHEMA,
+            Signal::Metrics => METRICS_SCHEMA,
+            Signal::Traces => unreachable!("no schema for {signal:?} yet"),
+        };
         let files = Arc::clone(&self.files);
         let _guard = lock(&files);
-        let path = self.path(day);
+        let path = self.path(signal, day);
         self.clear_stale_sidecars(&path)?;
         let conn = Connection::open(path)?;
         conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.execute_batch(SCHEMA)?;
-        self.connections.insert(day.to_owned(), conn);
+        conn.execute_batch(schema)?;
+        self.connections.insert(key, conn);
         Ok(())
     }
 
@@ -550,13 +622,13 @@ impl SqliteStore {
                 .push(record);
         }
         for day in by_day.keys() {
-            self.ensure_open(day)?;
+            self.ensure_open(Signal::Logs, day)?;
         }
 
         let mut last_resource: Option<(Arc<[KeyValue]>, Vec<u8>)> = None;
         // ponytail: commits across day files aren't atomic; a failure after the first commit makes a retry duplicate earlier days
         for (day, records) in &by_day {
-            let Some(conn) = self.connections.get_mut(day) else {
+            let Some(conn) = self.connections.get_mut(&(Signal::Logs, day.clone())) else {
                 continue;
             };
             let tx = conn.transaction()?;
@@ -601,6 +673,106 @@ impl SqliteStore {
         Ok(())
     }
 
+    fn append_metrics(&mut self, points: &[Point]) -> Result<(), Error> {
+        if self.connections.len() > MAX_CACHED_FILES {
+            self.connections.clear();
+        }
+
+        let mut by_day: BTreeMap<String, Vec<&Point>> = BTreeMap::new();
+        for point in points {
+            by_day
+                .entry(day(point.time_unix_nano))
+                .or_default()
+                .push(point);
+        }
+        for day in by_day.keys() {
+            self.ensure_open(Signal::Metrics, day)?;
+        }
+
+        let mut last_resource: Option<(Arc<[KeyValue]>, Vec<u8>)> = None;
+        // ponytail: commits across day files aren't atomic; a failure after the first commit makes a retry duplicate earlier days
+        for (day, points) in &by_day {
+            let Some(conn) = self.connections.get_mut(&(Signal::Metrics, day.clone())) else {
+                continue;
+            };
+            let tx = conn.transaction()?;
+            {
+                let mut insert_series = tx.prepare(
+                    "INSERT OR IGNORE INTO series(id, name, unit, kind, monotonic, temporality,
+                        resource_attributes, attributes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?;
+                let mut insert_point = tx.prepare(
+                    "INSERT INTO points(series, time, start_time, flags, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for point in points {
+                    let resource = match last_resource.take() {
+                        Some(cached) if Arc::ptr_eq(&cached.0, &point.resource_attributes) => {
+                            cached
+                        }
+                        _ => (
+                            Arc::clone(&point.resource_attributes),
+                            encode_sorted(&point.resource_attributes),
+                        ),
+                    };
+                    let attributes = encode_sorted(&point.attributes);
+                    let (kind, monotonic, temporality) = series_parts(&point.value);
+                    let id = series_id(point, &resource.1, &attributes);
+                    insert_series.execute(params![
+                        id,
+                        &*point.name,
+                        &*point.unit,
+                        kind,
+                        monotonic,
+                        temporality,
+                        resource.1,
+                        attributes,
+                    ])?;
+                    insert_point.execute(params![
+                        id,
+                        i64::try_from(point.time_unix_nano)?,
+                        i64::try_from(point.start_time_unix_nano)?,
+                        i64::from(point.flags),
+                        value_to_sql(&point.value),
+                    ])?;
+                    last_resource = Some(resource);
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Points with `time_unix_nano` in `range`, ascending by time.
+    pub fn scan_metrics(&self, range: Range<u64>) -> Result<Vec<Point>, Error> {
+        let _guard = lock(&self.files);
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+        let start = i64::try_from(range.start).unwrap_or(i64::MAX);
+        let last = i64::try_from(range.end - 1).unwrap_or(i64::MAX);
+        let mut out = Vec::new();
+        for day_index in range.start / NANOS_PER_DAY..=last as u64 / NANOS_PER_DAY {
+            let path = self.path(Signal::Metrics, &day_name(day_index));
+            if !path.exists() {
+                continue;
+            }
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let mut select = conn.prepare(
+                "SELECT s.name, s.unit, s.kind, s.monotonic, s.temporality, s.resource_attributes,
+                    s.attributes, p.start_time, p.time, p.flags, p.value
+                 FROM points p JOIN series s ON s.id = p.series
+                 WHERE p.time >= ?1 AND p.time <= ?2 ORDER BY p.time, p.rowid",
+            )?;
+            let mut rows = select.query(params![start, last])?;
+            while let Some(row) = rows.next()? {
+                out.push(read_point(row)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Records with `time_unix_nano` in `range`, ascending by time.
     pub fn scan(&self, range: Range<u64>) -> Result<Vec<LogRecord>, Error> {
         let _guard = lock(&self.files);
@@ -611,7 +783,7 @@ impl SqliteStore {
         let end = i64::try_from(range.end).unwrap_or(i64::MAX);
         let mut out = Vec::new();
         for day_index in range.start / NANOS_PER_DAY..=(range.end - 1) / NANOS_PER_DAY {
-            let path = self.path(&day_name(day_index));
+            let path = self.path(Signal::Logs, &day_name(day_index));
             if !path.exists() {
                 continue;
             }
@@ -665,7 +837,7 @@ impl SqliteStore {
             if cancelled() {
                 return Ok(empty);
             }
-            let path = self.path(&day_name(day_index));
+            let path = self.path(Signal::Logs, &day_name(day_index));
             if !path.exists() {
                 continue;
             }
@@ -787,6 +959,148 @@ fn encode_attributes(attributes: &[KeyValue]) -> Vec<u8> {
         values: attributes.iter().map(key_value_to_wire).collect(),
     }
     .encode_to_vec()
+}
+
+/// Sorted by key, so the order a client sent attributes in does not split a Series.
+fn encode_sorted(attributes: &[KeyValue]) -> Vec<u8> {
+    let mut sorted: Vec<&KeyValue> = attributes.iter().collect();
+    sorted.sort_by(|a, b| a.key.cmp(&b.key));
+    wire::KeyValueList {
+        values: sorted.into_iter().map(key_value_to_wire).collect(),
+    }
+    .encode_to_vec()
+}
+
+fn temporality_to_sql(temporality: Temporality) -> i64 {
+    match temporality {
+        Temporality::Unspecified => 0,
+        Temporality::Delta => 1,
+        Temporality::Cumulative => 2,
+    }
+}
+
+fn corrupt(what: &str) -> Error {
+    std::io::Error::other(format!("corrupt metrics row: {what}")).into()
+}
+
+fn temporality_from_sql(value: i64) -> Result<Temporality, Error> {
+    match value {
+        0 => Ok(Temporality::Unspecified),
+        1 => Ok(Temporality::Delta),
+        2 => Ok(Temporality::Cumulative),
+        _ => Err(corrupt("temporality")),
+    }
+}
+
+/// Kind, monotonic and temporality as stored in the series row.
+fn series_parts(value: &PointValue) -> (i64, bool, i64) {
+    match value {
+        PointValue::Gauge(_) => (KIND_GAUGE, false, 0),
+        PointValue::Sum {
+            monotonic,
+            temporality,
+            ..
+        } => (KIND_SUM, *monotonic, temporality_to_sql(*temporality)),
+        PointValue::Histogram { temporality, .. } => {
+            (KIND_HISTOGRAM, false, temporality_to_sql(*temporality))
+        }
+    }
+}
+
+/// FNV-1a 64 over length-prefixed fields. Changing it orphans every stored Series, so a test pins it.
+fn series_id(point: &Point, resource: &[u8], attributes: &[u8]) -> i64 {
+    let (kind, monotonic, temporality) = series_parts(&point.value);
+    let labels = [kind as u8, u8::from(monotonic), temporality as u8];
+    let fields: [&[u8]; 5] = [
+        point.name.as_bytes(),
+        point.unit.as_bytes(),
+        &labels,
+        resource,
+        attributes,
+    ];
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for field in fields {
+        for byte in (field.len() as u64).to_le_bytes().iter().chain(field) {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash as i64
+}
+
+fn number_to_sql(number: Number) -> rusqlite::types::Value {
+    use rusqlite::types::Value;
+    match number {
+        Number::Int(v) => Value::Integer(v),
+        Number::Double(v) if v.is_nan() => Value::Null,
+        Number::Double(v) => Value::Real(v),
+    }
+}
+
+fn value_to_sql(value: &PointValue) -> rusqlite::types::Value {
+    match value {
+        PointValue::Gauge(number) | PointValue::Sum { value: number, .. } => number_to_sql(*number),
+        PointValue::Histogram { histogram, .. } => rusqlite::types::Value::Blob(
+            wire::Histogram {
+                count: histogram.count,
+                sum: histogram.sum,
+                bucket_counts: histogram.bucket_counts.clone(),
+                explicit_bounds: histogram.explicit_bounds.clone(),
+                min: histogram.min,
+                max: histogram.max,
+            }
+            .encode_to_vec(),
+        ),
+    }
+}
+
+fn read_point(row: &rusqlite::Row<'_>) -> Result<Point, Error> {
+    use rusqlite::types::Value;
+    let kind: i64 = row.get(2)?;
+    let monotonic: bool = row.get(3)?;
+    let temporality = temporality_from_sql(row.get(4)?)?;
+    let number = |value: Value| match value {
+        Value::Integer(v) => Ok(Number::Int(v)),
+        Value::Real(v) => Ok(Number::Double(v)),
+        Value::Null => Ok(Number::Double(f64::NAN)),
+        _ => Err(corrupt("value")),
+    };
+    let value = row.get::<_, Value>(10)?;
+    let value = match kind {
+        KIND_GAUGE => PointValue::Gauge(number(value)?),
+        KIND_SUM => PointValue::Sum {
+            value: number(value)?,
+            monotonic,
+            temporality,
+        },
+        KIND_HISTOGRAM => {
+            let Value::Blob(blob) = value else {
+                return Err(corrupt("value"));
+            };
+            let histogram = wire::Histogram::decode(blob.as_slice())?;
+            PointValue::Histogram {
+                histogram: telemetry::Histogram {
+                    count: histogram.count,
+                    sum: histogram.sum,
+                    min: histogram.min,
+                    max: histogram.max,
+                    bucket_counts: histogram.bucket_counts,
+                    explicit_bounds: histogram.explicit_bounds,
+                },
+                temporality,
+            }
+        }
+        _ => return Err(corrupt("kind")),
+    };
+    Ok(Point {
+        name: row.get::<_, String>(0)?.into(),
+        unit: row.get::<_, String>(1)?.into(),
+        resource_attributes: Arc::from(decode_attributes(&row.get::<_, Vec<u8>>(5)?)?),
+        attributes: decode_attributes(&row.get::<_, Vec<u8>>(6)?)?,
+        start_time_unix_nano: u64::try_from(row.get::<_, i64>(7)?)?,
+        time_unix_nano: u64::try_from(row.get::<_, i64>(8)?)?,
+        flags: u32::try_from(row.get::<_, i64>(9)?)?,
+        value,
+    })
 }
 
 fn decode_attributes(blob: &[u8]) -> Result<Vec<KeyValue>, Error> {
@@ -1844,10 +2158,17 @@ mod tests {
         let root = temp_dir("drop_absent");
         let mut store = SqliteStore::open(&root).unwrap();
         let dropped = store
-            .drop_before(Signal::Metrics, 5 * DAY, 10 * DAY)
+            .drop_before(Signal::Traces, 5 * DAY, 10 * DAY)
             .unwrap();
         assert_eq!(dropped, Dropped::Days(0));
-        assert!(!root.join("metrics").exists());
+        assert!(!root.join("traces").exists());
+    }
+
+    #[test]
+    fn open_creates_the_metrics_directory() {
+        let root = temp_dir("open_metrics_dir");
+        SqliteStore::open(&root).unwrap();
+        assert!(root.join("metrics").is_dir());
     }
 
     #[test]
@@ -2210,5 +2531,264 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         searcher.join().unwrap();
+    }
+
+    fn metric(name: &str, time: u64, resource: &Arc<[KeyValue]>, value: PointValue) -> Point {
+        Point {
+            name: name.into(),
+            unit: "1".into(),
+            resource_attributes: Arc::clone(resource),
+            attributes: vec![kv("a", Some(AnyValue::Int(1)))],
+            start_time_unix_nano: time.saturating_sub(1),
+            time_unix_nano: time,
+            flags: 0,
+            value,
+        }
+    }
+
+    fn gauge(name: &str, time: u64, resource: &Arc<[KeyValue]>) -> Point {
+        metric(name, time, resource, PointValue::Gauge(Number::Int(3)))
+    }
+
+    fn write_points(store: &SqliteLogStore, points: Vec<Point>) {
+        block_on(telemetry::MetricStore::append(store, points)).unwrap();
+    }
+
+    fn read_points(dir: &Path, end: u64) -> Vec<Point> {
+        SqliteStore::open(dir)
+            .unwrap()
+            .scan_metrics(0..end)
+            .unwrap()
+    }
+
+    fn metrics_count(dir: &Path, day: &str, table: &str) -> i64 {
+        let path = dir.join("metrics").join(format!("{day}.sqlite"));
+        Connection::open(path)
+            .unwrap()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn round_trip(name: &str, value: PointValue) {
+        let dir = temp_dir(name);
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let point = metric("m", 10, &attrs("svc"), value);
+        write_points(&store, vec![point.clone()]);
+        assert_eq!(read_points(&dir, 100), [point]);
+    }
+
+    #[test]
+    fn gauges_round_trip() {
+        round_trip("metric_gauge_int", PointValue::Gauge(Number::Int(-7)));
+        round_trip(
+            "metric_gauge_double",
+            PointValue::Gauge(Number::Double(1.5)),
+        );
+    }
+
+    #[test]
+    fn sums_round_trip() {
+        let sum = |monotonic, temporality| PointValue::Sum {
+            value: Number::Double(2.5),
+            monotonic,
+            temporality,
+        };
+        round_trip("metric_sum_cumulative", sum(true, Temporality::Cumulative));
+        round_trip("metric_sum_delta", sum(false, Temporality::Delta));
+    }
+
+    #[test]
+    fn histograms_round_trip() {
+        let histogram = |sum, min, max| PointValue::Histogram {
+            histogram: telemetry::Histogram {
+                count: 3,
+                sum,
+                min,
+                max,
+                bucket_counts: vec![1, 2, 0],
+                explicit_bounds: vec![0.5, 1.5],
+            },
+            temporality: Temporality::Delta,
+        };
+        round_trip(
+            "metric_hist_some",
+            histogram(Some(4.5), Some(0.1), Some(2.0)),
+        );
+        round_trip("metric_hist_none", histogram(None, None, None));
+    }
+
+    #[test]
+    fn nan_gauge_round_trips() {
+        let dir = temp_dir("metric_nan");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let value = PointValue::Gauge(Number::Double(f64::NAN));
+        write_points(&store, vec![metric("m", 10, &attrs("svc"), value)]);
+        let points = read_points(&dir, 100);
+        assert!(matches!(
+            points[0].value,
+            PointValue::Gauge(Number::Double(v)) if v.is_nan()
+        ));
+    }
+
+    #[test]
+    fn same_metric_from_two_resources_is_two_series() {
+        let dir = temp_dir("metric_resources");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let points = vec![gauge("m", 10, &attrs("a")), gauge("m", 11, &attrs("b"))];
+        write_points(&store, points);
+        assert_eq!(metrics_count(&dir, "1970-01-01", "series"), 2);
+    }
+
+    #[test]
+    fn same_series_twice_is_one_series_with_two_points() {
+        let dir = temp_dir("metric_dedupe");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        write_points(&store, vec![gauge("m", 10, &resource)]);
+        write_points(&store, vec![gauge("m", 11, &resource)]);
+        assert_eq!(metrics_count(&dir, "1970-01-01", "series"), 1);
+        assert_eq!(metrics_count(&dir, "1970-01-01", "points"), 2);
+    }
+
+    #[test]
+    fn different_kind_is_a_different_series() {
+        let dir = temp_dir("metric_kind");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        let sum = PointValue::Sum {
+            value: Number::Int(3),
+            monotonic: true,
+            temporality: Temporality::Cumulative,
+        };
+        let points = vec![gauge("m", 10, &resource), metric("m", 11, &resource, sum)];
+        write_points(&store, points);
+        assert_eq!(metrics_count(&dir, "1970-01-01", "series"), 2);
+    }
+
+    #[test]
+    fn attribute_order_does_not_split_a_series() {
+        let dir = temp_dir("metric_attr_order");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        let mut first = gauge("m", 10, &resource);
+        first.attributes = vec![kv("a", None), kv("b", None)];
+        let mut second = gauge("m", 11, &resource);
+        second.attributes = vec![kv("b", None), kv("a", None)];
+        write_points(&store, vec![first, second]);
+        assert_eq!(metrics_count(&dir, "1970-01-01", "series"), 1);
+    }
+
+    #[test]
+    fn batch_across_midnight_writes_a_series_in_each_day() {
+        let dir = temp_dir("metric_midnight");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        write_points(
+            &store,
+            vec![gauge("m", DAY - 1, &resource), gauge("m", DAY, &resource)],
+        );
+        assert_eq!(metrics_count(&dir, "1970-01-01", "series"), 1);
+        assert_eq!(metrics_count(&dir, "1970-01-02", "series"), 1);
+        assert_eq!(read_points(&dir, 2 * DAY).len(), 2);
+    }
+
+    #[test]
+    fn series_id_is_pinned() {
+        let point = gauge("m", 10, &attrs("svc"));
+        let id = series_id(
+            &point,
+            &encode_sorted(&point.resource_attributes),
+            &encode_sorted(&point.attributes),
+        );
+        assert_eq!(id, -4_574_896_864_088_027_000);
+    }
+
+    #[test]
+    fn port_drops_old_metric_days_and_keeps_today() {
+        let dir = temp_dir("metric_port_drop");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        let points = vec![
+            gauge("m", 10, &resource),
+            gauge("m", 10 * DAY + 1, &resource),
+        ];
+        write_points(&store, points);
+        block_on(telemetry::PartitionStore::drop_partitions_before(
+            &store,
+            Signal::Metrics,
+            5 * DAY,
+            10 * DAY + 2,
+        ))
+        .unwrap();
+        assert_eq!(mains(&dir.join("metrics")), [10]);
+    }
+
+    #[test]
+    fn port_drops_the_oldest_metric_day() {
+        let dir = temp_dir("metric_port_oldest");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        let points = vec![
+            gauge("m", 10, &resource),
+            gauge("m", 10 * DAY + 1, &resource),
+        ];
+        write_points(&store, points);
+        let now = 10 * DAY + 2;
+        assert!(block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+        assert_eq!(mains(&dir.join("metrics")), [10]);
+    }
+
+    #[test]
+    fn dead_writer_cannot_append_metrics() {
+        let (jobs, queue) = mpsc::channel(1);
+        drop(queue);
+        let (reads, _) = mpsc::channel(1);
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
+        let points = vec![gauge("m", 1, &attrs("svc"))];
+        assert!(matches!(
+            block_on(telemetry::MetricStore::append(&store, points)),
+            Err(telemetry::Error::StorageUnavailable)
+        ));
+    }
+
+    #[test]
+    fn logs_and_metrics_on_the_same_day_do_not_collide() {
+        let dir = temp_dir("metric_and_logs");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        block_on(telemetry::LogStore::append(
+            &store,
+            vec![record(10, &resource)],
+        ))
+        .unwrap();
+        write_points(&store, vec![gauge("m", 10, &resource)]);
+        let reader = SqliteStore::open(&dir).unwrap();
+        assert_eq!(reader.scan(0..100).unwrap(), [record(10, &resource)]);
+        assert_eq!(
+            reader.scan_metrics(0..100).unwrap(),
+            [gauge("m", 10, &resource)]
+        );
+    }
+
+    #[test]
+    fn metric_scan_end_is_exclusive_up_to_i64_max() {
+        let dir = temp_dir("metric_scan_bounds");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        let resource = attrs("svc");
+        let max = i64::MAX as u64;
+        write_points(
+            &store,
+            vec![gauge("m", 10, &resource), gauge("m", max, &resource)],
+        );
+        let reader = SqliteStore::open(&dir).unwrap();
+        assert_eq!(reader.scan_metrics(0..max + 1).unwrap().len(), 2);
+        assert!(reader.scan_metrics(0..10).unwrap().is_empty());
+        assert_eq!(reader.scan_metrics(0..11).unwrap().len(), 1);
     }
 }

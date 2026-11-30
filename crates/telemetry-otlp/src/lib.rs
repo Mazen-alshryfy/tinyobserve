@@ -17,6 +17,8 @@ pub const MAX_DECODED_BYTES: usize = 8 << 20;
 pub const MAX_ITEMS: usize = 200_000;
 // About 360 bytes per record across prost and storage structs: 50k records ~ 18 MiB, x4 in flight.
 pub const MAX_RECORDS: usize = 50_000;
+// Same cap as records.
+pub const MAX_POINTS: usize = 50_000;
 // 4 requests in flight x 16 MiB = 64 MiB worst case.
 pub const MAX_EXPANDED_BYTES: usize = 16 << 20;
 const MAX_DEPTH: usize = 100;
@@ -128,6 +130,154 @@ pub struct KeyValueList {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct ExportMetricsServiceRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub resource_metrics: Vec<ResourceMetrics>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ResourceMetrics {
+    #[prost(message, optional, tag = "1")]
+    pub resource: Option<Resource>,
+    #[prost(message, repeated, tag = "2")]
+    pub scope_metrics: Vec<ScopeMetrics>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ScopeMetrics {
+    #[prost(message, optional, tag = "1")]
+    pub scope: Option<InstrumentationScope>,
+    #[prost(message, repeated, tag = "2")]
+    pub metrics: Vec<Metric>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Metric {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "3")]
+    pub unit: String,
+    #[prost(oneof = "metric::Data", tags = "5, 7, 9, 10, 11")]
+    pub data: Option<metric::Data>,
+}
+
+pub mod metric {
+    use prost::Oneof;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Data {
+        #[prost(message, tag = "5")]
+        Gauge(super::Gauge),
+        #[prost(message, tag = "7")]
+        Sum(super::Sum),
+        #[prost(message, tag = "9")]
+        Histogram(super::Histogram),
+        #[prost(message, tag = "10")]
+        ExponentialHistogram(super::SetAside),
+        #[prost(message, tag = "11")]
+        Summary(super::SetAside),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Gauge {
+    #[prost(message, repeated, tag = "1")]
+    pub data_points: Vec<NumberDataPoint>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Sum {
+    #[prost(message, repeated, tag = "1")]
+    pub data_points: Vec<NumberDataPoint>,
+    #[prost(int32, tag = "2")]
+    pub aggregation_temporality: i32,
+    #[prost(bool, tag = "3")]
+    pub is_monotonic: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Histogram {
+    #[prost(message, repeated, tag = "1")]
+    pub data_points: Vec<HistogramDataPoint>,
+    #[prost(int32, tag = "2")]
+    pub aggregation_temporality: i32,
+}
+
+// Exponential histograms and summaries are only counted, so their points decode to nothing.
+#[derive(Clone, PartialEq, Message)]
+pub struct SetAside {
+    #[prost(message, repeated, tag = "1")]
+    pub data_points: Vec<Empty>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Empty {}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct NumberDataPoint {
+    #[prost(fixed64, tag = "2")]
+    pub start_time_unix_nano: u64,
+    #[prost(fixed64, tag = "3")]
+    pub time_unix_nano: u64,
+    #[prost(oneof = "number_data_point::Value", tags = "4, 6")]
+    pub value: Option<number_data_point::Value>,
+    #[prost(message, repeated, tag = "7")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(uint32, tag = "8")]
+    pub flags: u32,
+}
+
+pub mod number_data_point {
+    use prost::Oneof;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Value {
+        #[prost(double, tag = "4")]
+        AsDouble(f64),
+        #[prost(sfixed64, tag = "6")]
+        AsInt(i64),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct HistogramDataPoint {
+    #[prost(fixed64, tag = "2")]
+    pub start_time_unix_nano: u64,
+    #[prost(fixed64, tag = "3")]
+    pub time_unix_nano: u64,
+    #[prost(fixed64, tag = "4")]
+    pub count: u64,
+    #[prost(double, optional, tag = "5")]
+    pub sum: Option<f64>,
+    #[prost(fixed64, repeated, tag = "6")]
+    pub bucket_counts: Vec<u64>,
+    #[prost(double, repeated, tag = "7")]
+    pub explicit_bounds: Vec<f64>,
+    #[prost(message, repeated, tag = "9")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(uint32, tag = "10")]
+    pub flags: u32,
+    #[prost(double, optional, tag = "11")]
+    pub min: Option<f64>,
+    #[prost(double, optional, tag = "12")]
+    pub max: Option<f64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExportMetricsServiceResponse {
+    #[prost(message, optional, tag = "1")]
+    pub partial_success: Option<ExportMetricsPartialSuccess>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ExportMetricsPartialSuccess {
+    #[prost(int64, tag = "1")]
+    pub rejected_data_points: i64,
+    #[prost(string, tag = "2")]
+    pub error_message: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct Status {
     #[prost(int32, tag = "1")]
     pub code: i32,
@@ -144,6 +294,19 @@ pub enum DecodeError {
 }
 
 pub fn decode(body: &[u8], gzip: bool) -> Result<ExportLogsServiceRequest, DecodeError> {
+    decode_with(body, gzip, Kind::Request, MAX_RECORDS)
+}
+
+pub fn decode_metrics(body: &[u8], gzip: bool) -> Result<ExportMetricsServiceRequest, DecodeError> {
+    decode_with(body, gzip, Kind::MetricsRequest, MAX_POINTS)
+}
+
+fn decode_with<T: Message + Default>(
+    body: &[u8],
+    gzip: bool,
+    root: Kind,
+    max_records: usize,
+) -> Result<T, DecodeError> {
     let inflated;
     let raw = if gzip {
         let mut buf = Vec::new();
@@ -159,8 +322,8 @@ pub fn decode(body: &[u8], gzip: bool) -> Result<ExportLogsServiceRequest, Decod
     if raw.len() > MAX_DECODED_BYTES {
         return Err(DecodeError::TooLarge);
     }
-    count_items(raw, Kind::Request, 0, &mut Counts::default())?;
-    ExportLogsServiceRequest::decode(raw).map_err(|err| DecodeError::Malformed(err.to_string()))
+    count_items(raw, root, 0, &mut Counts::new(max_records))?;
+    T::decode(raw).map_err(|err| DecodeError::Malformed(err.to_string()))
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +337,16 @@ enum Kind {
     AnyValue,
     ArrayValue,
     KeyValueList,
+    MetricsRequest,
+    ResourceMetrics,
+    ScopeMetrics,
+    Metric,
+    NumberData,
+    HistogramData,
+    SetAsideData,
+    NumberPoint,
+    HistogramPoint,
+    SetAsidePoint,
 }
 
 fn child(parent: Kind, field: u64) -> Option<Kind> {
@@ -183,6 +356,17 @@ fn child(parent: Kind, field: u64) -> Option<Kind> {
         (ResourceLogs, 1) => Resource,
         (ResourceLogs, 2) => ScopeLogs,
         (ScopeLogs, 2) => LogRecord,
+        (MetricsRequest, 1) => ResourceMetrics,
+        (ResourceMetrics, 1) => Resource,
+        (ResourceMetrics, 2) => ScopeMetrics,
+        (ScopeMetrics, 2) => Metric,
+        (Metric, 5 | 7) => NumberData,
+        (Metric, 9) => HistogramData,
+        (Metric, 10 | 11) => SetAsideData,
+        (NumberData, 1) => NumberPoint,
+        (HistogramData, 1) => HistogramPoint,
+        (SetAsideData, 1) => SetAsidePoint,
+        (NumberPoint, 7) | (HistogramPoint, 9) => KeyValue,
         (Resource, 1) | (LogRecord, 6) | (KeyValueList, 1) => KeyValue,
         (LogRecord, 5) | (KeyValue, 2) | (ArrayValue, 1) => AnyValue,
         (AnyValue, 5) => ArrayValue,
@@ -195,10 +379,20 @@ fn varint(buf: &mut &[u8]) -> Result<u64, DecodeError> {
     prost::encoding::decode_varint(buf).map_err(|err| DecodeError::Malformed(err.to_string()))
 }
 
-#[derive(Default)]
 struct Counts {
     items: usize,
     records: usize,
+    max_records: usize,
+}
+
+impl Counts {
+    fn new(max_records: usize) -> Self {
+        Self {
+            items: 0,
+            records: 0,
+            max_records,
+        }
+    }
 }
 
 // Walks the wire format without allocating, so tiny nested messages cannot make prost over-allocate.
@@ -231,8 +425,14 @@ fn count_items(
                 buf = rest;
                 if let Some(next) = child(kind, tag >> 3) {
                     counts.items += 1;
-                    counts.records += usize::from(matches!(next, Kind::LogRecord));
-                    if counts.items > MAX_ITEMS || counts.records > MAX_RECORDS {
+                    counts.records += usize::from(matches!(
+                        next,
+                        Kind::LogRecord
+                            | Kind::NumberPoint
+                            | Kind::HistogramPoint
+                            | Kind::SetAsidePoint
+                    ));
+                    if counts.items > MAX_ITEMS || counts.records > counts.max_records {
                         return Err(DecodeError::TooLarge);
                     }
                     count_items(payload, next, depth + 1, counts)?;
@@ -288,6 +488,129 @@ pub fn into_records(
         }
     }
     Ok(out)
+}
+
+fn temporality(value: i32) -> telemetry::Temporality {
+    match value {
+        1 => telemetry::Temporality::Delta,
+        2 => telemetry::Temporality::Cumulative,
+        _ => telemetry::Temporality::Unspecified,
+    }
+}
+
+fn number(value: Option<number_data_point::Value>) -> telemetry::Number {
+    match value {
+        Some(number_data_point::Value::AsInt(v)) => telemetry::Number::Int(v),
+        Some(number_data_point::Value::AsDouble(v)) => telemetry::Number::Double(v),
+        None => telemetry::Number::Double(f64::NAN),
+    }
+}
+
+/// Stored points plus the count of exponential histogram and summary points set aside.
+pub fn into_points(
+    req: ExportMetricsServiceRequest,
+) -> Result<(Vec<telemetry::Point>, u64), DecodeError> {
+    let mut out = Vec::new();
+    let mut set_aside = 0u64;
+    let mut expanded = 0usize;
+    for resource_metrics in req.resource_metrics {
+        let resource = resource_metrics.resource.unwrap_or_default();
+        let resource_len = resource.encoded_len();
+        let resource: Arc<[telemetry::KeyValue]> =
+            resource.attributes.into_iter().map(key_value).collect();
+        for metric in resource_metrics
+            .scope_metrics
+            .into_iter()
+            .flat_map(|scope| scope.metrics)
+        {
+            let stored = match &metric.data {
+                None => continue,
+                Some(
+                    metric::Data::ExponentialHistogram(points) | metric::Data::Summary(points),
+                ) => {
+                    set_aside += points.data_points.len() as u64;
+                    continue;
+                }
+                Some(metric::Data::Gauge(gauge)) => gauge.data_points.len(),
+                Some(metric::Data::Sum(sum)) => sum.data_points.len(),
+                Some(metric::Data::Histogram(histogram)) => histogram.data_points.len(),
+            };
+            let per_point = resource_len + metric.name.len() + metric.unit.len();
+            expanded = expanded.saturating_add(per_point.saturating_mul(stored));
+            if expanded > MAX_EXPANDED_BYTES {
+                return Err(DecodeError::TooLarge);
+            }
+            let name: Arc<str> = Arc::from(metric.name);
+            let unit: Arc<str> = Arc::from(metric.unit);
+            let build =
+                |attributes: Vec<KeyValue>, start_time_unix_nano, time_unix_nano, flags, value| {
+                    telemetry::Point {
+                        name: Arc::clone(&name),
+                        unit: Arc::clone(&unit),
+                        resource_attributes: Arc::clone(&resource),
+                        attributes: attributes.into_iter().map(key_value).collect(),
+                        start_time_unix_nano,
+                        time_unix_nano,
+                        flags,
+                        value,
+                    }
+                };
+            match metric.data {
+                Some(metric::Data::Gauge(gauge)) => {
+                    for point in gauge.data_points {
+                        let value = telemetry::PointValue::Gauge(number(point.value));
+                        out.push(build(
+                            point.attributes,
+                            point.start_time_unix_nano,
+                            point.time_unix_nano,
+                            point.flags,
+                            value,
+                        ));
+                    }
+                }
+                Some(metric::Data::Sum(sum)) => {
+                    for point in sum.data_points {
+                        let value = telemetry::PointValue::Sum {
+                            value: number(point.value),
+                            monotonic: sum.is_monotonic,
+                            temporality: temporality(sum.aggregation_temporality),
+                        };
+                        out.push(build(
+                            point.attributes,
+                            point.start_time_unix_nano,
+                            point.time_unix_nano,
+                            point.flags,
+                            value,
+                        ));
+                    }
+                }
+                Some(metric::Data::Histogram(histogram)) => {
+                    for point in histogram.data_points {
+                        let value = telemetry::PointValue::Histogram {
+                            histogram: telemetry::Histogram {
+                                count: point.count,
+                                sum: point.sum,
+                                min: point.min,
+                                max: point.max,
+                                bucket_counts: point.bucket_counts,
+                                explicit_bounds: point.explicit_bounds,
+                            },
+                            temporality: temporality(histogram.aggregation_temporality),
+                        };
+                        out.push(build(
+                            point.attributes,
+                            point.start_time_unix_nano,
+                            point.time_unix_nano,
+                            point.flags,
+                            value,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((out, set_aside))
 }
 
 fn any_value(value: AnyValue) -> telemetry::AnyValue {
@@ -671,5 +994,387 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn decodes_every_metric_field() {
+        let attr = [ld(0x0A, b"k"), ld(0x12, &ld(0x0A, b"v"))].concat();
+        let number = |value: Vec<u8>| {
+            [
+                vec![0x11],
+                1u64.to_le_bytes().to_vec(),
+                vec![0x19],
+                2u64.to_le_bytes().to_vec(),
+                value,
+                ld(0x3A, &attr),
+                vec![0x40, 5],
+            ]
+            .concat()
+        };
+        let as_double = [vec![0x21], 1.5f64.to_le_bytes().to_vec()].concat();
+        let as_int = [vec![0x31], (-4i64).to_le_bytes().to_vec()].concat();
+        let gauge = ld(0x0A, &number(as_double));
+        let sum = [ld(0x0A, &number(as_int)), vec![0x10, 2, 0x18, 1]].concat();
+        let histogram_point = [
+            vec![0x11],
+            1u64.to_le_bytes().to_vec(),
+            vec![0x19],
+            2u64.to_le_bytes().to_vec(),
+            vec![0x21],
+            3u64.to_le_bytes().to_vec(),
+            vec![0x29],
+            4.5f64.to_le_bytes().to_vec(),
+            ld(0x32, &[1u64.to_le_bytes(), 2u64.to_le_bytes()].concat()),
+            ld(0x3A, &0.5f64.to_le_bytes()),
+            ld(0x4A, &attr),
+            vec![0x50, 6],
+            vec![0x59],
+            0.25f64.to_le_bytes().to_vec(),
+            vec![0x61],
+            9.5f64.to_le_bytes().to_vec(),
+        ]
+        .concat();
+        let histogram = [ld(0x0A, &histogram_point), vec![0x10, 1]].concat();
+        let set_aside = ld(0x0A, &[]);
+        let metrics = [
+            [ld(0x0A, b"g"), ld(0x1A, b"u"), ld(0x2A, &gauge)].concat(),
+            [ld(0x0A, b"s"), ld(0x3A, &sum)].concat(),
+            [ld(0x0A, b"h"), ld(0x4A, &histogram)].concat(),
+            ld(0x52, &set_aside),
+            ld(0x5A, &set_aside),
+        ];
+        let scope = metrics
+            .iter()
+            .map(|m| ld(0x12, m))
+            .collect::<Vec<_>>()
+            .concat();
+        let res_attr = [ld(0x0A, b"service.name"), ld(0x12, &ld(0x0A, b"svc"))].concat();
+        let resource_metrics = [ld(0x0A, &ld(0x0A, &res_attr)), ld_long(0x12, &scope)].concat();
+        let wire = ld_long(0x0A, &resource_metrics);
+
+        let req = decode_metrics(&wire, false).unwrap();
+        let found = &req.resource_metrics[0];
+        assert_eq!(
+            found.resource.as_ref().unwrap().attributes,
+            vec![kv("service.name", Value::StringValue("svc".into()))]
+        );
+        let found = &found.scope_metrics[0].metrics;
+        let attrs = vec![kv("k", Value::StringValue("v".into()))];
+
+        assert_eq!((found[0].name.as_str(), found[0].unit.as_str()), ("g", "u"));
+        let Some(metric::Data::Gauge(gauge)) = &found[0].data else {
+            panic!("not a gauge");
+        };
+        let point = &gauge.data_points[0];
+        assert_eq!((point.start_time_unix_nano, point.time_unix_nano), (1, 2));
+        assert_eq!(point.value, Some(number_data_point::Value::AsDouble(1.5)));
+        assert_eq!((&point.attributes, point.flags), (&attrs, 5));
+
+        let Some(metric::Data::Sum(sum)) = &found[1].data else {
+            panic!("not a sum");
+        };
+        assert_eq!(
+            sum.data_points[0].value,
+            Some(number_data_point::Value::AsInt(-4))
+        );
+        assert_eq!((sum.aggregation_temporality, sum.is_monotonic), (2, true));
+
+        let Some(metric::Data::Histogram(histogram)) = &found[2].data else {
+            panic!("not a histogram");
+        };
+        assert_eq!(histogram.aggregation_temporality, 1);
+        let point = &histogram.data_points[0];
+        assert_eq!((point.start_time_unix_nano, point.time_unix_nano), (1, 2));
+        assert_eq!((point.count, point.sum), (3, Some(4.5)));
+        assert_eq!(point.bucket_counts, [1, 2]);
+        assert_eq!(point.explicit_bounds, [0.5]);
+        assert_eq!((&point.attributes, point.flags), (&attrs, 6));
+        assert_eq!((point.min, point.max), (Some(0.25), Some(9.5)));
+
+        let Some(metric::Data::ExponentialHistogram(exp)) = &found[3].data else {
+            panic!("not an exponential histogram");
+        };
+        assert_eq!(exp.data_points.len(), 1);
+        let Some(metric::Data::Summary(summary)) = &found[4].data else {
+            panic!("not a summary");
+        };
+        assert_eq!(summary.data_points.len(), 1);
+    }
+
+    fn points_wire(metrics: &[(u8, usize)]) -> Vec<u8> {
+        let scope = metrics
+            .iter()
+            .map(|(tag, count)| ld_long(0x12, &ld_long(*tag, &[0x0A, 0x00].repeat(*count))))
+            .collect::<Vec<_>>()
+            .concat();
+        ld_long(0x0A, &ld_long(0x12, &scope))
+    }
+
+    #[test]
+    fn too_many_data_points_is_too_large() {
+        let wire = points_wire(&[(0x2A, MAX_POINTS + 1)]);
+        assert!(matches!(
+            decode_metrics(&wire, false),
+            Err(DecodeError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn exactly_the_point_limit_is_accepted() {
+        let wire = points_wire(&[(0x4A, MAX_POINTS)]);
+        let req = decode_metrics(&wire, false).unwrap();
+        let metric = &req.resource_metrics[0].scope_metrics[0].metrics[0];
+        let Some(metric::Data::Histogram(histogram)) = &metric.data else {
+            panic!("not a histogram");
+        };
+        assert_eq!(histogram.data_points.len(), MAX_POINTS);
+    }
+
+    #[test]
+    fn set_aside_points_count_toward_the_limit() {
+        let wire = points_wire(&[(0x2A, 25_000), (0x52, 12_500), (0x5A, 12_501)]);
+        assert!(matches!(
+            decode_metrics(&wire, false),
+            Err(DecodeError::TooLarge)
+        ));
+        let wire = points_wire(&[(0x2A, 25_000), (0x52, 12_500), (0x5A, 12_500)]);
+        assert!(decode_metrics(&wire, false).is_ok());
+    }
+
+    #[test]
+    fn too_many_metric_point_attributes_is_too_large() {
+        let point = [0x3A, 0x00].repeat(MAX_ITEMS + 50_000);
+        let wire = ld_long(
+            0x0A,
+            &ld_long(0x12, &ld_long(0x12, &ld_long(0x2A, &ld_long(0x0A, &point)))),
+        );
+        assert!(matches!(
+            decode_metrics(&wire, false),
+            Err(DecodeError::TooLarge)
+        ));
+    }
+
+    fn number_point(time: u64, value: Option<number_data_point::Value>) -> NumberDataPoint {
+        NumberDataPoint {
+            start_time_unix_nano: 1,
+            time_unix_nano: time,
+            value,
+            attributes: vec![kv("k", Value::IntValue(1))],
+            flags: 3,
+        }
+    }
+
+    fn metric_of(name: &str, data: Option<metric::Data>) -> Metric {
+        Metric {
+            name: name.into(),
+            unit: "u".into(),
+            data,
+        }
+    }
+
+    fn resource_metrics(service: &str, metrics: Vec<Metric>) -> ResourceMetrics {
+        ResourceMetrics {
+            resource: Some(Resource {
+                attributes: vec![kv("service.name", Value::StringValue(service.into()))],
+            }),
+            scope_metrics: vec![ScopeMetrics {
+                scope: None,
+                metrics,
+            }],
+        }
+    }
+
+    fn metrics_request(resource_metrics: Vec<ResourceMetrics>) -> ExportMetricsServiceRequest {
+        ExportMetricsServiceRequest { resource_metrics }
+    }
+
+    #[test]
+    fn gauges_translate() {
+        let gauge = Gauge {
+            data_points: vec![
+                number_point(5, Some(number_data_point::Value::AsInt(7))),
+                number_point(6, Some(number_data_point::Value::AsDouble(0.5))),
+            ],
+        };
+        let req = metrics_request(vec![resource_metrics(
+            "svc",
+            vec![metric_of("g", Some(metric::Data::Gauge(gauge)))],
+        )]);
+        let (points, set_aside) = into_points(req).unwrap();
+        assert_eq!(set_aside, 0);
+        assert_eq!(&*points[0].name, "g");
+        assert_eq!(&*points[0].unit, "u");
+        assert_eq!(
+            (
+                points[0].start_time_unix_nano,
+                points[0].time_unix_nano,
+                points[0].flags
+            ),
+            (1, 5, 3)
+        );
+        assert_eq!(
+            points[0].attributes,
+            [telemetry::KeyValue {
+                key: "k".into(),
+                value: Some(telemetry::AnyValue::Int(1))
+            }]
+        );
+        assert_eq!(
+            points[0].value,
+            telemetry::PointValue::Gauge(telemetry::Number::Int(7))
+        );
+        assert_eq!(
+            points[1].value,
+            telemetry::PointValue::Gauge(telemetry::Number::Double(0.5))
+        );
+    }
+
+    #[test]
+    fn missing_number_value_is_nan() {
+        let gauge = Gauge {
+            data_points: vec![number_point(5, None)],
+        };
+        let req = metrics_request(vec![resource_metrics(
+            "svc",
+            vec![metric_of("g", Some(metric::Data::Gauge(gauge)))],
+        )]);
+        let (points, _) = into_points(req).unwrap();
+        assert!(matches!(
+            points[0].value,
+            telemetry::PointValue::Gauge(telemetry::Number::Double(v)) if v.is_nan()
+        ));
+    }
+
+    #[test]
+    fn sums_keep_monotonic_and_temporality() {
+        let sum = |monotonic, temporality| {
+            Some(metric::Data::Sum(Sum {
+                data_points: vec![number_point(5, Some(number_data_point::Value::AsInt(1)))],
+                aggregation_temporality: temporality,
+                is_monotonic: monotonic,
+            }))
+        };
+        let req = metrics_request(vec![resource_metrics(
+            "svc",
+            vec![
+                metric_of("a", sum(true, 2)),
+                metric_of("b", sum(false, 1)),
+                metric_of("c", sum(false, 0)),
+            ],
+        )]);
+        let (points, _) = into_points(req).unwrap();
+        let expected = |monotonic, temporality| telemetry::PointValue::Sum {
+            value: telemetry::Number::Int(1),
+            monotonic,
+            temporality,
+        };
+        assert_eq!(
+            points[0].value,
+            expected(true, telemetry::Temporality::Cumulative)
+        );
+        assert_eq!(
+            points[1].value,
+            expected(false, telemetry::Temporality::Delta)
+        );
+        assert_eq!(
+            points[2].value,
+            expected(false, telemetry::Temporality::Unspecified)
+        );
+    }
+
+    #[test]
+    fn histograms_translate_with_and_without_optional_fields() {
+        let point = |sum, min, max| HistogramDataPoint {
+            time_unix_nano: 5,
+            count: 3,
+            sum,
+            bucket_counts: vec![1, 2],
+            explicit_bounds: vec![0.5],
+            min,
+            max,
+            ..Default::default()
+        };
+        let histogram = Histogram {
+            data_points: vec![
+                point(Some(4.5), Some(0.25), Some(9.5)),
+                point(None, None, None),
+            ],
+            aggregation_temporality: 1,
+        };
+        let req = metrics_request(vec![resource_metrics(
+            "svc",
+            vec![metric_of("h", Some(metric::Data::Histogram(histogram)))],
+        )]);
+        let (points, _) = into_points(req).unwrap();
+        let expected = |sum, min, max| telemetry::PointValue::Histogram {
+            histogram: telemetry::Histogram {
+                count: 3,
+                sum,
+                min,
+                max,
+                bucket_counts: vec![1, 2],
+                explicit_bounds: vec![0.5],
+            },
+            temporality: telemetry::Temporality::Delta,
+        };
+        assert_eq!(points[0].value, expected(Some(4.5), Some(0.25), Some(9.5)));
+        assert_eq!(points[1].value, expected(None, None, None));
+    }
+
+    #[test]
+    fn points_of_one_resource_share_the_arc() {
+        let gauge = || {
+            Some(metric::Data::Gauge(Gauge {
+                data_points: vec![number_point(5, None), number_point(6, None)],
+            }))
+        };
+        let req = metrics_request(vec![
+            resource_metrics("a", vec![metric_of("x", gauge()), metric_of("y", gauge())]),
+            resource_metrics("b", vec![metric_of("x", gauge())]),
+        ]);
+        let (points, _) = into_points(req).unwrap();
+        assert!(Arc::ptr_eq(
+            &points[0].resource_attributes,
+            &points[3].resource_attributes
+        ));
+        assert!(!Arc::ptr_eq(
+            &points[0].resource_attributes,
+            &points[4].resource_attributes
+        ));
+        assert!(Arc::ptr_eq(&points[0].name, &points[1].name));
+        assert!(!Arc::ptr_eq(&points[0].name, &points[2].name));
+    }
+
+    #[test]
+    fn set_aside_points_are_counted_and_not_returned() {
+        let set_aside = || SetAside {
+            data_points: vec![Empty {}; 3],
+        };
+        let req = metrics_request(vec![resource_metrics(
+            "svc",
+            vec![
+                metric_of("e", Some(metric::Data::ExponentialHistogram(set_aside()))),
+                metric_of("s", Some(metric::Data::Summary(set_aside()))),
+                metric_of("none", None),
+            ],
+        )]);
+        let (points, count) = into_points(req).unwrap();
+        assert!(points.is_empty());
+        assert_eq!(count, 6);
+    }
+
+    #[test]
+    fn copying_metric_data_into_every_point_is_bounded() {
+        let gauge = Gauge {
+            data_points: vec![NumberDataPoint::default(); 100],
+        };
+        let req = metrics_request(vec![resource_metrics(
+            "svc",
+            vec![metric_of(
+                &"x".repeat(1 << 20),
+                Some(metric::Data::Gauge(gauge)),
+            )],
+        )]);
+        assert!(matches!(into_points(req), Err(DecodeError::TooLarge)));
     }
 }
