@@ -197,6 +197,20 @@ pub trait MetricStore: Send + Sync {
 pub trait TraceStore: Send + Sync {
     /// Resolves only after the spans are committed.
     fn append(&self, spans: Vec<Span>) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Traces newest first, at most `limit`, resuming strictly after `after`.
+    fn search_traces(
+        &self,
+        query: TraceQuery,
+        limit: usize,
+        after: Option<Cursor>,
+    ) -> impl Future<Output = Result<TracePage, QueryError>> + Send;
+
+    /// The trace with this id, or `None` when no span has it.
+    fn trace(
+        &self,
+        trace_id: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<Trace>, QueryError>> + Send;
 }
 
 pub trait PartitionStore: Send + Sync {
@@ -811,14 +825,173 @@ mod tests {
         assert!(matches!(result, Err(Error::TimestampOutOfRange)));
     }
 
+    type TraceCall = (TraceQuery, usize, Option<Cursor>);
+
     #[derive(Default)]
-    struct TraceFake(Mutex<Vec<Span>>);
+    struct TraceFake {
+        spans: Mutex<Vec<Span>>,
+        searches: Arc<Mutex<Vec<TraceCall>>>,
+        lookups: Arc<Mutex<Vec<Vec<u8>>>>,
+        found: Option<Trace>,
+    }
 
     impl TraceStore for TraceFake {
         fn append(&self, spans: Vec<Span>) -> impl Future<Output = Result<(), Error>> + Send {
-            self.0.lock().unwrap().extend(spans);
+            self.spans.lock().unwrap().extend(spans);
             std::future::ready(Ok(()))
         }
+
+        fn search_traces(
+            &self,
+            query: TraceQuery,
+            limit: usize,
+            after: Option<Cursor>,
+        ) -> impl Future<Output = Result<TracePage, QueryError>> + Send {
+            self.searches.lock().unwrap().push((query, limit, after));
+            std::future::ready(Ok(TracePage {
+                traces: Vec::new(),
+                next: None,
+            }))
+        }
+
+        fn trace(
+            &self,
+            trace_id: Vec<u8>,
+        ) -> impl Future<Output = Result<Option<Trace>, QueryError>> + Send {
+            self.lookups.lock().unwrap().push(trace_id);
+            std::future::ready(Ok(self.found.clone()))
+        }
+    }
+
+    fn trace_query() -> TraceQuery {
+        TraceQuery {
+            start_unix_nano: 0,
+            end_unix_nano: 1000,
+            service: None,
+            operation: None,
+            min_duration_nanos: None,
+            errors_only: false,
+        }
+    }
+
+    /// The error, or the (query, limit, cursor) the store received.
+    fn traces_search(
+        query: TraceQuery,
+        limit: Option<usize>,
+        after: Option<Cursor>,
+    ) -> Result<TraceCall, QueryError> {
+        let fake = TraceFake::default();
+        let seen = Arc::clone(&fake.searches);
+        poll_ready(Search::new(fake).traces(query, limit, after))?;
+        let call = seen.lock().unwrap().pop().unwrap();
+        Ok(call)
+    }
+
+    #[test]
+    fn trace_limit_defaults_and_clamps() {
+        let (_, limit, _) = traces_search(trace_query(), None, None).unwrap();
+        assert_eq!(limit, DEFAULT_TRACE_LIMIT);
+        let (_, limit, _) = traces_search(trace_query(), Some(MAX_TRACE_LIMIT + 1), None).unwrap();
+        assert_eq!(limit, MAX_TRACE_LIMIT);
+        let (_, limit, _) = traces_search(trace_query(), Some(5), None).unwrap();
+        assert_eq!(limit, 5);
+    }
+
+    #[test]
+    fn invalid_trace_searches_never_reach_the_store() {
+        let bad = [
+            (trace_query(), Some(0)),
+            (
+                TraceQuery {
+                    start_unix_nano: 10,
+                    end_unix_nano: 10,
+                    ..trace_query()
+                },
+                None,
+            ),
+            (
+                TraceQuery {
+                    start_unix_nano: 10,
+                    end_unix_nano: 5,
+                    ..trace_query()
+                },
+                None,
+            ),
+            (
+                TraceQuery {
+                    end_unix_nano: MAX_RANGE_NANOS + 1,
+                    ..trace_query()
+                },
+                None,
+            ),
+        ];
+        for (query, limit) in bad {
+            let fake = TraceFake::default();
+            let seen = Arc::clone(&fake.searches);
+            let result = poll_ready(Search::new(fake).traces(query, limit, None));
+            assert!(matches!(result, Err(QueryError::InvalidQuery(_))));
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn trace_end_beyond_i64_max_is_clamped_and_cursor_passes_through() {
+        let after = Cursor {
+            time_unix_nano: 7,
+            sequence: 3,
+        };
+        let (query, _, seen) = traces_search(
+            TraceQuery {
+                start_unix_nano: i64::MAX as u64 - 5,
+                end_unix_nano: u64::MAX,
+                ..trace_query()
+            },
+            None,
+            Some(after),
+        )
+        .unwrap();
+        assert_eq!(query.end_unix_nano, i64::MAX as u64 + 1);
+        assert_eq!(seen, Some(after));
+    }
+
+    #[test]
+    fn trace_lookup_validates_the_id_and_maps_none_to_not_found() {
+        let fake = TraceFake::default();
+        let lookups = Arc::clone(&fake.lookups);
+        let search = Search::new(fake);
+        let result = poll_ready(search.trace(vec![1; 15]));
+        assert!(matches!(result, Err(QueryError::InvalidQuery(_))));
+        assert!(lookups.lock().unwrap().is_empty());
+        let result = poll_ready(search.trace(vec![1; 16]));
+        assert!(matches!(
+            result,
+            Err(QueryError::NotFound("trace not found"))
+        ));
+        assert_eq!(*lookups.lock().unwrap(), [vec![1; 16]]);
+    }
+
+    #[test]
+    fn trace_lookup_returns_the_found_trace() {
+        let found = Trace {
+            summary: TraceSummary {
+                trace_id: vec![1; 16],
+                start_unix_nano: 0,
+                duration_nanos: 0,
+                span_count: 0,
+                error: false,
+                root: None,
+                incomplete: true,
+            },
+            spans: Vec::new(),
+        };
+        let fake = TraceFake {
+            found: Some(found.clone()),
+            ..TraceFake::default()
+        };
+        assert_eq!(
+            poll_ready(Search::new(fake).trace(vec![1; 16])).unwrap(),
+            found
+        );
     }
 
     fn span(start: u64, end: u64) -> Span {
@@ -859,7 +1032,7 @@ mod tests {
             };
             result
         };
-        (result, ingest.store.0.into_inner().unwrap())
+        (result, ingest.store.spans.into_inner().unwrap())
     }
 
     #[test]

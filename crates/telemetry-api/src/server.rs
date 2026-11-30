@@ -205,6 +205,7 @@ fn query_error(err: QueryError) -> Reply {
         QueryError::InvalidQuery(message) => error(StatusCode::BAD_REQUEST, message),
         QueryError::StorageUnavailable => unavailable("storage is not available"),
         QueryError::ReadFailed(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "search failed"),
+        QueryError::NotFound(message) => error(StatusCode::NOT_FOUND, message),
     }
 }
 

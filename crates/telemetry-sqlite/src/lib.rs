@@ -314,6 +314,13 @@ enum Read {
         usize,
         oneshot::Sender<Result<Vec<telemetry::MetricName>, QueryError>>,
     ),
+    Traces(
+        TraceQuery,
+        usize,
+        Option<Cursor>,
+        oneshot::Sender<Result<TracePage, QueryError>>,
+    ),
+    Trace(Vec<u8>, oneshot::Sender<Result<Option<Trace>, QueryError>>),
 }
 
 fn query_error(err: Error) -> QueryError {
@@ -360,6 +367,20 @@ impl SqliteLogStore {
                         Read::MetricNames(range, limit, reply) => {
                             let result = reader
                                 .metric_names(range, limit, || reply.is_closed())
+                                .map_err(query_error);
+                            let _ = reply.send(result);
+                        }
+                        Read::Traces(query, limit, after, reply) => {
+                            let result = reader
+                                .search_traces(&query, limit, after, DEFAULT_BUDGET, || {
+                                    reply.is_closed()
+                                })
+                                .map_err(query_error);
+                            let _ = reply.send(result);
+                        }
+                        Read::Trace(trace_id, reply) => {
+                            let result = reader
+                                .trace(&trace_id, || reply.is_closed())
                                 .map_err(query_error);
                             let _ = reply.send(result);
                         }
@@ -513,6 +534,20 @@ impl telemetry::TraceStore for SqliteLogStore {
             Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
+    }
+
+    async fn search_traces(
+        &self,
+        query: TraceQuery,
+        limit: usize,
+        after: Option<Cursor>,
+    ) -> Result<TracePage, QueryError> {
+        self.ask(|reply| Read::Traces(query, limit, after, reply))
+            .await?
+    }
+
+    async fn trace(&self, trace_id: Vec<u8>) -> Result<Option<Trace>, QueryError> {
+        self.ask(|reply| Read::Trace(trace_id, reply)).await?
     }
 }
 
@@ -4511,6 +4546,38 @@ mod tests {
         let pages = trace_pages(&store, &tquery(0, DAY), 10, WIDE);
         assert_eq!(trace_ids(&pages), [1]);
         assert_eq!(names(&traces), before);
+    }
+
+    #[test]
+    fn interrupted_statement_is_a_read_failure() {
+        let err = Error::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        ));
+        assert!(matches!(query_error(err), QueryError::ReadFailed(_)));
+    }
+
+    #[test]
+    fn traces_round_trip_through_the_reader_thread() {
+        let r = attrs("svc");
+        let dir = temp_dir("trace_reader_thread");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        write_spans(
+            &store,
+            vec![tspan(1, 1, 10, 11, 0, &r), tspan(2, 1, 20, 21, 0, &r)],
+        );
+        let page = block_on(telemetry::TraceStore::search_traces(
+            &store,
+            tquery(0, 100),
+            10,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(trace_ids(&[page]), [2, 1]);
+        let found = block_on(telemetry::TraceStore::trace(&store, vec![1; 16])).unwrap();
+        assert_eq!(found.unwrap().spans.len(), 1);
+        let missing = block_on(telemetry::TraceStore::trace(&store, vec![9; 16])).unwrap();
+        assert!(missing.is_none());
     }
 
     #[test]
