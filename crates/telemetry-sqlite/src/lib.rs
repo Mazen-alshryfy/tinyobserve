@@ -259,6 +259,54 @@ impl telemetry::PartitionStore for SqliteLogStore {
     }
 }
 
+/// Owned days up to `today`, mapped to the extensions of their owned files.
+fn owned_days(dir: &Path, today: u64) -> Result<BTreeMap<u64, Vec<&'static str>>, Error> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut days: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some((stem, ext)) = name.split_once('.') else {
+            continue;
+        };
+        let Some(ext) = std::iter::once(MAIN_EXT)
+            .chain(SIDECAR_EXTS)
+            .find(|known| *known == ext)
+        else {
+            continue;
+        };
+        let Some(index) = day_index(stem) else {
+            continue;
+        };
+        if index <= today {
+            days.entry(index).or_default().push(ext);
+        }
+    }
+    Ok(days)
+}
+
+/// Removes the main file first, then the sidecars.
+fn remove_day(dir: &Path, index: u64, owned: &[&str]) -> Result<(), Error> {
+    let stem = day_name(index);
+    let in_delete_order = std::iter::once(MAIN_EXT).chain(SIDECAR_EXTS);
+    for ext in in_delete_order.filter(|ext| owned.contains(ext)) {
+        match fs::remove_file(dir.join(format!("{stem}.{ext}"))) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
 fn lock(files: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
     files.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -307,42 +355,9 @@ impl SqliteStore {
         let files = Arc::clone(&self.files);
         let _guard = lock(&files);
         let dir = self.root.join(signal.as_str());
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Dropped::Days(0));
-            }
-            Err(err) => return Err(err.into()),
-        };
         let today = now_unix_nano / NANOS_PER_DAY;
         let cut = cutoff_unix_nano / NANOS_PER_DAY;
-
-        // Owned days up to today, mapped to the extensions of their owned files.
-        let mut days: BTreeMap<u64, Vec<&'static str>> = BTreeMap::new();
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Some((stem, ext)) = name.split_once('.') else {
-                continue;
-            };
-            let Some(ext) = std::iter::once(MAIN_EXT)
-                .chain(SIDECAR_EXTS)
-                .find(|known| *known == ext)
-            else {
-                continue;
-            };
-            let Some(index) = day_index(stem) else {
-                continue;
-            };
-            if index <= today {
-                days.entry(index).or_default().push(ext);
-            }
-        }
+        let days = owned_days(&dir, today)?;
 
         let expired: Vec<u64> = days.keys().copied().filter(|index| *index < cut).collect();
         if expired.is_empty() {
@@ -355,15 +370,7 @@ impl SqliteStore {
 
         self.connections.clear();
         for index in &expired {
-            let stem = day_name(*index);
-            let owned = &days[index];
-            let in_delete_order = std::iter::once(MAIN_EXT).chain(SIDECAR_EXTS);
-            for ext in in_delete_order.filter(|ext| owned.contains(ext)) {
-                match fs::remove_file(dir.join(format!("{stem}.{ext}"))) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    other => other?,
-                }
-            }
+            remove_day(&dir, *index, &days[index])?;
         }
         Ok(Dropped::Days(expired.len()))
     }
