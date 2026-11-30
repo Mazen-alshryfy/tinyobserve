@@ -104,7 +104,7 @@ async fn enforce_cap<S: PartitionStore, D: DiskSpace>(cap: &DiskCap<S, D>, was_f
     if full != *was_full {
         *was_full = full;
         if full {
-            eprintln!("disk above cap with only today's data left, refusing ingest");
+            eprintln!("refusing ingest until the disk is under its cap");
         } else {
             eprintln!("disk back under cap, accepting ingest");
         }
