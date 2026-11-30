@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prost::Message;
 use rusqlite::{Connection, OpenFlags, params};
@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tinyobserve_telemetry::{
     self as telemetry, Aggregator, AnyValue, Cursor, KeyValue, LogRecord, MetricKind, MetricLimits,
     MetricQuery, MetricResult, Number, Page, Point, PointValue, Query, QueryError, Signal, Span,
-    SpanEvent, SpanLink, Temporality,
+    SpanEvent, SpanLink, Temporality, Trace, TraceRoot, TraceSummary,
 };
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +47,11 @@ const MAX_WRITE_FAILURES: usize = 6;
 // Bounds how long an abandoned search can hold the reader thread, so it must stay
 // at or below the API search timeout minimum of 1s.
 const SEARCH_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
+// Interrupts a trace read statement so a large sort or aggregate cannot hold the reader
+// thread. Keep it aligned with the default API search timeout.
+const STATEMENT_DEADLINE: Duration = Duration::from_secs(10);
+/// Spans one trace lookup returns.
+const MAX_TRACE_SPANS: usize = 10_000;
 // Must stay at least the API in-flight limit, or accepted searches could be refused here.
 const READ_QUEUE_DEPTH: usize = 4;
 /// Points one metric query may read, baselines included.
@@ -236,6 +241,20 @@ const TRACES_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS spans(
     links BLOB NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS spans_trace_id ON spans(trace_id);";
+
+const SPAN_COLUMNS: &str = "trace_id, span_id, parent_span_id, trace_state, flags, name, kind,
+    start_time, end_time, status_code, status_message, scope_name, scope_version,
+    attributes, resource_attributes, events, links";
+
+// Stored bytes of one span row, as a SQL expression.
+const SPAN_SIZE: &str = "length(trace_id) + length(span_id) + length(parent_span_id)
+    + length(CAST(trace_state AS BLOB)) + length(CAST(name AS BLOB))
+    + length(CAST(status_message AS BLOB)) + length(CAST(scope_name AS BLOB))
+    + length(CAST(scope_version AS BLOB)) + length(attributes) + length(resource_attributes)
+    + length(events) + length(links)";
+
+const IS_ROOT: &str =
+    "(length(parent_span_id) = 0 OR parent_span_id = zeroblob(length(parent_span_id)))";
 
 const KIND_GAUGE: i64 = 1;
 const KIND_SUM: i64 = 2;
@@ -1015,18 +1034,88 @@ impl SqliteStore {
             }
             let path = self.path(Signal::Traces, &day_name(index));
             let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-            let mut select = conn.prepare(
-                "SELECT trace_id, span_id, parent_span_id, trace_state, flags, name, kind,
-                    start_time, end_time, status_code, status_message, scope_name, scope_version,
-                    attributes, resource_attributes, events, links
-                 FROM spans WHERE trace_id = ?1 ORDER BY start_time, rowid",
-            )?;
+            let mut select = conn.prepare(&format!(
+                "SELECT {SPAN_COLUMNS} FROM spans WHERE trace_id = ?1 ORDER BY start_time, rowid"
+            ))?;
             let mut rows = select.query(params![trace_id])?;
             while let Some(row) = rows.next()? {
                 out.push(read_span(row)?);
             }
         }
         Ok(out)
+    }
+
+    /// Read-only connections to every traces day file, ascending. `None` when cancelled.
+    // ponytail: one open file per retained day; reopen per use if retention grows past the fd limit
+    fn trace_days(&self, cancelled: &impl Fn() -> bool) -> Result<Option<Vec<Connection>>, Error> {
+        let dir = self.root.join(Signal::Traces.as_str());
+        let mut conns = Vec::new();
+        for (index, owned) in owned_days(&dir, u64::MAX)? {
+            if !owned.contains(&MAIN_EXT) {
+                continue;
+            }
+            if cancelled() {
+                return Ok(None);
+            }
+            let path = self.path(Signal::Traces, &day_name(index));
+            conns.push(open_read_only(&path, STATEMENT_DEADLINE)?);
+        }
+        Ok(Some(conns))
+    }
+
+    /// One trace with its exact summary and its earliest spans. `None` when the trace is
+    /// unknown or the read was cancelled.
+    pub fn trace(
+        &self,
+        trace_id: &[u8],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Trace>, Error> {
+        self.trace_capped(
+            trace_id,
+            MAX_TRACE_SPANS,
+            DEFAULT_BUDGET.kept_bytes,
+            cancelled,
+        )
+    }
+
+    fn trace_capped(
+        &self,
+        trace_id: &[u8],
+        max_spans: usize,
+        max_bytes: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Trace>, Error> {
+        let _guard = lock(&self.files);
+        let Some(conns) = self.trace_days(&cancelled)? else {
+            return Ok(None);
+        };
+        let Some(summary) = summarize(&conns, trace_id, &cancelled)? else {
+            return Ok(None);
+        };
+        let mut spans = Vec::new();
+        let mut bytes = 0usize;
+        'days: for conn in &conns {
+            if cancelled() {
+                return Ok(None);
+            }
+            let mut select = conn.prepare(&format!(
+                "SELECT {SPAN_COLUMNS}, {SPAN_SIZE} FROM spans
+                 WHERE trace_id = ?1 ORDER BY start_time, rowid"
+            ))?;
+            let mut rows = select.query(params![trace_id])?;
+            while let Some(row) = rows.next()? {
+                if cancelled() {
+                    return Ok(None);
+                }
+                let size = usize::try_from(row.get::<_, i64>(17)?)?;
+                if !spans.is_empty() && (spans.len() == max_spans || bytes + size > max_bytes) {
+                    break 'days;
+                }
+                bytes += size;
+                spans.push(read_span(row)?);
+            }
+        }
+        Ok(Some(Trace { summary, spans }))
     }
 
     /// Points with `time_unix_nano` in `range`, ascending by time.
@@ -1647,6 +1736,114 @@ fn read_point(row: &rusqlite::Row<'_>) -> Result<Point, Error> {
         flags: u32::try_from(row.get::<_, i64>(9)?)?,
         value,
     })
+}
+
+/// Opens a day file read-only. A statement still running at `deadline` is interrupted and
+/// fails with `rusqlite::ErrorCode::OperationInterrupted`.
+fn open_read_only(path: &Path, deadline: Duration) -> Result<Connection, Error> {
+    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(SEARCH_BUSY_TIMEOUT)?;
+    let end = Instant::now() + deadline;
+    conn.progress_handler(1000, Some(move || Instant::now() >= end))?;
+    Ok(conn)
+}
+
+/// Exact summary of a trace over every day file. `None` when it has no span or the read
+/// was cancelled. A trace is incomplete without a root, or when a span names a parent that
+/// no day file holds.
+fn summarize(
+    conns: &[Connection],
+    trace_id: &[u8],
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<TraceSummary>, Error> {
+    let (mut span_count, mut error) = (0u64, false);
+    let (mut first, mut last) = (i64::MAX, 0i64);
+    let mut root: Option<(i64, TraceRoot)> = None;
+    let mut ids = HashSet::new();
+    let mut parents = Vec::new();
+    for conn in conns {
+        if cancelled() {
+            return Ok(None);
+        }
+        let (count, min, max, failed) = conn.query_row(
+            "SELECT count(*), min(start_time), max(end_time), ifnull(max(status_code = 2), 0)
+             FROM spans WHERE trace_id = ?1",
+            params![trace_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )?;
+        let (Some(min), Some(max)) = (min, max) else {
+            continue;
+        };
+        span_count += u64::try_from(count)?;
+        first = first.min(min);
+        last = last.max(max);
+        error |= failed != 0;
+
+        if cancelled() {
+            return Ok(None);
+        }
+        let found = conn.query_row(
+            &format!(
+                "SELECT start_time, name, resource_attributes FROM spans
+                 WHERE trace_id = ?1 AND {IS_ROOT} ORDER BY start_time, rowid LIMIT 1"
+            ),
+            params![trace_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        );
+        match found {
+            Ok((start, name, resource)) if root.as_ref().is_none_or(|(best, _)| start < *best) => {
+                let service = decode_attributes(&resource)?.into_iter().find_map(|kv| {
+                    match (kv.key.as_str(), kv.value) {
+                        ("service.name", Some(AnyValue::String(service))) => Some(service),
+                        _ => None,
+                    }
+                });
+                root = Some((start, TraceRoot { service, name }));
+            }
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let mut select = conn.prepare(&format!(
+            "SELECT span_id, parent_span_id, {IS_ROOT} FROM spans WHERE trace_id = ?1"
+        ))?;
+        let mut rows = select.query(params![trace_id])?;
+        while let Some(row) = rows.next()? {
+            if cancelled() {
+                return Ok(None);
+            }
+            ids.insert(row.get::<_, Vec<u8>>(0)?);
+            if !row.get::<_, bool>(2)? {
+                parents.push(row.get::<_, Vec<u8>>(1)?);
+            }
+        }
+    }
+    if span_count == 0 {
+        return Ok(None);
+    }
+    let orphan = parents.iter().any(|parent| !ids.contains(parent));
+    Ok(Some(TraceSummary {
+        trace_id: trace_id.to_vec(),
+        start_unix_nano: u64::try_from(first)?,
+        duration_nanos: u64::try_from(last.saturating_sub(first).max(0))?,
+        span_count,
+        error,
+        incomplete: root.is_none() || orphan,
+        root: root.map(|(_, root)| root),
+    }))
 }
 
 fn read_span(row: &rusqlite::Row<'_>) -> Result<Span, Error> {
@@ -3592,6 +3789,197 @@ mod tests {
             [span(2, 11, &resource)]
         );
         assert!(reader.scan_trace(&[3; 16]).unwrap().is_empty());
+    }
+
+    /// Span `id` of trace 1; parent 0 is a root with an empty parent id.
+    fn node(id: u8, parent: u8, start: u64, end: u64, resource: &Arc<[KeyValue]>) -> Span {
+        Span {
+            span_id: vec![id; 8],
+            parent_span_id: if parent == 0 { vec![] } else { vec![parent; 8] },
+            name: format!("n{id}"),
+            end_time_unix_nano: end,
+            status_code: 0,
+            ..span(1, start, resource)
+        }
+    }
+
+    fn trace_of(name: &str, spans: Vec<Span>) -> Option<Trace> {
+        let dir = temp_dir(name);
+        write_spans(&SqliteLogStore::start(&dir).unwrap(), spans);
+        SqliteStore::open(&dir)
+            .unwrap()
+            .trace(&[1; 16], || false)
+            .unwrap()
+    }
+
+    #[test]
+    fn trace_summary_is_exact_across_midnight() {
+        let resource = attrs("svc");
+        let child = Span {
+            status_code: 2,
+            ..node(2, 1, DAY + 5, DAY + 20, &resource)
+        };
+        let trace = trace_of(
+            "trace_midnight",
+            vec![node(1, 0, DAY - 10, DAY - 5, &resource), child],
+        );
+        let trace = trace.unwrap();
+        assert_eq!(trace.spans.len(), 2);
+        assert_eq!(trace.spans[0].name, "n1");
+        assert_eq!(
+            trace.summary,
+            TraceSummary {
+                trace_id: vec![1; 16],
+                start_unix_nano: DAY - 10,
+                duration_nanos: 30,
+                span_count: 2,
+                error: true,
+                root: Some(TraceRoot {
+                    service: Some("svc".into()),
+                    name: "n1".into(),
+                }),
+                incomplete: false,
+            }
+        );
+        assert!(!trace.truncated());
+    }
+
+    #[test]
+    fn child_only_trace_has_no_root_and_is_incomplete() {
+        let trace = trace_of("trace_child_only", vec![node(2, 1, 10, 20, &attrs("svc"))]);
+        let summary = trace.unwrap().summary;
+        assert_eq!(summary.root, None);
+        assert!(summary.incomplete);
+    }
+
+    #[test]
+    fn all_zero_parent_is_a_root() {
+        let span = Span {
+            parent_span_id: vec![0; 8],
+            ..node(1, 0, 10, 20, &attrs("svc"))
+        };
+        let trace = trace_of("trace_zero_parent", vec![span]);
+        let summary = trace.unwrap().summary;
+        assert_eq!(summary.root.map(|root| root.name), Some("n1".into()));
+        assert!(!summary.incomplete);
+    }
+
+    #[test]
+    fn earliest_root_wins() {
+        let resource = attrs("svc");
+        let trace = trace_of(
+            "trace_two_roots",
+            vec![
+                node(2, 0, DAY + 1, DAY + 2, &resource),
+                node(1, 0, 5, 6, &resource),
+            ],
+        );
+        assert_eq!(
+            trace.unwrap().summary.root.map(|root| root.name),
+            Some("n1".into())
+        );
+    }
+
+    #[test]
+    fn root_without_service_name_has_no_service() {
+        let trace = trace_of(
+            "trace_no_service",
+            vec![node(1, 0, 10, 20, &Arc::from(Vec::new()))],
+        );
+        assert_eq!(trace.unwrap().summary.root.unwrap().service, None);
+    }
+
+    #[test]
+    fn root_with_a_missing_parent_is_incomplete() {
+        let resource = attrs("svc");
+        let trace = trace_of(
+            "trace_orphan",
+            vec![node(1, 0, 10, 20, &resource), node(2, 9, 11, 12, &resource)],
+        );
+        let summary = trace.unwrap().summary;
+        assert!(summary.root.is_some());
+        assert!(summary.incomplete);
+    }
+
+    #[test]
+    fn lowered_caps_truncate_but_keep_the_full_count() {
+        let resource = attrs("svc");
+        let dir = temp_dir("trace_caps");
+        let spans = (1..=3).map(|n| node(n, 0, u64::from(n), 20, &resource));
+        write_spans(&SqliteLogStore::start(&dir).unwrap(), spans.collect());
+        let reader = SqliteStore::open(&dir).unwrap();
+        for (max_spans, max_bytes) in [(2, usize::MAX), (usize::MAX, 0)] {
+            let trace = reader
+                .trace_capped(&[1; 16], max_spans, max_bytes, || false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(trace.summary.span_count, 3);
+            assert!(trace.truncated());
+            assert!(trace.incomplete());
+            assert!(!trace.summary.incomplete);
+            assert!(!trace.spans.is_empty() && trace.spans.len() < 3);
+            assert_eq!(trace.spans[0].name, "n1");
+        }
+    }
+
+    #[test]
+    fn unknown_trace_is_none() {
+        let dir = temp_dir("trace_unknown");
+        write_spans(
+            &SqliteLogStore::start(&dir).unwrap(),
+            vec![node(1, 0, 10, 20, &attrs("svc"))],
+        );
+        let reader = SqliteStore::open(&dir).unwrap();
+        assert_eq!(reader.trace(&[9; 16], || false).unwrap(), None);
+    }
+
+    #[test]
+    fn cancelled_trace_read_returns_none() {
+        let dir = temp_dir("trace_cancelled");
+        write_spans(
+            &SqliteLogStore::start(&dir).unwrap(),
+            vec![node(1, 0, 10, 20, &attrs("svc"))],
+        );
+        let reader = SqliteStore::open(&dir).unwrap();
+        assert_eq!(reader.trace(&[1; 16], || true).unwrap(), None);
+    }
+
+    #[test]
+    fn trace_read_creates_no_files() {
+        let dir = temp_dir("trace_no_files");
+        write_spans(
+            &SqliteLogStore::start(&dir).unwrap(),
+            vec![node(1, 0, 10, 20, &attrs("svc"))],
+        );
+        let traces = dir.join("traces");
+        let before = names(&traces);
+        let reader = SqliteStore::open(&dir).unwrap();
+        assert!(reader.trace(&[1; 16], || false).unwrap().is_some());
+        assert_eq!(names(&traces), before);
+    }
+
+    #[test]
+    fn statement_past_the_deadline_is_interrupted() {
+        let resource = attrs("svc");
+        let dir = temp_dir("trace_deadline");
+        let spans = (0..2000).map(|n| node(1, 0, n, n + 1, &resource));
+        write_spans(&SqliteLogStore::start(&dir).unwrap(), spans.collect());
+        let path = dir.join("traces").join(format!("{}.sqlite", day_name(0)));
+        let sql = "SELECT count(*) FROM spans WHERE name LIKE '%zzz%'";
+
+        let late = open_read_only(&path, Duration::ZERO).unwrap();
+        let err = late.query_row(sql, [], |row| row.get::<_, i64>(0));
+        assert!(matches!(
+            err,
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::OperationInterrupted
+        ));
+
+        let ok = open_read_only(&path, Duration::from_secs(60)).unwrap();
+        assert_eq!(
+            ok.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
+            0
+        );
     }
 
     #[test]
