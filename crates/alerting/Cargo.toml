@@ -1,0 +1,15 @@
+[package]
+name = "tinyobserve-alerting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tinyobserve-telemetry = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true, features = ["parse", "serde", "std"] }

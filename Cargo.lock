@@ -470,6 +470,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyobserve-alerting"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "tinyobserve-telemetry",
+ "toml",
+]
+
+[[package]]
 name = "tinyobserve-telemetry"
 version = "0.3.0"
 dependencies = [
