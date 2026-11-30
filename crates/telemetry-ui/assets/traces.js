@@ -412,10 +412,12 @@ window.routeTraces = (() => {
       const name = el("span", "sname");
       name.append(el("span", "sn", s.name));
       const svc = service(n);
-      if (svc !== undefined && (!n.parent || svc !== service(n.parent))) name.append(" ", el("span", "rsvc", String(svc)));
-      const dur = el("span", "dur", fmtDuration(span));
-      dur.append(el("span", "visually-hidden", ", starts at " + fmtDuration(begin)));
-      line.append(name, dur);
+      const shown = svc !== undefined && (!n.parent || svc !== service(n.parent)) ? String(svc) : "";
+      if (shown) name.append(" ", el("span", "rsvc", shown));
+      const dur = fmtDuration(span);
+      line.append(name, el("span", "dur", dur));
+      const parts = [s.status_code === 2 && "ERROR", n.orphan && "(parent missing)", s.name, shown, dur];
+      li.setAttribute("aria-label", `${parts.filter(Boolean).join(" ")}, starts at ${fmtDuration(begin)}`);
       const bar = el("div", s.status_code === 2 ? "wbar wbar-error" : "wbar");
       const start = fraction(begin);
       bar.style.setProperty("--start", start);
@@ -608,7 +610,8 @@ window.routeTraces = (() => {
     const root = data.root;
     const panel = el("section", "detail");
     panel.setAttribute("aria-labelledby", "span-title");
-    const tree = drawTree(buildTree(spans), t0, total, panel);
+    const built = buildTree(spans);
+    const tree = drawTree(built, t0, total, panel);
     const title = root ? root.name : "Trace without a root span";
     document.title = `Trace ${root ? root.name : data.trace_id.slice(0, 8)} · tinyobserve`;
     $("trace-title").textContent = title;
@@ -635,7 +638,7 @@ window.routeTraces = (() => {
         ),
       );
     }
-    if (data.incomplete && (!data.truncated || !root)) {
+    if (data.incomplete && (!data.truncated || !root || built.rows.some((n) => n.orphan))) {
       head.append(
         notice(
           "Part of this trace is missing",
