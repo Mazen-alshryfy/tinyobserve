@@ -177,6 +177,19 @@ pub trait LogStore: Send + Sync {
 pub trait MetricStore: Send + Sync {
     /// Resolves only after the points are committed.
     fn append(&self, points: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send;
+
+    fn aggregate(
+        &self,
+        query: MetricQuery,
+    ) -> impl Future<Output = Result<MetricResult, QueryError>> + Send;
+
+    /// Distinct metric names with a series in the range, ascending, at most `limit`.
+    fn names(
+        &self,
+        start_unix_nano: u64,
+        end_unix_nano: u64,
+        limit: usize,
+    ) -> impl Future<Output = Result<Vec<String>, QueryError>> + Send;
 }
 
 pub trait TraceStore: Send + Sync {
@@ -515,6 +528,187 @@ mod tests {
             self.0.lock().unwrap().extend(points);
             std::future::ready(Ok(()))
         }
+
+        fn aggregate(
+            &self,
+            _: MetricQuery,
+        ) -> impl Future<Output = Result<MetricResult, QueryError>> + Send {
+            std::future::ready(Err(QueryError::StorageUnavailable))
+        }
+
+        fn names(
+            &self,
+            _: u64,
+            _: u64,
+            _: usize,
+        ) -> impl Future<Output = Result<Vec<String>, QueryError>> + Send {
+            std::future::ready(Err(QueryError::StorageUnavailable))
+        }
+    }
+
+    #[derive(Default)]
+    struct MetricSearchFake {
+        queries: Arc<Mutex<Vec<MetricQuery>>>,
+        names: Arc<Mutex<Vec<(u64, u64, usize)>>>,
+        name_count: usize,
+    }
+
+    impl MetricStore for MetricSearchFake {
+        fn append(&self, _: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn aggregate(
+            &self,
+            query: MetricQuery,
+        ) -> impl Future<Output = Result<MetricResult, QueryError>> + Send {
+            self.queries.lock().unwrap().push(query);
+            std::future::ready(Ok(MetricResult {
+                timestamps_unix_nano: Vec::new(),
+                groups: Vec::new(),
+            }))
+        }
+
+        fn names(
+            &self,
+            start: u64,
+            end: u64,
+            limit: usize,
+        ) -> impl Future<Output = Result<Vec<String>, QueryError>> + Send {
+            self.names.lock().unwrap().push((start, end, limit));
+            std::future::ready(Ok((0..self.name_count).map(|i| format!("m{i}")).collect()))
+        }
+    }
+
+    fn poll_ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let Poll::Ready(result) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("future did not finish in one poll");
+        };
+        result
+    }
+
+    fn metric_query() -> MetricQuery {
+        MetricQuery {
+            name: "m".into(),
+            start_unix_nano: 0,
+            end_unix_nano: 1000,
+            step_nanos: 10,
+            attributes: Vec::new(),
+            by: Vec::new(),
+            aggregation: Aggregation::Sum,
+        }
+    }
+
+    /// The error, or the query the store received.
+    fn metrics_search(query: MetricQuery) -> Result<MetricQuery, QueryError> {
+        let fake = MetricSearchFake::default();
+        let seen = Arc::clone(&fake.queries);
+        poll_ready(Search::new(fake).metrics(query))?;
+        let query = seen.lock().unwrap().pop().unwrap();
+        Ok(query)
+    }
+
+    fn never_reaches_the_store(query: MetricQuery) {
+        let fake = MetricSearchFake::default();
+        let seen = Arc::clone(&fake.queries);
+        let result = poll_ready(Search::new(fake).metrics(query));
+        assert!(matches!(result, Err(QueryError::InvalidQuery(_))));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_metric_queries_never_reach_the_store() {
+        never_reaches_the_store(MetricQuery {
+            name: String::new(),
+            ..metric_query()
+        });
+        never_reaches_the_store(MetricQuery {
+            step_nanos: 0,
+            ..metric_query()
+        });
+        never_reaches_the_store(MetricQuery {
+            start_unix_nano: 10,
+            end_unix_nano: 10,
+            ..metric_query()
+        });
+        never_reaches_the_store(MetricQuery {
+            end_unix_nano: MAX_RANGE_NANOS + 1,
+            ..metric_query()
+        });
+        never_reaches_the_store(MetricQuery {
+            end_unix_nano: 10 * (MAX_STEPS + 1),
+            ..metric_query()
+        });
+        never_reaches_the_store(MetricQuery {
+            by: vec!["a".into(), "b".into(), "a".into()],
+            ..metric_query()
+        });
+        never_reaches_the_store(MetricQuery {
+            start_unix_nano: i64::MAX as u64 + 1,
+            end_unix_nano: u64::MAX,
+            ..metric_query()
+        });
+    }
+
+    #[test]
+    fn metric_end_beyond_i64_max_is_clamped() {
+        let seen = metrics_search(MetricQuery {
+            start_unix_nano: i64::MAX as u64 - 5,
+            end_unix_nano: u64::MAX,
+            step_nanos: 1,
+            ..metric_query()
+        })
+        .unwrap();
+        assert_eq!(seen.end_unix_nano, i64::MAX as u64 + 1);
+    }
+
+    #[test]
+    fn exactly_max_steps_is_accepted() {
+        let seen = metrics_search(MetricQuery {
+            end_unix_nano: 10 * MAX_STEPS,
+            ..metric_query()
+        })
+        .unwrap();
+        assert_eq!(seen.steps().unwrap(), MAX_STEPS);
+    }
+
+    type NameCalls = Vec<(u64, u64, usize)>;
+
+    fn names_search(
+        name_count: usize,
+        start: u64,
+        end: u64,
+    ) -> (Result<MetricNames, QueryError>, NameCalls) {
+        let fake = MetricSearchFake {
+            name_count,
+            ..MetricSearchFake::default()
+        };
+        let seen = Arc::clone(&fake.names);
+        let result = poll_ready(Search::new(fake).metric_names(start, end));
+        let calls = seen.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    #[test]
+    fn metric_names_ask_for_one_more_than_the_cap() {
+        let (result, calls) = names_search(MAX_NAMES + 1, 0, 100);
+        let names = result.unwrap();
+        assert_eq!(calls, vec![(0, 100, MAX_NAMES + 1)]);
+        assert!(names.truncated);
+        assert_eq!(names.names.len(), MAX_NAMES);
+        let (result, _) = names_search(MAX_NAMES, 0, 100);
+        assert!(!result.unwrap().truncated);
+    }
+
+    #[test]
+    fn metric_names_check_the_range() {
+        let (result, calls) = names_search(1, 5, 5);
+        assert!(result.is_err());
+        assert!(calls.is_empty());
     }
 
     fn point(time: u64, start: u64) -> Point {

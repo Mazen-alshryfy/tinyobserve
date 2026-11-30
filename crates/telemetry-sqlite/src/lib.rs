@@ -279,17 +279,35 @@ enum Job {
     DropOldest(u64, oneshot::Sender<Result<bool, String>>),
 }
 
-type ReadJob = (
-    Query,
-    usize,
-    Option<Cursor>,
-    oneshot::Sender<Result<Page, String>>,
-);
+enum Read {
+    Logs(
+        Query,
+        usize,
+        Option<Cursor>,
+        oneshot::Sender<Result<Page, String>>,
+    ),
+    Metrics(
+        MetricQuery,
+        oneshot::Sender<Result<MetricResult, QueryError>>,
+    ),
+    MetricNames(
+        Range<u64>,
+        usize,
+        oneshot::Sender<Result<Vec<String>, QueryError>>,
+    ),
+}
+
+fn query_error(err: Error) -> QueryError {
+    match err {
+        Error::Query(err) => err,
+        err => QueryError::ReadFailed(err.to_string()),
+    }
+}
 
 #[derive(Clone)]
 pub struct SqliteLogStore {
     jobs: mpsc::Sender<Job>,
-    reads: mpsc::Sender<ReadJob>,
+    reads: mpsc::Sender<Read>,
     data_dir: Arc<Path>,
 }
 
@@ -297,15 +315,36 @@ impl SqliteLogStore {
     pub fn start(data_dir: &Path) -> Result<Self, Error> {
         let mut store = SqliteStore::open(data_dir)?;
         let reader = store.reader();
-        let (reads, mut read_queue) = mpsc::channel::<ReadJob>(READ_QUEUE_DEPTH);
+        let (reads, mut read_queue) = mpsc::channel::<Read>(READ_QUEUE_DEPTH);
         thread::Builder::new()
             .name("storage-reader".into())
             .spawn(move || {
-                while let Some((query, limit, after, reply)) = read_queue.blocking_recv() {
-                    let result = reader
-                        .search(&query, limit, after, DEFAULT_BUDGET, || reply.is_closed())
-                        .map_err(|err| err.to_string());
-                    let _ = reply.send(result);
+                while let Some(read) = read_queue.blocking_recv() {
+                    match read {
+                        Read::Logs(query, limit, after, reply) => {
+                            let result = reader
+                                .search(&query, limit, after, DEFAULT_BUDGET, || reply.is_closed())
+                                .map_err(|err| err.to_string());
+                            let _ = reply.send(result);
+                        }
+                        Read::Metrics(query, reply) => {
+                            let result = reader
+                                .aggregate_metrics(
+                                    &query,
+                                    telemetry::DEFAULT_METRIC_LIMITS,
+                                    MAX_METRIC_ROWS,
+                                    || reply.is_closed(),
+                                )
+                                .map_err(query_error);
+                            let _ = reply.send(result);
+                        }
+                        Read::MetricNames(range, limit, reply) => {
+                            let result = reader
+                                .metric_names(range, limit, || reply.is_closed())
+                                .map_err(query_error);
+                            let _ = reply.send(result);
+                        }
+                    }
                 }
             })?;
         let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
@@ -401,7 +440,7 @@ impl telemetry::LogStore for SqliteLogStore {
     ) -> Result<Page, QueryError> {
         let (reply, page) = oneshot::channel();
         self.reads
-            .try_send((query, limit, after, reply))
+            .try_send(Read::Logs(query, limit, after, reply))
             .map_err(|_| QueryError::StorageUnavailable)?;
         match page.await {
             Ok(Ok(page)) => Ok(page),
@@ -422,6 +461,35 @@ impl telemetry::MetricStore for SqliteLogStore {
             Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
+    }
+
+    async fn aggregate(&self, query: MetricQuery) -> Result<MetricResult, QueryError> {
+        let (reply, result) = oneshot::channel();
+        self.reads
+            .try_send(Read::Metrics(query, reply))
+            .map_err(|_| QueryError::StorageUnavailable)?;
+        result
+            .await
+            .unwrap_or_else(|_| Err(QueryError::ReadFailed("reader stopped".into())))
+    }
+
+    async fn names(
+        &self,
+        start_unix_nano: u64,
+        end_unix_nano: u64,
+        limit: usize,
+    ) -> Result<Vec<String>, QueryError> {
+        let (reply, result) = oneshot::channel();
+        self.reads
+            .try_send(Read::MetricNames(
+                start_unix_nano..end_unix_nano,
+                limit,
+                reply,
+            ))
+            .map_err(|_| QueryError::StorageUnavailable)?;
+        result
+            .await
+            .unwrap_or_else(|_| Err(QueryError::ReadFailed("reader stopped".into())))
     }
 }
 
@@ -2137,7 +2205,9 @@ mod tests {
         let (jobs, _) = mpsc::channel(1);
         let (reads, _queue) = mpsc::channel(1);
         let (reply, _) = oneshot::channel();
-        reads.try_send((query(0, 100), 1, None, reply)).unwrap();
+        reads
+            .try_send(Read::Logs(query(0, 100), 1, None, reply))
+            .unwrap();
         let store = SqliteLogStore {
             jobs,
             reads,
@@ -3930,5 +4000,70 @@ mod tests {
         let query = metric_query(100 * SEC, 130 * SEC, 10 * SEC, telemetry::Aggregation::Last);
         let result = aggregate(&dir, &query, 100).unwrap();
         assert_eq!(first_values(&result), vec![Some(10.0), Some(4.0), None]);
+    }
+
+    #[test]
+    fn aggregate_and_names_run_through_the_reader_thread() {
+        let dir = temp_dir("port_aggregate");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        write_points(
+            &store,
+            vec![
+                gauge("m", 10, &attrs("svc")),
+                gauge("m", 11, &attrs("svc")),
+                gauge("other", 12, &attrs("svc")),
+            ],
+        );
+        let query = metric_query(0, 100, 100, telemetry::Aggregation::Sum);
+        let result = block_on(telemetry::MetricStore::aggregate(&store, query)).unwrap();
+        assert_eq!(first_values(&result), vec![Some(6.0)]);
+        let names = block_on(telemetry::MetricStore::names(&store, 0, 100, 10)).unwrap();
+        assert_eq!(names, ["m", "other"]);
+    }
+
+    #[test]
+    fn aggregate_errors_keep_their_kind() {
+        let dir = temp_dir("port_aggregate_error");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        write_points(&store, vec![gauge("m", 10, &attrs("svc"))]);
+        let query = metric_query(0, 100, 100, telemetry::Aggregation::P95);
+        let err = block_on(telemetry::MetricStore::aggregate(&store, query)).unwrap_err();
+        assert!(matches!(err, QueryError::InvalidQuery(_)));
+    }
+
+    #[test]
+    fn a_dropped_aggregate_does_not_stop_the_reader() {
+        let dir = temp_dir("port_aggregate_drop");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        write_points(&store, vec![gauge("m", 10, &attrs("svc"))]);
+        let query = metric_query(0, 100, 100, telemetry::Aggregation::Sum);
+        let mut abandoned = Box::pin(telemetry::MetricStore::aggregate(&store, query.clone()));
+        let polled = abandoned
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(polled.is_pending());
+        drop(abandoned);
+        let result = block_on(telemetry::MetricStore::aggregate(&store, query)).unwrap();
+        assert_eq!(first_values(&result), vec![Some(3.0)]);
+    }
+
+    #[test]
+    fn a_stopped_reader_is_a_read_failure() {
+        let (jobs, _) = mpsc::channel(1);
+        let (reads, queue) = mpsc::channel(1);
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new("/nonexistent")),
+        };
+        let query = metric_query(0, 100, 100, telemetry::Aggregation::Sum);
+        let pending = telemetry::MetricStore::aggregate(&store, query);
+        let mut pending = Box::pin(pending);
+        let _ = pending
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        drop(queue);
+        let err = block_on(pending).unwrap_err();
+        assert!(matches!(err, QueryError::ReadFailed(_)));
     }
 }
