@@ -11,6 +11,8 @@ pub struct Config {
     pub api: Option<tinyobserve_telemetry_api::Config>,
     #[serde(default)]
     pub telemetry: tinyobserve_telemetry::Config,
+    #[serde(default)]
+    pub alerting: tinyobserve_alerting::Config,
 }
 
 const MOVED_KEYS: [(&str, &str, &str); 4] = [
@@ -28,6 +30,13 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Self::parse_with_env(text, |name| std::env::var(name).ok())
+    }
+
+    pub fn parse_with_env(
+        text: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
         let table: toml::Table = toml::from_str(text)?;
         for (old, new, section) in MOVED_KEYS {
             if table.contains_key(old) {
@@ -37,6 +46,7 @@ impl Config {
         let config: Config = toml::from_str(text)?;
         config.ingest.validate()?;
         config.telemetry.validate()?;
+        config.alerting.validate(env)?;
         refuse_example_tokens("ingest", &config.ingest.tokens)?;
         if let Some(api) = &config.api {
             api.validate()?;
@@ -333,5 +343,61 @@ mod tests {
             message,
             "`listen` moved: set `ingest.listen` in the [ingest] section"
         );
+    }
+
+    fn with_alerting(body: &str) -> String {
+        format!("[ingest]\ntokens = [\"a\"]\n[storage]\ndata_dir = \"/d\"\n[alerting]\n{body}")
+    }
+
+    #[test]
+    fn missing_alerting_section_gives_defaults() {
+        assert_eq!(
+            config("[\"a\"]").alerting,
+            tinyobserve_alerting::Config::default()
+        );
+    }
+
+    #[test]
+    fn unknown_alerting_key_is_refused() {
+        assert!(Config::parse(&with_alerting("extra = 1")).is_err());
+    }
+
+    #[test]
+    fn unknown_connector_reference_is_refused() {
+        let text = with_alerting(
+            "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\nconnectors = [\"nope\"]\ncondition = { comparison = \">\", threshold = 1 }\nquery = { metric = \"x\", aggregation = \"avg\", step_secs = 60 }",
+        );
+        assert!(parse_err(&text).contains("alerting.monitors[0].connectors[0]"));
+    }
+
+    #[test]
+    fn missing_token_env_is_refused() {
+        let text = with_alerting(
+            "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"",
+        );
+        let message = Config::parse_with_env(&text, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("alerting.connectors[0].token_env"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn example_with_alerting_uncommented_parses() {
+        let text: String = EXAMPLE
+            .replace("replace-with-", "own-")
+            .lines()
+            .map(|line| match line.strip_prefix('#') {
+                Some(rest) if !rest.starts_with(' ') => rest,
+                _ => line,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let env = |name: &str| (name == "NTFY_TOKEN").then(|| "secret".to_string());
+        let config = Config::parse_with_env(&text, env).unwrap();
+        assert_eq!(config.alerting.monitors.len(), 1);
+        assert_eq!(config.alerting.connectors.len(), 1);
     }
 }

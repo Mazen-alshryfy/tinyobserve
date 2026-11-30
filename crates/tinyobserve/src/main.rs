@@ -61,6 +61,11 @@ fn run(config: Config) -> anyhow::Result<()> {
             enforce_cap(&cap, &mut was_full).await;
         }
     });
+    eprintln!(
+        "alerting loaded (monitors: {}, connectors: {})",
+        config.alerting.monitors.len(),
+        config.alerting.connectors.len()
+    );
     let ingest_addr = config.ingest.listen;
     let ingest_service = Ingest::new(store.clone(), gate);
     let ingest = async move {

@@ -28,6 +28,7 @@ fault-injection = ["tinyobserve-telemetry-sqlite/fault-injection"]
 [dependencies]
 anyhow = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+tinyobserve-alerting = { workspace = true }
 tinyobserve-telemetry = { workspace = true }
 tinyobserve-telemetry-api = { workspace = true }
 tinyobserve-telemetry-otlp = { workspace = true }
