@@ -1,5 +1,7 @@
 mod query;
 pub use query::*;
+mod disk;
+pub use disk::*;
 mod retention;
 pub use retention::*;
 
