@@ -18,12 +18,13 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use tinyobserve_telemetry::{
-    Error as IngestError, Ingest, LogRecord, LogStore, MetricStore, Point, Signal,
+    Error as IngestError, Ingest, LogRecord, LogStore, MetricStore, Point, Signal, Span, TraceStore,
 };
 
 use crate::config::Config;
 use crate::{
-    DecodeError, ExportMetricsPartialSuccess, ExportMetricsServiceResponse, MAX_BODY_BYTES, Status,
+    DecodeError, ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
+    ExportTracePartialSuccess, ExportTraceServiceResponse, MAX_BODY_BYTES, Status,
 };
 
 const MAX_IN_FLIGHT: usize = 4;
@@ -41,7 +42,7 @@ fn read_timeout<S>(state: &State<S>) -> Duration {
     Duration::from_secs(state.config.read_timeout_secs)
 }
 
-pub async fn serve<S: LogStore + MetricStore + 'static>(
+pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static>(
     config: Config,
     ingest: Ingest<S>,
 ) -> std::io::Result<()> {
@@ -79,11 +80,15 @@ pub async fn serve<S: LogStore + MetricStore + 'static>(
     }
 }
 
-async fn handle<S: LogStore + MetricStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+async fn handle<S: LogStore + MetricStore + TraceStore>(
+    state: &State<S>,
+    request: Request<Incoming>,
+) -> Reply {
     let received = now_nanos();
     let signal = match request.uri().path() {
         "/v1/logs" => Signal::Logs,
         "/v1/metrics" => Signal::Metrics,
+        "/v1/traces" => Signal::Traces,
         _ => return refusal(StatusCode::NOT_FOUND, 5, "unknown path"),
     };
     if request.method() != Method::POST {
@@ -143,12 +148,16 @@ async fn handle<S: LogStore + MetricStore>(state: &State<S>, request: Request<In
         Batch::Metrics(points, set_aside) => {
             metrics_reply(state.ingest.metrics(points, received).await, set_aside)
         }
+        Batch::Traces(spans, set_aside) => {
+            traces_reply(state.ingest.traces(spans, received).await, set_aside)
+        }
     }
 }
 
 enum Batch {
     Logs(Vec<LogRecord>),
     Metrics(Vec<Point>, u64),
+    Traces(Vec<Span>, u64),
 }
 
 // The raw body is dropped before conversion so it is not held next to the expanded batch.
@@ -160,12 +169,34 @@ fn decode_batch(signal: Signal, body: Bytes, gzip: bool) -> Result<Batch, Decode
             let (points, set_aside) = crate::into_points(decoded)?;
             Ok(Batch::Metrics(points, set_aside))
         }
-        _ => {
+        Signal::Traces => {
+            let decoded = crate::decode_traces(&body, gzip)?;
+            drop(body);
+            let (spans, set_aside) = crate::into_spans(decoded)?;
+            Ok(Batch::Traces(spans, set_aside))
+        }
+        Signal::Logs => {
             let decoded = crate::decode(&body, gzip)?;
             drop(body);
             Ok(Batch::Logs(crate::into_records(decoded)?))
         }
     }
+}
+
+// Only called after the commit, so the client never hears about a partial success that was lost.
+fn traces_reply(result: Result<(), IngestError>, set_aside: u64) -> Reply {
+    if result.is_err() || set_aside == 0 {
+        return ingest_reply(result);
+    }
+    let message = format!("set aside {set_aside} spans: trace or span ID is missing or invalid");
+    eprintln!("{message}");
+    let body = ExportTraceServiceResponse {
+        partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans: i64::try_from(set_aside).unwrap_or(i64::MAX),
+            error_message: message,
+        }),
+    };
+    protobuf_response(StatusCode::OK, body.encode_to_vec())
 }
 
 // Only called after the commit, so the client never hears about a partial success that was lost.
@@ -303,6 +334,31 @@ mod tests {
     #[test]
     fn a_failed_commit_never_reports_a_partial_success() {
         let reply = metrics_reply(Err(IngestError::DiskFull), 3);
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after(&reply), "10");
+    }
+
+    #[test]
+    fn set_aside_spans_are_reported_as_a_partial_success() {
+        let reply = traces_reply(Ok(()), 3);
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.headers()[CONTENT_TYPE], PROTOBUF);
+        let response = ExportTraceServiceResponse::decode(body_of(reply).as_slice()).unwrap();
+        let partial = response.partial_success.unwrap();
+        assert_eq!(partial.rejected_spans, 3);
+        assert!(!partial.error_message.is_empty());
+    }
+
+    #[test]
+    fn no_spans_set_aside_is_an_empty_ok() {
+        let reply = traces_reply(Ok(()), 0);
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(body_of(reply).is_empty());
+    }
+
+    #[test]
+    fn a_failed_span_commit_never_reports_a_partial_success() {
+        let reply = traces_reply(Err(IngestError::DiskFull), 3);
         assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(retry_after(&reply), "10");
     }

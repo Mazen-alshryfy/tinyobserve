@@ -419,8 +419,8 @@ fn get_is_method_not_allowed() {
 
 #[test]
 fn other_signal_paths_are_not_found() {
-    let server = Server::start("traces");
-    let response = exchange(server.addr, "POST", "/v1/traces", &[AUTH, PROTO], &[]);
+    let server = Server::start("other_paths");
+    let response = exchange(server.addr, "POST", "/v1/profiles", &[AUTH, PROTO], &[]);
     assert_eq!(response.status, 404);
     assert_eq!(response.status_message().code, 5);
     server.expect_ok();
@@ -795,7 +795,7 @@ fn expired_day_files_are_deleted_at_startup() {
 #[test]
 fn unknown_path_wins_over_a_missing_token() {
     let server = Server::start("path_before_token");
-    let response = exchange(server.addr, "POST", "/v1/traces", &[PROTO], &[]);
+    let response = exchange(server.addr, "POST", "/v1/profiles", &[PROTO], &[]);
     assert_eq!(response.status, 404);
     assert_eq!(response.status_message().code, 5);
     server.expect_ok();
