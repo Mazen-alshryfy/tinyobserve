@@ -61,6 +61,55 @@ pub struct LogRecord {
     pub flags: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Temporality {
+    Unspecified,
+    Delta,
+    Cumulative,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Number {
+    Int(i64),
+    Double(f64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Histogram {
+    pub count: u64,
+    pub sum: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub bucket_counts: Vec<u64>,
+    pub explicit_bounds: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PointValue {
+    Gauge(Number),
+    Sum {
+        value: Number,
+        monotonic: bool,
+        temporality: Temporality,
+    },
+    Histogram {
+        histogram: Histogram,
+        temporality: Temporality,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Point {
+    pub name: Arc<str>,
+    pub unit: Arc<str>,
+    pub resource_attributes: Arc<[KeyValue]>,
+    pub attributes: Vec<KeyValue>,
+    pub start_time_unix_nano: u64,
+    pub time_unix_nano: u64,
+    pub flags: u32,
+    pub value: PointValue,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("timestamp out of range")]
@@ -86,6 +135,11 @@ pub trait LogStore: Send + Sync {
     ) -> impl Future<Output = Result<Page, QueryError>> + Send;
 }
 
+pub trait MetricStore: Send + Sync {
+    /// Resolves only after the points are committed.
+    fn append(&self, points: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
 pub trait PartitionStore: Send + Sync {
     /// Drops every partition of `signal` entirely before `cutoff_unix_nano`; partitions at or
     /// after it are kept whole. `now_unix_nano` lets the adapter ignore future-dated partitions.
@@ -109,11 +163,39 @@ pub struct Ingest<S> {
     gate: DiskGate,
 }
 
-impl<S: LogStore> Ingest<S> {
+impl<S> Ingest<S> {
     pub fn new(store: S, gate: DiskGate) -> Self {
         Self { store, gate }
     }
+}
 
+impl<S: MetricStore> Ingest<S> {
+    pub async fn metrics(
+        &self,
+        mut points: Vec<Point>,
+        received_unix_nano: u64,
+    ) -> Result<(), Error> {
+        if points.is_empty() {
+            return Ok(());
+        }
+        for point in &mut points {
+            if point.time_unix_nano == 0 {
+                point.time_unix_nano = received_unix_nano;
+            }
+            if point.time_unix_nano > i64::MAX as u64
+                || point.start_time_unix_nano > i64::MAX as u64
+            {
+                return Err(Error::TimestampOutOfRange);
+            }
+        }
+        if self.gate.is_full() {
+            return Err(Error::DiskFull);
+        }
+        self.store.append(points).await
+    }
+}
+
+impl<S: LogStore> Ingest<S> {
     pub async fn logs(
         &self,
         mut records: Vec<LogRecord>,
@@ -352,6 +434,108 @@ mod tests {
     fn closed_gate_does_not_mask_a_bad_timestamp() {
         let records = vec![log(i64::MAX as u64 + 1, 0)];
         let (result, _) = ingest_with(DiskGate::default(), records, 9);
+        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+    }
+
+    #[derive(Default)]
+    struct MetricFake(Mutex<Vec<Point>>);
+
+    impl MetricStore for MetricFake {
+        fn append(&self, points: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send {
+            self.0.lock().unwrap().extend(points);
+            std::future::ready(Ok(()))
+        }
+    }
+
+    fn point(time: u64, start: u64) -> Point {
+        Point {
+            name: "m".into(),
+            unit: "".into(),
+            resource_attributes: Arc::from(Vec::new()),
+            attributes: Vec::new(),
+            start_time_unix_nano: start,
+            time_unix_nano: time,
+            flags: 0,
+            value: PointValue::Gauge(Number::Int(1)),
+        }
+    }
+
+    fn ingest_points(
+        gate: DiskGate,
+        points: Vec<Point>,
+        received: u64,
+    ) -> (Result<(), Error>, Vec<Point>) {
+        let ingest = Ingest::new(MetricFake::default(), gate);
+        let result = {
+            let mut future = std::pin::pin!(ingest.metrics(points, received));
+            let Poll::Ready(result) = future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("ingest did not finish in one poll");
+            };
+            result
+        };
+        (result, ingest.store.0.into_inner().unwrap())
+    }
+
+    #[test]
+    fn point_without_time_gets_the_received_time() {
+        let (result, stored) = ingest_points(DiskGate::open(), vec![point(0, 0)], 9);
+        result.unwrap();
+        assert_eq!(stored[0].time_unix_nano, 9);
+        assert_eq!(stored[0].start_time_unix_nano, 0);
+    }
+
+    #[test]
+    fn point_time_is_kept() {
+        let (result, stored) = ingest_points(DiskGate::open(), vec![point(5, 3)], 9);
+        result.unwrap();
+        assert_eq!(stored[0].time_unix_nano, 5);
+        assert_eq!(stored[0].start_time_unix_nano, 3);
+    }
+
+    #[test]
+    fn point_time_above_i64_max_is_rejected() {
+        let points = vec![point(1, 0), point(i64::MAX as u64 + 1, 0)];
+        let (result, stored) = ingest_points(DiskGate::open(), points, 9);
+        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn point_start_time_above_i64_max_is_rejected() {
+        let points = vec![point(1, 0), point(1, i64::MAX as u64 + 1)];
+        let (result, stored) = ingest_points(DiskGate::open(), points, 9);
+        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn empty_points_skip_the_store() {
+        let (result, stored) = ingest_points(DiskGate::open(), Vec::new(), 9);
+        result.unwrap();
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn closed_gate_refuses_points_without_calling_the_store() {
+        let (result, stored) = ingest_points(DiskGate::default(), vec![point(1, 0)], 9);
+        assert!(matches!(result, Err(Error::DiskFull)));
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn closed_gate_acknowledges_a_batch_with_no_storable_points_without_touching_storage() {
+        let (result, stored) = ingest_points(DiskGate::default(), Vec::new(), 9);
+        result.unwrap();
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn closed_gate_does_not_mask_a_bad_point_timestamp() {
+        let points = vec![point(i64::MAX as u64 + 1, 0)];
+        let (result, _) = ingest_points(DiskGate::default(), points, 9);
         assert!(matches!(result, Err(Error::TimestampOutOfRange)));
     }
 }
