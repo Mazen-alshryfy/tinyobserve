@@ -293,7 +293,7 @@ enum Read {
     MetricNames(
         Range<u64>,
         usize,
-        oneshot::Sender<Result<Vec<String>, QueryError>>,
+        oneshot::Sender<Result<Vec<telemetry::MetricName>, QueryError>>,
     ),
 }
 
@@ -477,7 +477,7 @@ impl telemetry::MetricStore for SqliteLogStore {
         start_unix_nano: u64,
         end_unix_nano: u64,
         limit: usize,
-    ) -> Result<Vec<String>, QueryError> {
+    ) -> Result<Vec<telemetry::MetricName>, QueryError> {
         self.ask(|reply| Read::MetricNames(start_unix_nano..end_unix_nano, limit, reply))
             .await?
     }
@@ -1194,13 +1194,13 @@ impl SqliteStore {
         Ok(aggregator.finish())
     }
 
-    /// Distinct metric names with a series in `range`, ascending, at most `limit`.
+    /// Distinct (name, kind, unit) entries with a series in `range`, ascending, at most `limit`.
     pub fn metric_names(
         &self,
         range: Range<u64>,
         limit: usize,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Vec<String>, Error> {
+    ) -> Result<Vec<telemetry::MetricName>, Error> {
         if range.start >= range.end || limit == 0 {
             return Ok(Vec::new());
         }
@@ -1214,11 +1214,24 @@ impl SqliteStore {
             let Some(conn) = self.open_metrics_day(day_index)? else {
                 continue;
             };
-            let mut select =
-                conn.prepare("SELECT DISTINCT name FROM series ORDER BY name LIMIT ?1")?;
+            let mut select = conn.prepare(
+                "SELECT DISTINCT name, kind, monotonic, unit FROM series
+                 ORDER BY name, kind, monotonic, unit LIMIT ?1",
+            )?;
             let mut rows = select.query(params![limit_sql])?;
             while let Some(row) = rows.next()? {
-                names.insert(row.get::<_, String>(0)?);
+                let kind = match (row.get::<_, i64>(1)?, row.get::<_, bool>(2)?) {
+                    (KIND_GAUGE, _) => telemetry::MetricNameKind::Gauge,
+                    (KIND_SUM, true) => telemetry::MetricNameKind::Counter,
+                    (KIND_SUM, false) => telemetry::MetricNameKind::UpDownCounter,
+                    (KIND_HISTOGRAM, _) => telemetry::MetricNameKind::Histogram,
+                    _ => return Err(corrupt("kind")),
+                };
+                names.insert(telemetry::MetricName {
+                    name: row.get(0)?,
+                    kind,
+                    unit: row.get(3)?,
+                });
                 if names.len() > limit {
                     names.pop_last();
                 }
@@ -3925,12 +3938,62 @@ mod tests {
             ],
         );
         let reader = SqliteStore::open(&dir).unwrap();
-        let names = |limit| reader.metric_names(0..3 * DAY, limit, || false).unwrap();
-        assert_eq!(names(10), ["a", "b", "c", "d"]);
-        assert_eq!(names(2), ["a", "b"]);
+        let names = |range, limit| {
+            let found = reader.metric_names(range, limit, || false).unwrap();
+            found.into_iter().map(|m| m.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(0..3 * DAY, 10), ["a", "b", "c", "d"]);
+        assert_eq!(names(0..3 * DAY, 2), ["a", "b"]);
+        assert_eq!(names(DAY..2 * DAY, 10), ["a", "c"]);
+    }
+
+    #[test]
+    fn metric_names_carry_kind_and_unit() {
+        use telemetry::MetricNameKind::{Counter, Gauge, Histogram, UpDownCounter};
+        let hist = PointValue::Histogram {
+            histogram: telemetry::Histogram {
+                count: 1,
+                sum: None,
+                min: None,
+                max: None,
+                bucket_counts: vec![1],
+                explicit_bounds: Vec::new(),
+            },
+            temporality: Temporality::Cumulative,
+        };
+        let with_unit = |mut p: Point, unit: &str| {
+            p.unit = unit.into();
+            p
+        };
+        let dir = stored(
+            "agg_names_kinds",
+            vec![
+                with_unit(sum_point("c", 10, 1, true, 0), "By"),
+                with_unit(sum_point("u", 10, 1, false, 0), "1"),
+                with_unit(gauge("g", 10, &attrs("svc")), "s"),
+                with_unit(metric("h", 10, &attrs("svc"), hist), "ms"),
+                with_unit(gauge("dup", 10, &attrs("svc")), "s"),
+                with_unit(sum_point("dup", 11, 1, true, 0), "s"),
+            ],
+        );
+        let reader = SqliteStore::open(&dir).unwrap();
+        let found: Vec<_> = reader
+            .metric_names(0..DAY, 10, || false)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.name, m.kind, m.unit))
+            .collect();
+        let entry = |name: &str, kind, unit: &str| (name.to_string(), kind, unit.to_string());
         assert_eq!(
-            reader.metric_names(DAY..2 * DAY, 10, || false).unwrap(),
-            ["a", "c"]
+            found,
+            [
+                entry("c", Counter, "By"),
+                entry("dup", Gauge, "s"),
+                entry("dup", Counter, "s"),
+                entry("g", Gauge, "s"),
+                entry("h", Histogram, "ms"),
+                entry("u", UpDownCounter, "1"),
+            ]
         );
     }
 
@@ -3997,6 +4060,7 @@ mod tests {
         let result = block_on(telemetry::MetricStore::aggregate(&store, query)).unwrap();
         assert_eq!(first_values(&result), vec![Some(6.0)]);
         let names = block_on(telemetry::MetricStore::names(&store, 0, 100, 10)).unwrap();
+        let names: Vec<_> = names.into_iter().map(|m| m.name).collect();
         assert_eq!(names, ["m", "other"]);
     }
 

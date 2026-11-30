@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tinyobserve_telemetry::{
-    AnyValue, Cursor, Error, KeyValue, LogRecord, LogStore, MetricGroup, MetricQuery, MetricResult,
-    MetricStore, Page, Point, Query, QueryError, Search,
+    AnyValue, Cursor, Error, KeyValue, LogRecord, LogStore, MetricGroup, MetricName,
+    MetricNameKind, MetricQuery, MetricResult, MetricStore, Page, Point, Query, QueryError, Search,
 };
 use tinyobserve_telemetry_api::{Assets, Config, MAX_BODY_BYTES, run};
 
@@ -86,8 +86,19 @@ impl MetricStore for Fake {
         }
     }
 
-    async fn names(&self, _: u64, _: u64, _: usize) -> Result<Vec<String>, QueryError> {
-        Ok(vec!["cpu".into(), "mem".into()])
+    async fn names(&self, _: u64, _: u64, _: usize) -> Result<Vec<MetricName>, QueryError> {
+        Ok(vec![
+            MetricName {
+                name: "cpu".into(),
+                kind: MetricNameKind::Gauge,
+                unit: "1".into(),
+            },
+            MetricName {
+                name: "mem".into(),
+                kind: MetricNameKind::Counter,
+                unit: "By".into(),
+            },
+        ])
     }
 }
 
@@ -811,7 +822,13 @@ fn metric_query_returns_the_documented_shape() {
     let names = post_to(NAMES, addr, &[AUTH, JSON], NAMES_BODY).json();
     assert_eq!(
         names,
-        serde_json::json!({"names": ["cpu", "mem"], "truncated": false})
+        serde_json::json!({
+            "metrics": [
+                {"name": "cpu", "kind": "gauge", "unit": "1"},
+                {"name": "mem", "kind": "counter", "unit": "By"}
+            ],
+            "truncated": false
+        })
     );
 }
 

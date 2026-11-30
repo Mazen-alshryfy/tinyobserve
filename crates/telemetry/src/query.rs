@@ -44,9 +44,36 @@ pub const MAX_RANGE_NANOS: u64 = 31 * 86_400_000_000_000;
 
 pub const MAX_NAMES: usize = 1000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MetricNameKind {
+    Gauge,
+    // Declared before Counter so the derived order matches the stored (kind, monotonic) order.
+    UpDownCounter,
+    Counter,
+    Histogram,
+}
+
+impl MetricNameKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gauge => "gauge",
+            Self::Counter => "counter",
+            Self::UpDownCounter => "updowncounter",
+            Self::Histogram => "histogram",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MetricName {
+    pub name: String,
+    pub kind: MetricNameKind,
+    pub unit: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricNames {
-    pub names: Vec<String>,
+    pub metrics: Vec<MetricName>,
     pub truncated: bool,
 }
 
@@ -95,10 +122,10 @@ impl<S: MetricStore> Search<S> {
 
     pub async fn metric_names(&self, start: u64, end: u64) -> Result<MetricNames, QueryError> {
         let end = checked_range(start, end)?;
-        let mut names = self.store.names(start, end, MAX_NAMES + 1).await?;
-        let truncated = names.len() > MAX_NAMES;
-        names.truncate(MAX_NAMES);
-        Ok(MetricNames { names, truncated })
+        let mut metrics = self.store.names(start, end, MAX_NAMES + 1).await?;
+        let truncated = metrics.len() > MAX_NAMES;
+        metrics.truncate(MAX_NAMES);
+        Ok(MetricNames { metrics, truncated })
     }
 }
 

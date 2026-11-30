@@ -5,10 +5,12 @@ const JSON_HEADERS = { "Content-Type": "application/json" };
 const RANGES = { "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "31d": 2678400 };
 const SEVERITIES = [[21, "FATAL"], [17, "ERROR"], [13, "WARN"], [9, "INFO"], [5, "DEBUG"], [1, "TRACE"]];
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const SESSION_ENDED = "Your session has ended. Enter the token again.";
 const NETWORK_ERROR = "Can't reach tinyobserve. Check your connection, then try again.";
 const BUSY_SENTENCES = {
   "search timed out": "The search took too long. Try a shorter time range or add a filter.",
   "too many requests in flight": "The server is busy with other searches. Try again in a moment.",
+  "query timed out": "The query took too long. Try a shorter time range, a larger step or a filter.",
   "storage is not available":
     "The log storage is not available. Check that tinyobserve is running correctly, then try again.",
 };
@@ -16,13 +18,69 @@ const BUSY_SENTENCES = {
 const $ = (id) => document.getElementById(id);
 const MAX_RANGE = 31 * 86400 * 1000;
 const ROW_CAP = 5000;
-const state = { controller: null, services: new Set(), query: null, last: null, cursor: null, count: 0, loading: false };
+const PAGE = location.pathname === "/metrics" ? "metrics" : "logs";
+const TITLES = { signin: "Sign in", logs: "Logs", metrics: "Metrics" };
+const state = { names: null, metrics: [], ran: false, controller: null, services: new Set(), query: null, last: null, cursor: null, count: 0, loading: false };
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+const STEPS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
+const AGG = {
+  avg: "Average", min: "Min", max: "Max", last: "Last value", sum: "Sum",
+  rate: "Rate per second", p50: "p50 (median)", p95: "p95", p99: "p99",
+};
+const BY_KIND = {
+  gauge: ["avg", "min", "max", "last", "sum"],
+  counter: ["rate", "last"],
+  updowncounter: ["last", "avg", "min", "max", "sum", "rate"],
+  histogram: ["p95", "p50", "p99"],
+};
+
+function autoStep(rangeSec) {
+  const least = Math.max(60, rangeSec / 200);
+  return STEPS.find((step) => step >= least) ?? STEPS[STEPS.length - 1];
+}
+
+function alignStart(start, end, step) {
+  const down = Math.floor(start / step) * step;
+  return end - down > MAX_RANGE ? Math.ceil(start / step) * step : down;
+}
+
+function aggregationsFor(kind) {
+  return Object.hasOwn(BY_KIND, kind) ? BY_KIND[kind] : Object.keys(AGG);
+}
+
+function stepLabel(seconds) {
+  const [n, unit] =
+    seconds % 86400 === 0 ? [seconds / 86400, "day"]
+    : seconds % 3600 === 0 ? [seconds / 3600, "hour"]
+    : seconds % 60 === 0 ? [seconds / 60, "minute"]
+    : [seconds, "second"];
+  return `${n} ${unit}${n === 1 ? "" : "s"}`;
+}
+
+function groupName(labels, metric) {
+  const pairs = Object.entries(labels);
+  if (!pairs.length) return metric;
+  const text = (v) => (v === null ? "(none)" : typeof v === "string" ? v : JSON.stringify(v));
+  return pairs.map(([key, value]) => `${key}=${text(value)}`).join(", ");
+}
+
+function fmt(value, unit) {
+  if (value === null) return "no value";
+  const a = Math.abs(value);
+  const [div, prefix] = a >= 1e9 ? [1e9, "G"] : a >= 1e6 ? [1e6, "M"] : a >= 1e4 ? [1e3, "k"] : [1, ""];
+  return [Number((value / div).toPrecision(3)), prefix, unit].filter((part) => part !== "").join(" ");
+}
+
+function unitLabel(unit, agg) {
+  const base = unit === "1" ? "" : unit.replace(/^\{(.*)\}$/, "$1");
+  return agg === "rate" ? (base ? base + "/s" : "per second") : base;
 }
 
 function flag(value) {
@@ -38,11 +96,13 @@ function flag(value) {
 function showView(name) {
   $("signin-view").hidden = name !== "signin";
   $("logs-view").hidden = name !== "logs";
-  document.title = (name === "signin" ? "Sign in" : "Logs") + " · tinyobserve";
+  $("metrics-view").hidden = name !== "metrics";
+  document.title = TITLES[name] + " · tinyobserve";
 }
 
 function showSignin(notice) {
   state.controller?.abort();
+  state.names?.abort();
   showView("signin");
   $("signin-notice").hidden = !notice;
   $("signin-notice").textContent = notice || "";
@@ -88,9 +148,10 @@ async function signIn(event) {
     } else {
       flag(true);
       input.value = "";
-      showView("logs");
-      $("logs-title").focus();
-      search();
+      showView(PAGE);
+      $(PAGE + "-title").focus();
+      if (PAGE === "logs") search();
+      else startMetrics();
     }
   } catch (err) {
     fail("Error: " + NETWORK_ERROR);
@@ -277,12 +338,14 @@ function syncRange() {
   }
 }
 
-function readFilters() {
-  const invalid = [];
-  const bad = (id, message) => {
-    fieldError($(id), $(id + "-error"), message);
-    invalid.push($(id));
-  };
+const nanos = (ms) => (BigInt(ms) * 1000000n).toString();
+
+const checker = (invalid) => (id, message) => {
+  fieldError($(id), $(id + "-error"), message);
+  invalid.push($(id));
+};
+
+function readCommon(bad) {
   for (const id of ["from", "to", "attributes"]) fieldError($(id), $(id + "-error"), "");
   let start;
   let end;
@@ -304,26 +367,49 @@ function readFilters() {
     $("more-filters").open = true;
     bad("attributes", `Error: Line ${parsed.error} needs the form key=value.`);
   }
+  return { start, end, attrs: parsed.attrs };
+}
+
+function readFilters() {
+  const invalid = [];
+  const { start, end, attrs } = readCommon(checker(invalid));
   if (invalid.length) {
     invalid[0].focus();
     return null;
   }
-  const nanos = (ms) => (BigInt(ms) * 1000000n).toString();
   const body = { start_unix_nano: nanos(start), end_unix_nano: nanos(end) };
   const service = $("service").value.trim();
   if (service) body.service = service;
   if ($("severity").value) body.min_severity = $("severity").value;
   if ($("text").value) body.text = $("text").value;
-  if (Object.keys(parsed.attrs).length) body.attributes = parsed.attrs;
+  if (Object.keys(attrs).length) body.attributes = attrs;
   return body;
 }
 
-function snapshot() {
-  const params = new URLSearchParams({ range: $("range").value });
-  if ($("range").value === "custom") {
-    params.set("from", $("from").value);
-    params.set("to", $("to").value);
+function rangeParams(range, from, to) {
+  const params = new URLSearchParams({ range });
+  if (range === "custom") {
+    params.set("from", from);
+    params.set("to", to);
   }
+  return params;
+}
+
+function customOk(from, to) {
+  const [start, end] = [new Date(from).getTime(), new Date(to).getTime()];
+  return start < end && end - start <= MAX_RANGE;
+}
+
+function updateNav() {
+  const params = rangeParams($("range").value, $("from").value, $("to").value);
+  for (const link of document.querySelectorAll(".pages a")) {
+    if (link.dataset.page === PAGE) link.setAttribute("aria-current", "page");
+    else link.href = (PAGE === "logs" ? "/metrics?" : "/?") + params;
+  }
+}
+
+function snapshot() {
+  const params = rangeParams($("range").value, $("from").value, $("to").value);
   for (const id of ["service", "severity", "text"]) {
     const value = id === "service" ? $(id).value.trim() : $(id).value;
     if (value) params.set(id, value);
@@ -341,8 +427,7 @@ function readUrl() {
     if ($(id).value !== value) $(id).value = fallback;
   }
   if ($("range").value === "custom") {
-    const [start, end] = [new Date($("from").value).getTime(), new Date($("to").value).getTime()];
-    if (!(start < end && end - start <= MAX_RANGE)) {
+    if (!customOk($("from").value, $("to").value)) {
       $("range").value = "1h";
       $("from").value = $("to").value = "";
     }
@@ -353,7 +438,7 @@ function readUrl() {
 }
 
 function setStatus(text) {
-  $("status").textContent = text;
+  $(PAGE === "logs" ? "status" : "metrics-status").textContent = text;
 }
 
 function showError(sentence, more) {
@@ -374,16 +459,28 @@ function showError(sentence, more) {
   $("error-heading").focus();
 }
 
-async function failure(response) {
-  let message = "";
+async function errorMessage(response) {
   try {
-    message = (await response.json()).error || "";
+    return (await response.json()).error || "";
   } catch (err) {
-    message = "";
+    return "";
   }
+}
+
+async function failure(response, noun = "search") {
+  const message = await errorMessage(response);
   if (response.status === 503 && BUSY_SENTENCES[message]) return BUSY_SENTENCES[message];
-  if (response.status === 400) return `The server refused the search: ${message}.`;
-  return "The server could not run the search. Check the tinyobserve logs, then try again.";
+  if (response.status === 400) return `The server refused the ${noun}: ${message}.`;
+  return `The server could not run the ${noun}. Check the tinyobserve logs, then try again.`;
+}
+
+function between(startNano, endNano) {
+  const start = new Date(millis(startNano));
+  const end = new Date(millis(endNano));
+  const hm = (date) => clock(date).slice(0, 5);
+  return day(start) === day(end) && day(end) === day(new Date())
+    ? `${hm(start)} and ${hm(end)} today`
+    : `${day(start)} ${hm(start)} and ${day(end)} ${hm(end)}`;
 }
 
 function render(data, body, more) {
@@ -414,22 +511,16 @@ function render(data, body, more) {
     const noun = state.count === 1 ? "log" : "logs";
     setStatus(`Showing ${state.count} ${noun}, newest first. Times are in ${TZ}.`);
   } else {
-    const start = new Date(millis(body.start_unix_nano));
-    const end = new Date(millis(body.end_unix_nano));
-    const hm = (date) => clock(date).slice(0, 5);
-    const range =
-      day(start) === day(end) && day(end) === day(new Date())
-        ? `${hm(start)} and ${hm(end)} today`
-        : `${day(start)} ${hm(start)} and ${day(end)} ${hm(end)}`;
+    const range = between(body.start_unix_nano, body.end_unix_nano);
     $("empty-text").textContent = `Nothing matches these filters between ${range}. Try a wider time range or remove a filter.`;
     $("empty-notice").hidden = false;
     setStatus("No logs found.");
   }
 }
 
-async function post(body, signal) {
+async function post(url, body, signal) {
   const send = () =>
-    fetch("/api/logs/search", {
+    fetch(url, {
       method: "POST",
       headers: JSON_HEADERS,
       credentials: "same-origin",
@@ -463,9 +554,9 @@ async function search(more = false) {
     setStatus("Searching…");
   }
   try {
-    const response = await post(body, controller.signal);
+    const response = await post("/api/logs/search", body, controller.signal);
     if (response.status === 401) {
-      showSignin(flag() ? "Your session has ended. Enter the token again." : "");
+      showSignin(flag() ? SESSION_ENDED : "");
       return;
     }
     showView("logs");
@@ -475,6 +566,7 @@ async function search(more = false) {
       state.query = body;
       state.last = [millis(body.start_unix_nano), millis(body.end_unix_nano)];
       history.replaceState(null, "", "?" + url);
+      updateNav();
     }
     render(data, body, more);
   } catch (err) {
@@ -489,22 +581,462 @@ async function search(more = false) {
   }
 }
 
+const STEP_HINT = "Use a step at least as long as the collection interval, often 1 minute.";
+const AGG_ERROR = "Error: This metric can't use this aggregation (server said: {}). Pick another one.";
+const FIELD_ERRORS = [
+  ["needs a sum metric", "agg", AGG_ERROR],
+  ["need a histogram metric", "agg", AGG_ERROR],
+  ["support only p50", "agg", AGG_ERROR],
+  ["too many steps", "step", "Error: Too many points. Pick a larger step."],
+  ["too many groups", "by", "Error: More than 100 groups. Remove a key or add an attribute filter."],
+];
+
+function hint(input, text) {
+  const note = $(input.id + "-hint");
+  note.hidden = !text;
+  note.textContent = text;
+  input.dataset.hint = text ? note.id : "";
+  if (input.hasAttribute("aria-invalid")) return;
+  if (text) input.setAttribute("aria-describedby", note.id);
+  else input.removeAttribute("aria-describedby");
+}
+
+function rangeSpan() {
+  if ($("range").value !== "custom") {
+    const end = Date.now();
+    return [end - (RANGES[$("range").value] || RANGES["1h"]) * 1000, end];
+  }
+  const [from, to] = [$("from").value, $("to").value];
+  return from && to && customOk(from, to) ? [new Date(from).getTime(), new Date(to).getTime()] : null;
+}
+
+function updateAuto() {
+  const span = rangeSpan();
+  $("step").options[0].textContent = span ? `Auto (${stepLabel(autoStep((span[1] - span[0]) / 1000))})` : "Auto";
+}
+
+function descriptor(name) {
+  const hits = state.metrics.filter((metric) => metric.name === name);
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function syncAgg(want = $("agg").value) {
+  const list = aggregationsFor(descriptor($("name").value.trim())?.kind);
+  const select = $("agg");
+  if (select.length !== list.length || list.some((value, i) => select.options[i].value !== value)) {
+    select.replaceChildren(...list.map((value) => Object.assign(el("option", "", AGG[value]), { value })));
+  }
+  select.value = list.includes(want) ? want : list[0];
+  hint($("step"), select.value === "rate" ? STEP_HINT : "");
+}
+
+function showNotice(heading, text = "") {
+  $("notice-heading").textContent = heading;
+  $("notice-text").textContent = text;
+  $("metrics-notice").hidden = !heading;
+}
+
+function onRange() {
+  updateNav();
+  if (PAGE !== "metrics") return;
+  updateAuto();
+  loadNames();
+}
+
+async function loadNames() {
+  const span = rangeSpan();
+  if (!span) return true;
+  state.names?.abort();
+  const controller = new AbortController();
+  state.names = controller;
+  state.metrics = [];
+  $("metric-names").replaceChildren();
+  let failed = false;
+  let truncated = false;
+  try {
+    const body = { start_unix_nano: nanos(span[0]), end_unix_nano: nanos(span[1]) };
+    const response = await post("/api/metrics/names", body, controller.signal);
+    if (response.status === 401) {
+      showSignin(flag() ? SESSION_ENDED : "");
+      return false;
+    }
+    failed = !response.ok;
+    if (!failed) {
+      const data = await response.json();
+      state.metrics = data.metrics;
+      truncated = data.truncated;
+    }
+  } catch (err) {
+    if (controller.signal.aborted) return false;
+    failed = true;
+  }
+  if (controller.signal.aborted) return false;
+  showView("metrics");
+  $("metric-names").replaceChildren(
+    ...[...new Set(state.metrics.map((metric) => metric.name))].map((name) => Object.assign(el("option"), { value: name })),
+  );
+  hint(
+    $("name"),
+    failed
+      ? "Suggestions are not available right now. You can still type a metric name."
+      : truncated
+        ? "Showing the first 1,000 names. Type the full name if yours is missing."
+        : "",
+  );
+  syncAgg();
+  if (!state.ran && !$("name").value.trim()) {
+    const none = !failed && !state.metrics.length;
+    showNotice(
+      "Pick a metric",
+      none
+        ? "No metrics were stored in this time range. Check that the collector sends metrics, or pick a wider range."
+        : "Choose a metric and select Show chart.",
+    );
+  }
+  return true;
+}
+
+function readQuery() {
+  const invalid = [];
+  const bad = checker(invalid);
+  for (const id of ["name", "agg", "step", "by"]) fieldError($(id), $(id + "-error"), "");
+  const { start, end, attrs } = readCommon(bad);
+  const name = $("name").value.trim();
+  if (!name) bad("name", "Error: Enter a metric name.");
+  const manual = Number($("step").value);
+  let step = manual;
+  let from;
+  if (start !== undefined) {
+    step = manual || autoStep((end - start) / 1000);
+    from = alignStart(start, end, step * 1000);
+    if (Math.ceil((end - from) / (step * 1000)) > 1000) {
+      bad("step", "Error: This step gives more than 1,000 points for this range. Pick a larger step.");
+    }
+  }
+  if (invalid.length) {
+    invalid[0].focus();
+    return null;
+  }
+  const by = $("by").value.split(",").map((key) => key.trim()).filter(Boolean);
+  const body = {
+    name,
+    start_unix_nano: nanos(from),
+    end_unix_nano: nanos(end),
+    step_nanos: nanos(step * 1000),
+    aggregation: $("agg").value,
+  };
+  if (Object.keys(attrs).length) body.attributes = attrs;
+  if (by.length) body.by = by;
+  const url = rangeParams($("range").value, $("from").value, $("to").value);
+  url.set("name", name);
+  url.set("agg", body.aggregation);
+  if (manual) url.set("step", manual);
+  if (by.length) url.set("by", by.join(","));
+  for (const line of attrLines()) url.append("attr", line);
+  state.last = [start, end];
+  const label = (id) => $(id).selectedOptions[0].textContent;
+  const when = $("range").value === "custom" ? null : label("range").toLowerCase();
+  return { body, url, name, step, by, agg: body.aggregation, aggText: label("agg"), unit: descriptor(name)?.unit ?? "", when, span: [start, end] };
+}
+
+function showPanel(sentence) {
+  clearChart();
+  $("metrics-error-text").textContent = sentence;
+  $("metrics-error").hidden = false;
+  setStatus("The chart did not load.");
+  $("metrics-error-heading").focus();
+}
+
+async function queryFailure(response) {
+  if (response.status === 400) {
+    const message = await errorMessage(response.clone());
+    const hit = FIELD_ERRORS.find(([needle]) => message.includes(needle));
+    if (hit) {
+      fieldError($(hit[1]), $(hit[1] + "-error"), hit[2].replace("{}", () => message));
+      setStatus("The chart did not load.");
+      $(hit[1]).focus();
+      return;
+    }
+  }
+  showPanel(await failure(response, "query"));
+}
+
+const LIB_ERROR = "The chart library did not load. Reload the page, then try again.";
+const DASHES = [[], [8, 4], [2, 4]];
+const DASH_STYLES = ["solid", "dashed", "dotted"];
+let view = null;
+let plot = null;
+let uplotLoad = null;
+
+function loadUplot() {
+  uplotLoad ??= new Promise((done, fail) => {
+    const script = el("script");
+    script.src = "/uplot.js";
+    script.onload = done;
+    script.onerror = () => {
+      uplotLoad = null;
+      script.remove();
+      fail(LIB_ERROR);
+    };
+    document.head.append(script);
+  });
+  return uplotLoad;
+}
+
+function clearChart() {
+  plot?.destroy();
+  plot = view = null;
+  $("chart-region").hidden = true;
+}
+
+function when(ms, partial) {
+  const date = new Date(ms);
+  return (view.multiDay ? day(date).slice(5) + " " : "") + clock(date).slice(0, 5) + (partial ? " (in progress)" : "");
+}
+
+function inProgress(i) {
+  return view.partial && i === view.xs.length - 1;
+}
+
+function show(idx) {
+  $("readout").textContent = idx === null ? "Latest values" : "At " + when(view.xs[idx] * 1000, inProgress(idx));
+  for (const group of view.groups) {
+    const value = idx === null ? group.values.findLast((v) => v !== null) ?? null : group.values[idx];
+    group.value.textContent = fmt(value, view.unit);
+  }
+}
+
+function paint(group) {
+  const on = group.slot >= 0;
+  group.sample.style.borderTop = `var(--chart-line) ${DASH_STYLES[group.slot % 3]} ${on ? `var(--color-series-${group.slot + 1})` : "transparent"}`;
+}
+
+function toggle(group, box) {
+  const used = new Set(view.groups.map((g) => g.slot));
+  if (box.checked) {
+    const free = [0, 1, 2, 3, 4, 5, 6, 7].find((slot) => !used.has(slot));
+    if (free === undefined) {
+      box.checked = false;
+      setStatus("Up to 8 lines at once. Uncheck one first.");
+      return;
+    }
+    group.slot = free;
+  } else {
+    group.slot = -1;
+  }
+  paint(group);
+  draw();
+}
+
+function item(group) {
+  const box = el("input");
+  box.type = "checkbox";
+  box.checked = group.slot >= 0;
+  box.addEventListener("change", () => toggle(group, box));
+  group.sample = el("span", "sample");
+  group.sample.setAttribute("aria-hidden", "true");
+  group.value = el("span", "gval");
+  paint(group);
+  const label = el("label");
+  label.append(box, group.sample, " ", el("span", "gname", group.name), " ", group.value);
+  const li = el("li");
+  li.append(label);
+  return li;
+}
+
+function isolated(values) {
+  const empty = (i) => values[i] === null || values[i] === undefined;
+  return values.flatMap((_, i) => (!empty(i) && empty(i - 1) && empty(i + 1) ? [i] : []));
+}
+
+function buildTable(drawn, summary) {
+  const table = el("table");
+  table.append(el("caption", "", summary));
+  const head = el("tr");
+  head.append(Object.assign(el("th", "", "Time"), { scope: "col" }));
+  for (const group of drawn) head.append(Object.assign(el("th", "", group.name), { scope: "col" }));
+  table.append(head);
+  view.xs.forEach((x, i) => {
+    const row = el("tr");
+    row.append(Object.assign(el("th", "", when(x * 1000, inProgress(i))), { scope: "row" }));
+    for (const group of drawn) row.append(el("td", group.values[i] === null ? "muted" : "", fmt(group.values[i], view.unit)));
+    table.append(row);
+  });
+  $("table-box").replaceChildren(table);
+}
+
+function draw() {
+  if (!view || !window.uPlot) return;
+  plot?.destroy();
+  const drawn = view.groups.filter((group) => group.slot >= 0).sort((a, b) => a.slot - b.slot);
+  const style = getComputedStyle(document.documentElement);
+  const token = (name) => style.getPropertyValue(name).trim();
+  const font = `${parseFloat(token("--text-small")) * parseFloat(style.fontSize)}px ${token("--font-sans")}`;
+  const axis = { stroke: token("--color-text-muted"), font, grid: { stroke: token("--color-grid"), width: 1 }, ticks: { stroke: token("--color-border"), width: 1 } };
+  const { query } = view;
+  const chart = $("chart");
+  const span = query.when ?? "between " + between(nanos(query.span[0]), nanos(query.span[1]));
+  const summary = `Chart of ${query.name}, ${query.aggText}${query.by.length ? ", by " + query.by.join(", ") : ""}, ${span}, ${drawn.length} ${drawn.length === 1 ? "line" : "lines"}.`;
+  chart.setAttribute("aria-label", summary + " Values are in the data table below.");
+  const range = (u, min, max) => {
+    if (min === null) return [0, 1];
+    const pad = (max - min) * 0.1 || 1;
+    return min >= 0 ? [0, max > 0 ? max * 1.1 : 1] : [min - pad, max + pad];
+  };
+  plot = new window.uPlot(
+    {
+      width: chart.clientWidth,
+      height: chart.clientHeight,
+      legend: { show: false },
+      cursor: { y: false, drag: { x: false, y: false }, points: { size: 6 } },
+      hooks: { setCursor: [(u) => show(u.cursor.idx ?? null)] },
+      scales: { y: { range } },
+      axes: [{ ...axis, space: 90, values: (u, splits) => splits.map((t) => when(t * 1000)) }, { ...axis, values: (u, splits) => splits.map((v) => fmt(v, "")) }],
+      series: [
+        {},
+        ...drawn.map((group) => {
+          const stroke = token(`--color-series-${group.slot + 1}`);
+          const points = { show: false, filter: () => isolated(group.values), size: 5, fill: stroke };
+          return { label: group.name, stroke, width: parseFloat(token("--chart-line")), dash: DASHES[group.slot % 3], spanGaps: false, points };
+        }),
+      ],
+    },
+    [view.xs, ...drawn.map((group) => group.values)],
+    chart,
+  );
+  for (const canvas of chart.querySelectorAll("canvas")) canvas.setAttribute("aria-hidden", "true");
+  show(null);
+  if ($("data-table").open) buildTable(drawn, summary);
+}
+
+function showResult(data, query) {
+  const lines = data.groups.length;
+  if (!lines) {
+    clearChart();
+    const range = between(nanos(query.span[0]), nanos(query.span[1]));
+    showNotice("No data", `Nothing recorded for ${query.name} between ${range}. Try a wider time range or remove a filter.`);
+    setStatus("No data found.");
+    return;
+  }
+  const xs = data.timestamps_unix_nano.map((t) => Number(t) / 1e9);
+  const groups = data.groups
+    .map((g) => ({ name: groupName(g.labels, query.name), values: g.values, max: Math.max(...g.values.filter((v) => v !== null)) }))
+    .sort((a, b) => (b.max > a.max) - (b.max < a.max));
+  groups.forEach((group, i) => (group.slot = i < 8 ? i : -1));
+  const unit = unitLabel(query.unit, query.agg);
+  view = {
+    xs,
+    groups,
+    query,
+    unit,
+    partial: xs[xs.length - 1] * 1000 + query.step * 1000 > query.span[1],
+    multiDay: query.span[1] - query.span[0] > 86400000,
+  };
+  $("legend").replaceChildren(...groups.filter((g) => g.slot >= 0).map(item));
+  $("more-legend").replaceChildren(...groups.filter((g) => g.slot < 0).map(item));
+  $("more-lines").hidden = lines <= 8;
+  $("more-lines-summary").textContent = `${lines - 8} more ${lines - 8 === 1 ? "line" : "lines"}`;
+  $("unit").textContent = unit;
+  $("unit").hidden = !unit;
+  $("chart-region").hidden = false;
+  draw();
+  const shown = lines > 8 ? `Showing 8 of ${lines} lines` : `${lines} ${lines === 1 ? "line" : "lines"}`;
+  setStatus(`${shown}, ${xs.length} ${xs.length === 1 ? "step" : "steps"} of ${stepLabel(query.step)}. Times are in ${TZ}.`);
+}
+
+async function runQuery() {
+  const query = readQuery();
+  if (!query) return;
+  state.controller?.abort();
+  const controller = new AbortController();
+  state.controller = controller;
+  state.ran = true;
+  showNotice("");
+  $("metrics-error").hidden = true;
+  $("chart-region").setAttribute("aria-busy", "true");
+  setStatus("Loading chart…");
+  try {
+    const response = await post("/api/metrics/query", query.body, controller.signal);
+    if (response.status === 401) {
+      showSignin(flag() ? SESSION_ENDED : "");
+      return;
+    }
+    if (!response.ok) return await queryFailure(response);
+    const data = await response.json();
+    if (data.groups.length) await loadUplot();
+    if (controller.signal.aborted) return;
+    history.replaceState(null, "", "?" + query.url);
+    updateNav();
+    showResult(data, query);
+  } catch (err) {
+    if (!controller.signal.aborted) showPanel(typeof err === "string" ? err : NETWORK_ERROR);
+  } finally {
+    if (state.controller === controller) $("chart-region").setAttribute("aria-busy", "false");
+  }
+}
+
+async function startMetrics() {
+  if (await loadNames()) {
+    if ($("name").value.trim()) runQuery();
+  }
+}
+
+function readMetricsUrl() {
+  const params = new URLSearchParams(location.search);
+  $("name").value = (params.get("name") || "").trim();
+  $("by").value = params.get("by") || "";
+  $("step").value = params.get("step");
+  if ($("step").value !== params.get("step")) $("step").value = "0";
+  syncAgg(params.get("agg") || undefined);
+}
+
+function moveFields() {
+  $("metrics-form").prepend($("range-field"));
+  $("show-button").before($("custom-range"), $("more-filters"));
+  $("attributes-hint").textContent =
+    "One key=value per line, for example service.name=api. Put a value in quotes to match it as text.";
+}
+
 window.matchMedia("(min-width: 48rem)").addEventListener("change", () => {
   for (const time of $("logs").querySelectorAll("time")) time.textContent = rowTime(new Date(time.dateTime));
 });
 $("tz-name").textContent = TZ;
 $("signin-form").addEventListener("submit", signIn);
 $("signout-button").addEventListener("click", signOut);
+$("metrics-signout-button").addEventListener("click", signOut);
 $("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   search();
 });
 $("range").addEventListener("change", syncRange);
+for (const id of ["range", "from", "to"]) $(id).addEventListener("change", onRange);
 $("attributes").addEventListener("input", updateSummary);
 $("retry-button").addEventListener("click", () => search());
+$("metrics-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  runQuery();
+});
+$("metrics-retry").addEventListener("click", runQuery);
+$("data-table").addEventListener("toggle", draw);
+new ResizeObserver(() => plot && $("chart").clientWidth && plot.setSize({ width: $("chart").clientWidth, height: $("chart").clientHeight })).observe($("chart"));
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+$("name").addEventListener("input", () => syncAgg());
+$("agg").addEventListener("change", () => syncAgg());
 $("load-button").addEventListener("click", () => search(true));
 $("more-retry-button").addEventListener("click", () => search(true));
-readUrl();
-syncRange();
-updateSummary();
-search();
+if (PAGE === "logs") {
+  readUrl();
+  syncRange();
+  updateSummary();
+  updateNav();
+  search();
+} else {
+  moveFields();
+  readUrl();
+  readMetricsUrl();
+  syncRange();
+  updateSummary();
+  updateNav();
+  updateAuto();
+  startMetrics();
+}

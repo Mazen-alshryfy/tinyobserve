@@ -482,7 +482,7 @@ impl Server {
         serde_json::from_slice(&response.body).unwrap()
     }
 
-    fn metric_names(&self, start: u64, end: u64) -> Vec<String> {
+    fn metric_names(&self, start: u64, end: u64) -> Vec<(String, String, String)> {
         let body = json!({
             "start_unix_nano": start.to_string(),
             "end_unix_nano": end.to_string(),
@@ -490,11 +490,15 @@ impl Server {
         let response = self.api_post("/api/metrics/names", &[READER_AUTH], &body);
         assert_eq!(response.status, 200, "{}", response.text());
         let json: Value = serde_json::from_slice(&response.body).unwrap();
-        json["names"]
+        assert_eq!(json["truncated"], false);
+        json["metrics"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|name| name.as_str().unwrap().to_owned())
+            .map(|m| {
+                let field = |key: &str| m[key].as_str().unwrap().to_owned();
+                (field("name"), field("kind"), field("unit"))
+            })
             .collect()
     }
 }
@@ -736,11 +740,53 @@ fn names_are_sorted_and_have_day_granularity() {
             gauge_of("alpha", vec![point(base + 10 * SEC)]),
         ],
     );
+    let entry = |name: &str| (name.to_owned(), "gauge".to_owned(), "1".to_owned());
     assert_eq!(
         server.metric_names(base - DAY, base + DAY),
-        ["alpha", "mid", "zeta"]
+        [entry("alpha"), entry("mid"), entry("zeta")]
     );
-    assert_eq!(server.metric_names(base, base + DAY), ["alpha", "mid"]);
+    assert_eq!(
+        server.metric_names(base, base + DAY),
+        [entry("alpha"), entry("mid")]
+    );
+}
+
+#[test]
+fn names_report_kind_and_unit() {
+    let server = Server::start("metrics_names_kinds");
+    let base = yesterday();
+    let point = vec![number(base + 10 * SEC, base, 1, Vec::new())];
+    let unit = |unit: &str, metric: Metric| Metric {
+        unit: unit.into(),
+        ..metric
+    };
+    server.ingest_metrics(
+        "svc",
+        vec![
+            unit("By", sum_of("bytes", true, point.clone())),
+            unit("{item}", sum_of("queue", false, point.clone())),
+            unit("%", gauge_of("load", point.clone())),
+            histogram_of(
+                "latency",
+                vec![histogram_point(base + 10 * SEC, base, [1, 0, 0, 0], "/")],
+            ),
+            gauge_of("both", point.clone()),
+            sum_of("both", true, point),
+        ],
+    );
+    let entry =
+        |name: &str, kind: &str, unit: &str| (name.to_owned(), kind.to_owned(), unit.to_owned());
+    assert_eq!(
+        server.metric_names(base - DAY, base + DAY),
+        [
+            entry("both", "gauge", "1"),
+            entry("both", "counter", "1"),
+            entry("bytes", "counter", "By"),
+            entry("latency", "histogram", "s"),
+            entry("load", "gauge", "%"),
+            entry("queue", "updowncounter", "{item}"),
+        ]
+    );
 }
 
 #[test]

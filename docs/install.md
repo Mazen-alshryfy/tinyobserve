@@ -290,7 +290,7 @@ curl -s -X POST http://127.0.0.1:8080/api/metrics/names \
   -d "{\"start_unix_nano\": \"$(( START * 1000000000 ))\", \"end_unix_nano\": \"$(( END * 1000000000 ))\"}"
 ```
 
-The names response is `{"names": [...], "truncated": false}`. It lists at most 1000 names in ascending order, and `truncated` is `true` when more exist. Names have day file granularity: a name is listed when a series with that name is stored in any UTC day file that overlaps the range, even if no point falls inside the range.
+The names response is `{"metrics": [{"name": "...", "kind": "...", "unit": "..."}], "truncated": false}`. `kind` is `gauge`, `counter` (monotonic sum), `updowncounter` (non-monotonic sum) or `histogram`. The response has one entry for each distinct name, kind and unit, sorted by name, then kind, then unit, so a name stored with two kinds appears twice. It lists at most 1000 entries, and `truncated` is `true` when more exist. Entries have day file granularity: an entry is listed when a matching series is stored in any UTC day file that overlaps the range, even if no point falls inside the range.
 
 #### Request fields
 
