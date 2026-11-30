@@ -606,14 +606,13 @@ impl Aggregator {
             Some(h.bucket_counts.clone())
         } else {
             state.previous_histogram.as_ref().and_then(|p| {
-                if !continues(p.start_time, start_time) {
+                let same_bounds = p.bounds == h.explicit_bounds;
+                let shrank =
+                    h.count < p.count || h.bucket_counts.iter().zip(&p.counts).any(|(a, b)| a < b);
+                if !continues(p.start_time, start_time) || (same_bounds && shrank) {
                     Some(h.bucket_counts.clone())
-                } else if p.bounds != h.explicit_bounds {
+                } else if !same_bounds {
                     None
-                } else if h.count < p.count
-                    || h.bucket_counts.iter().zip(&p.counts).any(|(a, b)| a < b)
-                {
-                    Some(h.bucket_counts.clone())
                 } else {
                     Some(
                         h.bucket_counts

@@ -413,6 +413,17 @@ impl SqliteLogStore {
         self.jobs.closed().await
     }
 
+    /// Queues one read for the reader thread and waits for its reply.
+    async fn ask<T>(&self, read: impl FnOnce(oneshot::Sender<T>) -> Read) -> Result<T, QueryError> {
+        let (reply, answer) = oneshot::channel();
+        self.reads
+            .try_send(read(reply))
+            .map_err(|_| QueryError::StorageUnavailable)?;
+        answer
+            .await
+            .map_err(|_| QueryError::ReadFailed("reader stopped".into()))
+    }
+
     /// Resolves once the reader thread is gone.
     pub async fn reader_stopped(&self) {
         self.reads.closed().await
@@ -438,15 +449,9 @@ impl telemetry::LogStore for SqliteLogStore {
         limit: usize,
         after: Option<Cursor>,
     ) -> Result<Page, QueryError> {
-        let (reply, page) = oneshot::channel();
-        self.reads
-            .try_send(Read::Logs(query, limit, after, reply))
-            .map_err(|_| QueryError::StorageUnavailable)?;
-        match page.await {
-            Ok(Ok(page)) => Ok(page),
-            Ok(Err(message)) => Err(QueryError::ReadFailed(message)),
-            Err(_) => Err(QueryError::ReadFailed("reader stopped".into())),
-        }
+        self.ask(|reply| Read::Logs(query, limit, after, reply))
+            .await?
+            .map_err(QueryError::ReadFailed)
     }
 }
 
@@ -464,13 +469,7 @@ impl telemetry::MetricStore for SqliteLogStore {
     }
 
     async fn aggregate(&self, query: MetricQuery) -> Result<MetricResult, QueryError> {
-        let (reply, result) = oneshot::channel();
-        self.reads
-            .try_send(Read::Metrics(query, reply))
-            .map_err(|_| QueryError::StorageUnavailable)?;
-        result
-            .await
-            .unwrap_or_else(|_| Err(QueryError::ReadFailed("reader stopped".into())))
+        self.ask(|reply| Read::Metrics(query, reply)).await?
     }
 
     async fn names(
@@ -479,17 +478,8 @@ impl telemetry::MetricStore for SqliteLogStore {
         end_unix_nano: u64,
         limit: usize,
     ) -> Result<Vec<String>, QueryError> {
-        let (reply, result) = oneshot::channel();
-        self.reads
-            .try_send(Read::MetricNames(
-                start_unix_nano..end_unix_nano,
-                limit,
-                reply,
-            ))
-            .map_err(|_| QueryError::StorageUnavailable)?;
-        result
-            .await
-            .unwrap_or_else(|_| Err(QueryError::ReadFailed("reader stopped".into())))
+        self.ask(|reply| Read::MetricNames(start_unix_nano..end_unix_nano, limit, reply))
+            .await?
     }
 }
 
@@ -1094,7 +1084,9 @@ impl SqliteStore {
         let last = (query.end_unix_nano - 1).min(i64::MAX as u64);
         let first_day = query.start_unix_nano / NANOS_PER_DAY;
         let last_day = last / NANOS_PER_DAY;
-        let mut kinds: HashMap<u64, (i64, bool, Temporality)> = HashMap::new();
+        let mut kinds: HashMap<u64, MetricKind> = HashMap::new();
+        // Tracked ids per day file, ascending. Bounded by the aggregator's series limit.
+        let mut tracked: Vec<(u64, Vec<u64>)> = Vec::new();
         let mut rows_read = 0usize;
 
         for day_index in first_day..=last_day {
@@ -1105,30 +1097,33 @@ impl SqliteStore {
             let Some(conn) = self.open_metrics_day(day_index)? else {
                 continue;
             };
-            // ponytail: series is scanned per day without a name index; add CREATE INDEX IF NOT EXISTS series_name ON series(name) to METRICS_SCHEMA (new files only) if series per day reach tens of thousands
+            // ponytail: series is scanned per day without a name index; add series_name ON
+            // series(name) to METRICS_SCHEMA (new files only) at tens of thousands per day.
             let mut select = conn.prepare(
                 "SELECT id, kind, monotonic, temporality, resource_attributes, attributes
                  FROM series WHERE name = ?1 ORDER BY id",
             )?;
             let mut rows = select.query(params![query.name])?;
+            let mut ids = Vec::new();
             while let Some(row) = rows.next()? {
                 if cancelled() {
                     return empty();
                 }
                 let id = row.get::<_, i64>(0)? as u64;
                 if aggregator.tracks(id) {
+                    ids.push(id);
                     continue;
                 }
-                let kind: i64 = row.get(1)?;
-                let monotonic: bool = row.get(2)?;
                 let temporality = temporality_from_sql(row.get(3)?)?;
+                let kind = kind_from_sql(row.get(1)?, row.get(2)?, temporality)?;
                 let resource = decode_attributes(&row.get::<_, Vec<u8>>(4)?)?;
                 let attributes = decode_attributes(&row.get::<_, Vec<u8>>(5)?)?;
-                let metric_kind = kind_from_sql(kind, monotonic, temporality)?;
-                if aggregator.series(id, metric_kind, &resource, &attributes)? {
-                    kinds.insert(id, (kind, monotonic, temporality));
+                if aggregator.series(id, kind, &resource, &attributes)? {
+                    kinds.insert(id, kind);
+                    ids.push(id);
                 }
             }
+            tracked.push((day_index, ids));
         }
 
         let baseline = aggregator.baseline_series();
@@ -1170,7 +1165,7 @@ impl SqliteStore {
             }
         }
 
-        for day_index in first_day..=last_day {
+        for (day_index, ids) in tracked {
             if cancelled() {
                 return empty();
             }
@@ -1178,16 +1173,11 @@ impl SqliteStore {
             let Some(conn) = self.open_metrics_day(day_index)? else {
                 continue;
             };
-            let mut select = conn.prepare("SELECT id FROM series WHERE name = ?1 ORDER BY id")?;
-            let ids = select
-                .query_map(params![query.name], |row| row.get::<_, i64>(0))?
-                .map(|id| id.map(|id| id as u64))
-                .collect::<Result<Vec<_>, _>>()?;
             let mut select = conn.prepare(
                 "SELECT time, start_time, flags, value FROM points
                  WHERE series = ?1 AND time >= ?2 AND time <= ?3 ORDER BY time, rowid",
             )?;
-            for id in ids.into_iter().filter(|id| kinds.contains_key(id)) {
+            for id in ids {
                 if cancelled() {
                     return empty();
                 }
@@ -1578,15 +1568,10 @@ fn kind_from_sql(
 fn feed_point(
     aggregator: &mut Aggregator,
     id: u64,
-    (kind, monotonic, temporality): (i64, bool, Temporality),
+    kind: MetricKind,
     row: &rusqlite::Row<'_>,
 ) -> Result<(), Error> {
-    let value = read_value(
-        kind,
-        monotonic,
-        temporality,
-        row.get::<_, rusqlite::types::Value>(3)?,
-    )?;
+    let value = read_value(kind, row.get::<_, rusqlite::types::Value>(3)?)?;
     aggregator.point(
         id,
         u64::try_from(row.get::<_, i64>(1)?)?,
@@ -1597,12 +1582,7 @@ fn feed_point(
     Ok(())
 }
 
-fn read_value(
-    kind: i64,
-    monotonic: bool,
-    temporality: Temporality,
-    value: rusqlite::types::Value,
-) -> Result<PointValue, Error> {
+fn read_value(kind: MetricKind, value: rusqlite::types::Value) -> Result<PointValue, Error> {
     use rusqlite::types::Value;
     let number = |value: Value| match value {
         Value::Integer(v) => Ok(Number::Int(v)),
@@ -1611,13 +1591,16 @@ fn read_value(
         _ => Err(corrupt("value")),
     };
     Ok(match kind {
-        KIND_GAUGE => PointValue::Gauge(number(value)?),
-        KIND_SUM => PointValue::Sum {
+        MetricKind::Gauge => PointValue::Gauge(number(value)?),
+        MetricKind::Sum {
+            monotonic,
+            temporality,
+        } => PointValue::Sum {
             value: number(value)?,
             monotonic,
             temporality,
         },
-        KIND_HISTOGRAM => {
+        MetricKind::Histogram { temporality } => {
             let Value::Blob(blob) = value else {
                 return Err(corrupt("value"));
             };
@@ -1634,17 +1617,13 @@ fn read_value(
                 temporality,
             }
         }
-        _ => return Err(corrupt("kind")),
     })
 }
 
 fn read_point(row: &rusqlite::Row<'_>) -> Result<Point, Error> {
-    let value = read_value(
-        row.get(2)?,
-        row.get(3)?,
-        temporality_from_sql(row.get(4)?)?,
-        row.get(10)?,
-    )?;
+    let temporality = temporality_from_sql(row.get(4)?)?;
+    let kind = kind_from_sql(row.get(2)?, row.get(3)?, temporality)?;
+    let value = read_value(kind, row.get(10)?)?;
     Ok(Point {
         name: row.get::<_, String>(0)?.into(),
         unit: row.get::<_, String>(1)?.into(),
@@ -4065,5 +4044,24 @@ mod tests {
         drop(queue);
         let err = block_on(pending).unwrap_err();
         assert!(matches!(err, QueryError::ReadFailed(_)));
+    }
+
+    #[test]
+    fn many_non_matching_series_do_not_hit_the_series_limit() {
+        let points = (0..5)
+            .map(|i| gauge("m", 10 + i, &attrs(&format!("s{i}"))))
+            .collect();
+        let dir = stored("agg_many_series", points);
+        let mut query = metric_query(0, 100, 100, telemetry::Aggregation::Sum);
+        query.attributes = vec![("service.name".into(), AnyValue::String("s3".into()))];
+        let limits = MetricLimits {
+            series: 2,
+            ..telemetry::DEFAULT_METRIC_LIMITS
+        };
+        let result = SqliteStore::open(&dir)
+            .unwrap()
+            .aggregate_metrics(&query, limits, 100, || false)
+            .unwrap();
+        assert_eq!(first_values(&result), vec![Some(3.0)]);
     }
 }
