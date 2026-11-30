@@ -1,19 +1,59 @@
 # Install tinyobserve on a Linux VM
 
-This guide installs a release binary as a hardened systemd service, connects an OpenTelemetry Collector to it, and checks that logs arrive. tinyobserve speaks plain HTTP. Keep both listeners on loopback and reach the UI through an SSH tunnel.
+This guide installs a release as a hardened systemd service, connects an OpenTelemetry Collector to it, and checks that logs arrive. tinyobserve speaks plain HTTP. Keep both listeners on loopback and reach the UI through an SSH tunnel.
 
 ## Prerequisites
 
-- A Linux VM (x86_64 or aarch64) with systemd, root access and `curl`, `openssl` and `sha256sum`.
+- A Linux VM (x86_64 or aarch64) with systemd, root access, `curl` and `sha256sum`. The manual install also needs `openssl`.
 - A release version, for example `v0.1.0`. Set it once in your shell:
 
 ```sh
 VERSION=v0.1.0
+DEB_VERSION="${VERSION#v}"
 ```
 
 - An OpenTelemetry Collector (`otelcol-contrib`) on the same VM. If the collector runs elsewhere, set `ingest.listen` to an address it can reach, and expose that address only on a trusted network. tinyobserve has no TLS.
 
-## 1. Install the binary
+## 1. Install the package
+
+Use this path on Debian 11 or later, Ubuntu 22.04 or later, and Raspberry Pi OS bullseye or later. The package needs systemd 247 or later. On other hosts, follow section 2.
+
+Release packages are named `tinyobserve_<version>-1_<arch>.deb`, where `<arch>` is `amd64` or `arm64`. The release also carries `SHA256SUMS`, which covers every asset.
+
+```sh
+ARCH="$(dpkg --print-architecture)"
+DEB="tinyobserve_${DEB_VERSION}-1_${ARCH}.deb"
+BASE="https://github.com/jdrouet/tinyobserve/releases/download/$VERSION"
+cd "$(mktemp -d)"
+curl -fsSLO "$BASE/$DEB"
+curl -fsSLO "$BASE/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+sudo apt install "./$DEB"
+```
+
+`sha256sum` must print `<package>: OK`. Stop if it does not.
+
+The package installs `/usr/bin/tinyobserve`, the systemd unit, and the example config as `/etc/tinyobserve/config.toml` (mode 0600, in a 0700 directory). It enables and starts the service. On the first install, it replaces the two placeholder tokens in the config with two different random 64-character hex tokens, so the service starts with private tokens.
+
+Read the tokens. The first `tokens` line is the ingest token and the second is the API token:
+
+```sh
+TOKENS="$(sudo awk -F'"' '/^tokens = /{print $2}' /etc/tinyobserve/config.toml)"
+INGEST_TOKEN="$(echo "$TOKENS" | sed -n 1p)"
+API_TOKEN="$(echo "$TOKENS" | sed -n 2p)"
+echo "ingest: $INGEST_TOKEN"
+echo "api:    $API_TOKEN"
+```
+
+Keep both values. The collector needs the ingest token, and the UI and search API need the API token. To edit the config, run `sudo $EDITOR /etc/tinyobserve/config.toml`, then `sudo systemctl restart tinyobserve`. Continue with section 3.
+
+The unit runs under a dynamic user and stores data in `/var/lib/private/tinyobserve`, also reachable as `/var/lib/tinyobserve`. It reads the config as a credential, so the root-owned file stays unreadable to other users.
+
+## 2. Other Linux hosts: manual install
+
+Use this path when no package fits your host. Skip it after section 1.
+
+### Install the binary
 
 Release assets are named `tinyobserve-<arch>-unknown-linux-musl`, where `<arch>` is the output of `uname -m`. The release also carries `SHA256SUMS`.
 
@@ -24,12 +64,12 @@ cd "$(mktemp -d)"
 curl -fsSLO "$BASE/$ASSET"
 curl -fsSLO "$BASE/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
-sudo install -m0755 "$ASSET" /usr/local/bin/tinyobserve
+sudo install -m0755 "$ASSET" /usr/bin/tinyobserve
 ```
 
 `sha256sum` must print `<asset>: OK`. Stop if it does not.
 
-## 2. Write the config
+### Write the config
 
 The unit reads `/etc/tinyobserve/config.toml` as a root-owned file.
 
@@ -50,7 +90,7 @@ echo "api:    $API_TOKEN"
 
 Keep both values. The collector needs the ingest token, and the UI and search API need the API token. The two tokens must differ, and tinyobserve refuses to start otherwise.
 
-## 3. Install and start the unit
+### Install and start the unit
 
 ```sh
 curl -fsSLO "$RAW/deploy/tinyobserve.service"
@@ -61,7 +101,7 @@ sudo systemctl enable --now tinyobserve
 
 The unit runs under a dynamic user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). Its config is passed as a credential, so the root-owned file stays unreadable to other users.
 
-## 4. Verify
+## 3. Verify
 
 ```sh
 systemctl status tinyobserve
@@ -86,7 +126,7 @@ curl -s -o /dev/null -w '%{http_code}\n' \
   --data-binary @rec.bin http://127.0.0.1:4318/v1/logs
 ```
 
-This stores one empty record with the time it was received, so the search in section 7 returns it if you run that search within the hour.
+This stores one empty record with the time it was received, so the search in section 6 returns it if you run that search within the hour.
 
 Check the restart policy. Kill the process and wait about 5 seconds:
 
@@ -98,7 +138,7 @@ systemctl is-active tinyobserve
 
 The output is `active`. Reboot the VM once and run `systemctl is-active tinyobserve` again. The service must come back without a manual step.
 
-## 5. Configure the collector
+## 4. Configure the collector
 
 Create the queue directory and make it writable by the collector user. The user name depends on how you installed the collector. `otelcol-contrib` is the name used by the distribution packages.
 
@@ -170,7 +210,7 @@ sudo systemctl restart otelcol-contrib
 systemctl is-active otelcol-contrib
 ```
 
-## 6. Open the UI through an SSH tunnel
+## 5. Open the UI through an SSH tunnel
 
 From your workstation:
 
@@ -180,7 +220,7 @@ ssh -N -L 8080:127.0.0.1:8080 user@vm
 
 Browse `http://127.0.0.1:8080/` and sign in with the API token.
 
-## 7. Check timonier's real logs
+## 6. Check timonier's real logs
 
 Send timonier's real logs through the collector for a few minutes. Then run these checks on the VM to confirm every record is stored with its attributes.
 
@@ -210,7 +250,7 @@ Check that the collector exports without failures. The failure counter must be 0
 curl -s http://127.0.0.1:8888/metrics | grep send_failed_log_records
 ```
 
-## 8. Change the config or the memory limit
+## 7. Change the config or the memory limit
 
 Edit `/etc/tinyobserve/config.toml`, then restart:
 
@@ -232,3 +272,23 @@ MemoryMax=512M
 ```
 
 Then run `sudo systemctl restart tinyobserve`.
+
+## 8. Upgrade
+
+Download a newer `.deb` as in section 1 and install it:
+
+```sh
+sudo apt install "./$DEB"
+```
+
+The upgrade keeps your config and restarts the service. dpkg asks what to do if you and the package both changed the config. Config changes in the package do not reach a config that you edited.
+
+## 9. Remove
+
+```sh
+sudo apt remove tinyobserve
+```
+
+This stops and disables the service. It keeps the config and the data. To delete `/etc/tinyobserve` and the data as well, run `sudo apt purge tinyobserve`.
+
+For a manual install, run `sudo systemctl disable --now tinyobserve`, then delete `/usr/bin/tinyobserve`, `/etc/systemd/system/tinyobserve.service`, `/etc/tinyobserve` and `/var/lib/private/tinyobserve`.
