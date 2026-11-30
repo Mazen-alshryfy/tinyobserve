@@ -1,0 +1,17 @@
+[ingest]
+listen = "127.0.0.1:4318"
+# Replace before use. Clients send a token as a bearer token.
+tokens = ["replace-with-ingest-token"]
+read_timeout_secs = 10
+
+[storage]
+# Keep in sync with StateDirectory in the systemd unit.
+data_dir = "/var/lib/tinyobserve"
+
+# Optional. Serves the search API and the web UI.
+[api]
+listen = "127.0.0.1:8080"
+# Replace before use. Must differ from every ingest token.
+tokens = ["replace-with-api-token"]
+read_timeout_secs = 10
+search_timeout_secs = 10

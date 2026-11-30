@@ -28,3 +28,7 @@ tinyobserve-telemetry-ui = { path = "crates/telemetry-ui" }
 thiserror = "2"
 tokio = { version = "1.54", default-features = false }
 toml = { version = "1.2", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1

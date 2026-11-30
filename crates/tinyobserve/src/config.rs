@@ -142,6 +142,16 @@ mod tests {
     }
 
     #[test]
+    fn example_config_parses() {
+        let config = Config::parse(include_str!("../../../deploy/config.example.toml")).unwrap();
+        assert_eq!(
+            config.storage.data_dir,
+            PathBuf::from("/var/lib/tinyobserve")
+        );
+        assert!(config.api.is_some());
+    }
+
+    #[test]
     fn api_token_reused_from_ingest_is_refused() {
         let message = parse_err(&with_api("tokens = [\"r\", \"a\"]"));
         assert_eq!(message, "api.tokens must not reuse an ingest token");

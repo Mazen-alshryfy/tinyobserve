@@ -1,0 +1,47 @@
+[Unit]
+Description=tinyobserve
+Documentation=https://github.com/jdrouet/tinyobserve/blob/main/docs/install.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tinyobserve --config %d/config.toml
+# DynamicUser has no fixed uid, so the root-owned file is handed over as a credential.
+LoadCredential=config.toml:/etc/tinyobserve/config.toml
+DynamicUser=yes
+StateDirectory=tinyobserve
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+# Starting point, not load tested.
+MemoryMax=256M
+
+ProtectSystem=strict
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectHome=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

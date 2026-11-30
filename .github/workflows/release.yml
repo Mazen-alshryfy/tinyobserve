@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'deploy/**'
+      - 'crates/**'
+      - 'Cargo.lock'
+      - '**/Cargo.toml'
+      - 'rust-toolchain.toml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Build
+        run: cargo build -p tinyobserve --release --locked --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+      - name: Check the binary is static
+        run: |
+          bin="target/$TARGET/release/tinyobserve"
+          file "$bin" | tee /dev/stderr | grep -q static
+          if readelf -l "$bin" | grep -q INTERP; then
+            echo "binary has a dynamic interpreter" >&2
+            exit 1
+          fi
+          set +e
+          "$bin"
+          code=$?
+          set -e
+          test "$code" -eq 2
+          ls -l "$bin"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Smoke test under systemd
+        run: |
+          bin="target/$TARGET/release/tinyobserve"
+          sudo install -m0755 "$bin" /usr/local/bin/tinyobserve
+          systemd-analyze verify deploy/tinyobserve.service
+          sudo install -d -m0700 /etc/tinyobserve
+          sudo install -m0600 deploy/config.example.toml /etc/tinyobserve/config.toml
+          sudo install -m0644 deploy/tinyobserve.service /etc/systemd/system/
+          sudo systemctl daemon-reload
+          sudo systemctl start tinyobserve
+
+          wait_ready() {
+            curl --silent --show-error --fail --output /dev/null \
+              --retry 30 --retry-delay 1 --retry-connrefused \
+              http://127.0.0.1:8080/
+          }
+          post_record() {
+            curl --silent --show-error --fail --output /dev/null \
+              --retry 10 --retry-delay 1 --retry-connrefused \
+              --header 'Authorization: Bearer replace-with-ingest-token' \
+              --header 'Content-Type: application/x-protobuf' \
+              --data-binary @rec.bin \
+              http://127.0.0.1:4318/v1/logs
+          }
+
+          printf '\x0a\x04\x12\x02\x12\x00' > rec.bin
+          wait_ready
+          post_record
+          test -n "$(sudo find /var/lib/private/tinyobserve -name '*.sqlite')"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/)" = 200
+
+          sudo systemctl kill -s KILL tinyobserve
+          for _ in $(seq 20); do
+            restarts="$(systemctl show -p NRestarts --value tinyobserve)"
+            state="$(systemctl is-active tinyobserve || true)"
+            if [ "$restarts" = 1 ] && [ "$state" = active ]; then
+              break
+            fi
+            sleep 1
+          done
+          test "$restarts" = 1
+          test "$state" = active
+          wait_ready
+          post_record
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Service log
+        if: failure()
+        run: sudo journalctl -u tinyobserve --no-pager
+      - name: Collect the binary
+        run: |
+          mkdir dist
+          cp "target/$TARGET/release/tinyobserve" "dist/tinyobserve-$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tinyobserve-${{ matrix.target }}
+          path: dist/tinyobserve-${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum tinyobserve-* > SHA256SUMS
+      - name: Create the release
+        run: gh release create "$TAG" --repo "$REPO" --verify-tag --generate-notes dist/*
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}

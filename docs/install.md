@@ -1,0 +1,234 @@
+# Install tinyobserve on a Linux VM
+
+This guide installs a release binary as a hardened systemd service, connects an OpenTelemetry Collector to it, and checks that logs arrive. tinyobserve speaks plain HTTP. Keep both listeners on loopback and reach the UI through an SSH tunnel.
+
+## Prerequisites
+
+- A Linux VM (x86_64 or aarch64) with systemd, root access and `curl`, `openssl` and `sha256sum`.
+- A release version, for example `v0.1.0`. Set it once in your shell:
+
+```sh
+VERSION=v0.1.0
+```
+
+- An OpenTelemetry Collector (`otelcol-contrib`) on the same VM. If the collector runs elsewhere, set `ingest.listen` to an address it can reach, and expose that address only on a trusted network. tinyobserve has no TLS.
+
+## 1. Install the binary
+
+Release assets are named `tinyobserve-<arch>-unknown-linux-musl`, where `<arch>` is the output of `uname -m`. The release also carries `SHA256SUMS`.
+
+```sh
+ASSET="tinyobserve-$(uname -m)-unknown-linux-musl"
+BASE="https://github.com/jdrouet/tinyobserve/releases/download/$VERSION"
+cd "$(mktemp -d)"
+curl -fsSLO "$BASE/$ASSET"
+curl -fsSLO "$BASE/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+sudo install -m0755 "$ASSET" /usr/local/bin/tinyobserve
+```
+
+`sha256sum` must print `<asset>: OK`. Stop if it does not.
+
+## 2. Write the config
+
+The unit reads `/etc/tinyobserve/config.toml` as a root-owned file.
+
+```sh
+RAW="https://raw.githubusercontent.com/jdrouet/tinyobserve/$VERSION"
+curl -fsSLO "$RAW/deploy/config.example.toml"
+sudo install -d -m0700 /etc/tinyobserve
+sudo install -m0600 config.example.toml /etc/tinyobserve/config.toml
+INGEST_TOKEN="$(openssl rand -hex 32)"
+API_TOKEN="$(openssl rand -hex 32)"
+sudo sed -i \
+  -e "s/replace-with-ingest-token/$INGEST_TOKEN/" \
+  -e "s/replace-with-api-token/$API_TOKEN/" \
+  /etc/tinyobserve/config.toml
+echo "ingest: $INGEST_TOKEN"
+echo "api:    $API_TOKEN"
+```
+
+Keep both values. The collector needs the ingest token, and the UI and search API need the API token. The two tokens must differ, and tinyobserve refuses to start otherwise.
+
+## 3. Install and start the unit
+
+```sh
+curl -fsSLO "$RAW/deploy/tinyobserve.service"
+sudo install -m0644 tinyobserve.service /etc/systemd/system/tinyobserve.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tinyobserve
+```
+
+The unit runs under a dynamic user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). Its config is passed as a credential, so the root-owned file stays unreadable to other users.
+
+## 4. Verify
+
+```sh
+systemctl status tinyobserve
+sudo journalctl -u tinyobserve --no-pager | grep listening
+```
+
+The journal shows `listening on 127.0.0.1:4318` and `api listening on 127.0.0.1:8080`.
+
+Send a request without a token. The expected status is 401:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:4318/v1/logs
+```
+
+Send one empty but valid OTLP request with the ingest token. The expected status is 200:
+
+```sh
+printf '\x0a\x04\x12\x02\x12\x00' > rec.bin
+curl -s -o /dev/null -w '%{http_code}\n' \
+  -H "Authorization: Bearer $INGEST_TOKEN" \
+  -H 'Content-Type: application/x-protobuf' \
+  --data-binary @rec.bin http://127.0.0.1:4318/v1/logs
+```
+
+This stores one empty record with the time it was received, so the search in section 7 returns it if you run that search within the hour.
+
+Check the restart policy. Kill the process and wait about 5 seconds:
+
+```sh
+sudo systemctl kill -s KILL tinyobserve
+sleep 6
+systemctl is-active tinyobserve
+```
+
+The output is `active`. Reboot the VM once and run `systemctl is-active tinyobserve` again. The service must come back without a manual step.
+
+## 5. Configure the collector
+
+Create the queue directory and make it writable by the collector user. The user name depends on how you installed the collector. `otelcol-contrib` is the name used by the distribution packages.
+
+```sh
+sudo install -d -o otelcol-contrib -g otelcol-contrib -m0750 /var/lib/otelcol-contrib/queue
+```
+
+Export the ingest token to the collector service, for example with `sudo systemctl edit otelcol-contrib`:
+
+```ini
+[Service]
+Environment=TINYOBSERVE_INGEST_TOKEN=<the ingest token>
+```
+
+Use this collector config. If the collector already has receivers, keep them and list them under `service.pipelines.logs.receivers`. The `otlp` receiver here is only an example.
+
+```yaml
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol-contrib/queue
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+
+processors:
+  batch:
+    send_batch_size: 1024
+    send_batch_max_size: 2048
+
+exporters:
+  otlphttp:
+    endpoint: http://127.0.0.1:4318
+    encoding: proto
+    headers:
+      Authorization: "Bearer ${env:TINYOBSERVE_INGEST_TOKEN}"
+    sending_queue:
+      enabled: true
+      storage: file_storage
+    retry_on_failure:
+      enabled: true
+
+service:
+  extensions: [file_storage]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp]
+```
+
+The exporter appends `/v1/logs` to the endpoint. tinyobserve accepts only `application/x-protobuf` with a bearer token, so `encoding: proto` is required.
+
+tinyobserve answers 413 in these cases:
+
+- The request holds more than 50,000 records.
+- The body is over 4 MiB, or over 8 MiB once decoded.
+- The records, once expanded in memory, exceed a 16 MiB budget. Each record counts the resource and scope data it shares with its batch, so this can happen below 8 MiB decoded when large resource attributes repeat across many records.
+- The request holds more than 200,000 nested protobuf messages (resources, groups of records, records, attributes and their values, including array and key-value list values).
+
+The collector does not retry a batch rejected with 413, so those logs are lost. Keep `send_batch_max_size` modest to stay under these limits. At 2048 records, a batch stays under the 8 MiB decoded limit while records average under 4 KiB. Lower the value if your records are larger, or carry large resource attributes or many attributes.
+
+Restart the collector and confirm it runs:
+
+```sh
+sudo systemctl restart otelcol-contrib
+systemctl is-active otelcol-contrib
+```
+
+## 6. Open the UI through an SSH tunnel
+
+From your workstation:
+
+```sh
+ssh -N -L 8080:127.0.0.1:8080 user@vm
+```
+
+Browse `http://127.0.0.1:8080/` and sign in with the API token.
+
+## 7. Check timonier's real logs
+
+Send timonier's real logs through the collector for a few minutes. Then run these checks on the VM to confirm every record is stored with its attributes.
+
+Query the search API with the API token. The two timestamps are required, in nanoseconds since the Unix epoch. This example covers the last hour:
+
+```sh
+NOW="$(date +%s)"
+curl -s -X POST http://127.0.0.1:8080/api/logs/search \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"start_unix_nano\": \"$(( (NOW - 3600) * 1000000000 ))\", \"end_unix_nano\": \"$(( NOW * 1000000000 ))\", \"limit\": 5}"
+```
+
+The response is JSON with `logs` and `next_cursor`. Check that records appear and that each record has the `attributes` and `resource_attributes` you expect. Optional request fields are `service`, `min_severity` (`trace`, `debug`, `info`, `warn`, `error`, `fatal`), `attributes` (an object), `text` and `cursor`.
+
+Check the service log for storage errors:
+
+```sh
+sudo journalctl -u tinyobserve --no-pager | grep -E 'write failed|accept failed|connection failed'
+```
+
+The command prints nothing when all is well.
+
+Check that the collector exports without failures. The failure counter must be 0:
+
+```sh
+curl -s http://127.0.0.1:8888/metrics | grep send_failed_log_records
+```
+
+## 8. Change the config or the memory limit
+
+Edit `/etc/tinyobserve/config.toml`, then restart:
+
+```sh
+sudo systemctl restart tinyobserve
+```
+
+The unit sets `MemoryMax=256M`. This value is a starting point and has not been load tested. To change it:
+
+```sh
+sudo systemctl edit tinyobserve
+```
+
+Add:
+
+```ini
+[Service]
+MemoryMax=512M
+```
+
+Then run `sudo systemctl restart tinyobserve`.
