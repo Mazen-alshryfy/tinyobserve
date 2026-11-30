@@ -239,7 +239,7 @@ The response is JSON with `logs` and `next_cursor`. Check that records appear an
 Check the service log for storage errors:
 
 ```sh
-sudo journalctl -u tinyobserve --no-pager | grep -E 'write failed|accept failed|connection failed'
+sudo journalctl -u tinyobserve --no-pager | grep -E 'write failed|accept failed|connection failed|retention failed|retention refused'
 ```
 
 The command prints nothing when all is well.
@@ -257,6 +257,8 @@ Edit `/etc/tinyobserve/config.toml`, then restart:
 ```sh
 sudo systemctl restart tinyobserve
 ```
+
+The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`.
 
 The unit sets `MemoryMax=256M`. This value is a starting point and has not been load tested. To change it:
 
@@ -282,6 +284,8 @@ sudo apt install "./$DEB"
 ```
 
 The upgrade keeps your config and restarts the service. dpkg asks what to do if you and the package both changed the config. Config changes in the package do not reach a config that you edited.
+
+A config without `[telemetry]` uses the defaults, so the first start after upgrading deletes logs older than 7 days.
 
 ## 9. Remove
 
