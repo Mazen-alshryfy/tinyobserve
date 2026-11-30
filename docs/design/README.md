@@ -4,7 +4,7 @@ The web UI is static HTML, CSS and plain JavaScript embedded in the binary. Ther
 
 ## Constraints
 
-- One stylesheet, one script, one HTML page, plus the vendored chart library `uplot.js` (uPlot, MIT, about 51 KB). Aim for under 48 KB for our own files before compression. The hard ceiling from story #7 is a few hundred KB.
+- One stylesheet, one script, one HTML page, plus the vendored chart library `uplot.js` (uPlot, MIT, about 51 KB). Aim for under 56 KB for our own files before compression. The hard ceiling from story #7 is a few hundred KB.
 - No web fonts, icon fonts, images or CDN. Use the system font stacks below and text labels instead of icons.
 - No animation and no transition. Nothing needs `prefers-reduced-motion` handling as a result.
 - The page works from 320 CSS px wide up to wide desktop screens, and at 200% zoom.

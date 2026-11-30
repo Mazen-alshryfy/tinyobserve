@@ -71,6 +71,13 @@ function groupName(labels, metric) {
   return pairs.map(([key, value]) => `${key}=${text(value)}`).join(", ");
 }
 
+function fmt(value, unit) {
+  if (value === null) return "no value";
+  const a = Math.abs(value);
+  const [div, prefix] = a >= 1e9 ? [1e9, "G"] : a >= 1e6 ? [1e6, "M"] : a >= 1e4 ? [1e3, "k"] : [1, ""];
+  return [Number((value / div).toPrecision(3)), prefix, unit].filter((part) => part !== "").join(" ");
+}
+
 function unitLabel(unit, agg) {
   const base = unit === "1" ? "" : unit.replace(/^\{(.*)\}$/, "$1");
   return agg === "rate" ? (base ? base + "/s" : "per second") : base;
@@ -607,9 +614,13 @@ function updateAuto() {
   $("step").options[0].textContent = span ? `Auto (${stepLabel(autoStep((span[1] - span[0]) / 1000))})` : "Auto";
 }
 
+function descriptor(name) {
+  const hits = state.metrics.filter((metric) => metric.name === name);
+  return hits.length === 1 ? hits[0] : null;
+}
+
 function syncAgg(want = $("agg").value) {
-  const hits = state.metrics.filter((metric) => metric.name === $("name").value.trim());
-  const list = aggregationsFor(hits.length === 1 ? hits[0].kind : null);
+  const list = aggregationsFor(descriptor($("name").value.trim())?.kind);
   const select = $("agg");
   if (select.length !== list.length || list.some((value, i) => select.options[i].value !== value)) {
     select.replaceChildren(...list.map((value) => Object.assign(el("option", "", AGG[value]), { value })));
@@ -719,10 +730,11 @@ function readQuery() {
   if (by.length) url.set("by", by.join(","));
   for (const line of attrLines()) url.append("attr", line);
   state.last = [start, end];
-  return { body, url, name, step, span: [start, end] };
+  return { body, url, name, step, by, agg: body.aggregation, span: [start, end] };
 }
 
 function showPanel(sentence) {
+  clearChart();
   $("metrics-error-text").textContent = sentence;
   $("metrics-error").hidden = false;
   setStatus("The chart did not load.");
@@ -743,17 +755,189 @@ async function queryFailure(response) {
   showPanel(await failure(response, "query"));
 }
 
+const LIB_ERROR = "The chart library did not load. Reload the page, then try again.";
+const DASHES = [[], [8, 4], [2, 4]];
+const DASH_STYLES = ["solid", "dashed", "dotted"];
+let view = null;
+let plot = null;
+let uplotLoad = null;
+
+function loadUplot() {
+  uplotLoad ??= new Promise((done, fail) => {
+    const script = el("script");
+    script.src = "/uplot.js";
+    script.onload = done;
+    script.onerror = () => {
+      uplotLoad = null;
+      script.remove();
+      fail(LIB_ERROR);
+    };
+    document.head.append(script);
+  });
+  return uplotLoad;
+}
+
+function clearChart() {
+  plot?.destroy();
+  plot = view = null;
+  $("chart-region").hidden = true;
+}
+
+function when(ms, partial) {
+  const date = new Date(ms);
+  return (view.multiDay ? day(date).slice(5) + " " : "") + clock(date).slice(0, 5) + (partial ? " (in progress)" : "");
+}
+
+function inProgress(i) {
+  return view.partial && i === view.xs.length - 1;
+}
+
+function show(idx) {
+  $("readout").textContent = idx === null ? "Latest values" : "At " + when(view.xs[idx] * 1000, inProgress(idx));
+  for (const group of view.groups) {
+    const value = idx === null ? group.values.findLast((v) => v !== null) ?? null : group.values[idx];
+    group.value.textContent = fmt(value, view.unit);
+  }
+}
+
+function paint(group) {
+  group.sample.hidden = group.slot < 0;
+  group.sample.style.borderTop = `var(--chart-line) ${DASH_STYLES[group.slot % 3]} var(--color-series-${group.slot + 1})`;
+}
+
+function toggle(group, box) {
+  const used = new Set(view.groups.map((g) => g.slot));
+  if (box.checked) {
+    const free = [0, 1, 2, 3, 4, 5, 6, 7].find((slot) => !used.has(slot));
+    if (free === undefined) {
+      box.checked = false;
+      setStatus("Up to 8 lines at once. Uncheck one first.");
+      return;
+    }
+    group.slot = free;
+  } else {
+    group.slot = -1;
+  }
+  paint(group);
+  draw();
+}
+
+function item(group) {
+  const box = el("input");
+  box.type = "checkbox";
+  box.checked = group.slot >= 0;
+  box.addEventListener("change", () => toggle(group, box));
+  group.sample = el("span", "sample");
+  group.sample.setAttribute("aria-hidden", "true");
+  group.value = el("span", "gval");
+  paint(group);
+  const label = el("label");
+  label.append(box, group.sample, " ", el("span", "gname", group.name), " ", group.value);
+  const li = el("li");
+  li.append(label);
+  return li;
+}
+
+function isolated(values) {
+  const empty = (i) => values[i] === null || values[i] === undefined;
+  return values.flatMap((_, i) => (!empty(i) && empty(i - 1) && empty(i + 1) ? [i] : []));
+}
+
+function buildTable(drawn) {
+  const table = el("table");
+  table.append(el("caption", "", $("chart").getAttribute("aria-label")));
+  const head = el("tr");
+  head.append(Object.assign(el("th", "", "Time"), { scope: "col" }));
+  for (const group of drawn) head.append(Object.assign(el("th", "", group.name), { scope: "col" }));
+  table.append(head);
+  view.xs.forEach((x, i) => {
+    const row = el("tr");
+    row.append(Object.assign(el("th", "", when(x * 1000, inProgress(i))), { scope: "row" }));
+    for (const group of drawn) row.append(el("td", group.values[i] === null ? "muted" : "", fmt(group.values[i], view.unit)));
+    table.append(row);
+  });
+  $("table-box").replaceChildren(table);
+}
+
+function draw() {
+  if (!view || !window.uPlot) return;
+  plot?.destroy();
+  const drawn = view.groups.filter((group) => group.slot >= 0).sort((a, b) => a.slot - b.slot);
+  const style = getComputedStyle(document.documentElement);
+  const token = (name) => style.getPropertyValue(name).trim();
+  const font = `${parseFloat(token("--text-small")) * parseFloat(style.fontSize)}px ${token("--font-sans")}`;
+  const axis = { stroke: token("--color-text-muted"), font, grid: { stroke: token("--color-grid"), width: 1 }, ticks: { stroke: token("--color-border"), width: 1 } };
+  const { query } = view;
+  const kind = (id) => $(id).selectedOptions[0].textContent;
+  const chart = $("chart");
+  chart.setAttribute(
+    "aria-label",
+    `Chart of ${query.name}, ${kind("agg")}${query.by.length ? ", by " + query.by.join(", ") : ""}, ${kind("range").toLowerCase()}, ${drawn.length} ${drawn.length === 1 ? "line" : "lines"}. Values are in the data table below.`,
+  );
+  const range = (u, min, max) => {
+    if (min === null) return [0, 1];
+    const pad = (max - min) * 0.1 || 1;
+    return min >= 0 ? [0, max > 0 ? max * 1.1 : 1] : [min - pad, max + pad];
+  };
+  plot = new window.uPlot(
+    {
+      width: chart.clientWidth,
+      height: chart.clientHeight,
+      legend: { show: false },
+      cursor: { y: false, drag: { x: false, y: false }, points: { size: 6 } },
+      hooks: { setCursor: [(u) => show(u.cursor.idx ?? null)] },
+      scales: { y: { range } },
+      axes: [axis, { ...axis, values: (u, splits) => splits.map((v) => fmt(v, "")) }],
+      series: [
+        {},
+        ...drawn.map((group) => {
+          const stroke = token(`--color-series-${group.slot + 1}`);
+          const points = { show: false, filter: () => isolated(group.values), size: 5, fill: stroke };
+          return { label: group.name, stroke, width: parseFloat(token("--chart-line")), dash: DASHES[group.slot % 3], spanGaps: false, points };
+        }),
+      ],
+    },
+    [view.xs, ...drawn.map((group) => group.values)],
+    chart,
+  );
+  for (const canvas of chart.querySelectorAll("canvas")) canvas.setAttribute("aria-hidden", "true");
+  show(null);
+  if ($("data-table").open) buildTable(drawn);
+}
+
 function showResult(data, query) {
   const lines = data.groups.length;
   if (!lines) {
+    clearChart();
     const range = between(nanos(query.span[0]), nanos(query.span[1]));
     showNotice("No data", `Nothing recorded for ${query.name} between ${range}. Try a wider time range or remove a filter.`);
     setStatus("No data found.");
     return;
   }
-  const steps = data.timestamps_unix_nano.length;
+  const xs = data.timestamps_unix_nano.map((t) => Number(t) / 1e9);
+  const groups = data.groups
+    .map((g) => ({ name: groupName(g.labels, query.name), values: g.values, max: Math.max(...g.values.filter((v) => v !== null)) }))
+    .sort((a, b) => b.max - a.max);
+  groups.forEach((group, i) => (group.slot = i < 8 ? i : -1));
+  const unit = unitLabel(descriptor(query.name)?.unit ?? "", query.agg);
+  view = {
+    xs,
+    groups,
+    query,
+    unit,
+    partial: xs[xs.length - 1] * 1000 + query.step * 1000 > query.span[1],
+    multiDay: query.span[1] - query.span[0] > 86400000,
+  };
+  $("legend").replaceChildren(...groups.filter((g) => g.slot >= 0).map(item));
+  $("more-legend").replaceChildren(...groups.filter((g) => g.slot < 0).map(item));
+  $("more-lines").hidden = lines <= 8;
+  $("more-lines-summary").textContent = `${lines - 8} more ${lines - 8 === 1 ? "line" : "lines"}`;
+  $("unit").textContent = unit;
+  $("unit").hidden = !unit;
+  $("chart-region").hidden = false;
+  draw();
   const shown = lines > 8 ? `Showing 8 of ${lines} lines` : `${lines} ${lines === 1 ? "line" : "lines"}`;
-  setStatus(`${shown}, ${steps} ${steps === 1 ? "step" : "steps"} of ${stepLabel(query.step)}. Times are in ${TZ}.`);
+  setStatus(`${shown}, ${xs.length} ${xs.length === 1 ? "step" : "steps"} of ${stepLabel(query.step)}. Times are in ${TZ}.`);
 }
 
 async function runQuery() {
@@ -765,6 +949,7 @@ async function runQuery() {
   state.ran = true;
   showNotice("");
   $("metrics-error").hidden = true;
+  $("chart-region").setAttribute("aria-busy", "true");
   setStatus("Loading chart…");
   try {
     const response = await post("/api/metrics/query", query.body, controller.signal);
@@ -774,11 +959,15 @@ async function runQuery() {
     }
     if (!response.ok) return await queryFailure(response);
     const data = await response.json();
+    if (data.groups.length) await loadUplot();
+    if (controller.signal.aborted) return;
     history.replaceState(null, "", "?" + query.url);
     updateNav();
     showResult(data, query);
   } catch (err) {
-    if (!controller.signal.aborted) showPanel(NETWORK_ERROR);
+    if (!controller.signal.aborted) showPanel(typeof err === "string" ? err : NETWORK_ERROR);
+  } finally {
+    if (state.controller === controller) $("chart-region").setAttribute("aria-busy", "false");
   }
 }
 
@@ -824,6 +1013,9 @@ $("metrics-form").addEventListener("submit", (event) => {
   runQuery();
 });
 $("metrics-retry").addEventListener("click", runQuery);
+$("data-table").addEventListener("toggle", draw);
+new ResizeObserver(() => plot && $("chart").clientWidth && plot.setSize({ width: $("chart").clientWidth, height: $("chart").clientHeight })).observe($("chart"));
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
 $("name").addEventListener("input", () => syncAgg());
 $("agg").addEventListener("change", () => syncAgg());
 $("load-button").addEventListener("click", () => search(true));
