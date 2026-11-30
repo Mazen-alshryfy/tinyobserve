@@ -31,6 +31,8 @@ struct Server {
     child: Child,
     addr: SocketAddr,
     data_dir: PathBuf,
+    #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
+    log: Option<thread::JoinHandle<String>>,
 }
 
 impl Server {
@@ -93,13 +95,16 @@ impl Server {
                 break addr.parse().unwrap();
             }
         };
-        thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        let log = thread::spawn(move || {
+            let mut rest = String::new();
+            let _ = stderr.read_to_string(&mut rest);
+            rest
         });
         Server {
             child,
             addr,
             data_dir,
+            log: Some(log),
         }
     }
 
@@ -161,6 +166,53 @@ impl Server {
             .scan(0..i64::MAX as u64)
             .unwrap()
     }
+}
+
+#[cfg(feature = "fault-injection")]
+fn wait_for_exit(server: &mut Server) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            return status.code().unwrap();
+        }
+        assert!(Instant::now() < deadline, "server did not exit");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+fn post_raw(server: &Server, body: &[u8]) -> Vec<u8> {
+    let length = body.len().to_string();
+    let mut stream = TcpStream::connect(server.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let _ = stream
+        .write_all(
+            head(
+                "POST",
+                "/v1/logs",
+                &[AUTH, PROTO, ("content-length", &length)],
+            )
+            .as_bytes(),
+        )
+        .and_then(|_| stream.write_all(body));
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    raw
+}
+
+#[cfg(feature = "fault-injection")]
+fn fault_batch(severity_text: &str) -> Vec<u8> {
+    export(vec![LogRecord {
+        severity_text: severity_text.into(),
+        ..timonier_record(0, &unique_id(), now_nanos(), 0)
+    }])
+}
+
+#[cfg(feature = "fault-injection")]
+fn exit_log(server: &mut Server) -> String {
+    server.log.take().unwrap().join().unwrap()
 }
 
 impl Drop for Server {
@@ -1544,4 +1596,48 @@ fn expired_traces_day_files_are_deleted_at_startup() {
     }
     assert!(data.join("traces").join(today).exists());
     assert_eq!(server.stored_spans(&[1; 16]).len(), 1);
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn failing_writes_stop_the_writer_process_and_keep_acknowledged_data() {
+    let mut server = Server::start("failing_writes");
+    let kept = unique_id();
+    assert_eq!(server.post_valid(&timonier_batch(&[&kept])).status, 200);
+    for _ in 0..5 {
+        let body = fault_batch(tinyobserve_telemetry_sqlite::FAIL_WRITE);
+        assert_eq!(server.post_valid(&body).status, 503);
+    }
+    let last = post_raw(
+        &server,
+        &fault_batch(tinyobserve_telemetry_sqlite::FAIL_WRITE),
+    );
+    assert!(!last.starts_with(b"HTTP/1.1 200"));
+
+    assert_eq!(wait_for_exit(&mut server), 1);
+    let log = exit_log(&mut server);
+    assert!(log.contains("storage writer stopped: 6 consecutive write failures"));
+    assert!(log.contains("error: storage writer stopped"));
+
+    let relaunched = Server::launch("failing_writes", LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT);
+    assert_eq!(correlation_ids(&relaunched.stored()), [kept]);
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn panicking_writer_stops_the_process() {
+    let mut server = Server::start("panicking_writer");
+    let kept = unique_id();
+    assert_eq!(server.post_valid(&timonier_batch(&[&kept])).status, 200);
+    let raw = post_raw(
+        &server,
+        &fault_batch(tinyobserve_telemetry_sqlite::PANIC_WRITER),
+    );
+    assert!(!raw.starts_with(b"HTTP/1.1 200"));
+
+    assert_eq!(wait_for_exit(&mut server), 1);
+    assert!(exit_log(&mut server).contains("error: storage writer stopped"));
+
+    let relaunched = Server::launch("panicking_writer", LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT);
+    assert_eq!(correlation_ids(&relaunched.stored()), [kept]);
 }
