@@ -70,6 +70,14 @@ _Avoid_: time series, stream, metric (when the labelled instance is meant)
 One timestamped value of a Series: a number for Gauges and Sums, a count, sum and bucket counts for Histograms.
 _Avoid_: sample, datapoint, measurement
 
+**Step**:
+The width of the time slices a metric Query returns one value for, counted from the Query's start.
+_Avoid_: interval, resolution, bucket
+
+**Group**:
+The Series of a metric Query that share the same values for its `by` labels. The Query returns one value per Step for each Group.
+_Avoid_: facet, series (for the result)
+
 ### Traces
 
 **Trace**:
