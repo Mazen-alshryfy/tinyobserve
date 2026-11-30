@@ -82,6 +82,17 @@ pub trait LogStore: Send + Sync {
     ) -> impl Future<Output = Result<Page, QueryError>> + Send;
 }
 
+pub trait PartitionStore: Send + Sync {
+    /// Drops every partition of `signal` entirely before `cutoff_unix_nano`; partitions at or
+    /// after it are kept whole. `now_unix_nano` lets the adapter ignore future-dated partitions.
+    fn drop_partitions_before(
+        &self,
+        signal: Signal,
+        cutoff_unix_nano: u64,
+        now_unix_nano: u64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
 pub struct Ingest<S> {
     store: S,
 }

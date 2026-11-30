@@ -1,6 +1,8 @@
 use serde::Deserialize;
 
-use crate::Signal;
+use crate::{Error, PartitionStore, Signal};
+
+const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -45,9 +47,133 @@ pub enum ConfigError {
     ZeroRetention(&'static str),
 }
 
+pub struct Retention<S> {
+    store: S,
+    config: Config,
+}
+
+impl<S: PartitionStore> Retention<S> {
+    pub fn new(store: S, config: Config) -> Self {
+        Self { store, config }
+    }
+
+    /// Tries every signal even after a failure and returns the first error.
+    pub async fn run(&self, now_unix_nano: u64) -> Result<(), Error> {
+        let mut first = None;
+        for signal in Signal::ALL {
+            let days = u64::from(self.config.retention_days(signal).max(1));
+            let cutoff = now_unix_nano.saturating_sub(days.saturating_mul(NANOS_PER_DAY));
+            if let Err(err) = self
+                .store
+                .drop_partitions_before(signal, cutoff, now_unix_nano)
+                .await
+            {
+                first.get_or_insert(err);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
     use super::*;
+
+    const DAY: u64 = NANOS_PER_DAY;
+
+    type Calls = Vec<(Signal, u64, u64)>;
+
+    #[derive(Default)]
+    struct Fake {
+        calls: Mutex<Vec<(Signal, u64, u64)>>,
+        fail: Option<Signal>,
+    }
+
+    impl PartitionStore for Fake {
+        fn drop_partitions_before(
+            &self,
+            signal: Signal,
+            cutoff_unix_nano: u64,
+            now_unix_nano: u64,
+        ) -> impl Future<Output = Result<(), Error>> + Send {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((signal, cutoff_unix_nano, now_unix_nano));
+            std::future::ready(if self.fail == Some(signal) {
+                Err(Error::StorageUnavailable)
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    fn run(config: Config, fail: Option<Signal>, now: u64) -> (Result<(), Error>, Calls) {
+        let retention = Retention::new(
+            Fake {
+                fail,
+                ..Fake::default()
+            },
+            config,
+        );
+        let result = {
+            let mut future = std::pin::pin!(retention.run(now));
+            let Poll::Ready(result) = future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("retention did not finish in one poll");
+            };
+            result
+        };
+        (result, retention.store.calls.into_inner().unwrap())
+    }
+
+    #[test]
+    fn cutoffs_follow_each_signal_days() {
+        let now = 40 * DAY + 5;
+        let (result, calls) = run(Config::default(), None, now);
+        result.unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                (Signal::Logs, 33 * DAY + 5, now),
+                (Signal::Metrics, 10 * DAY + 5, now),
+                (Signal::Traces, 33 * DAY + 5, now),
+            ]
+        );
+    }
+
+    #[test]
+    fn huge_retention_saturates_to_zero() {
+        let config = Config {
+            logs_retention_days: u32::MAX,
+            ..Config::default()
+        };
+        let (_, calls) = run(config, None, 40 * DAY);
+        assert_eq!(calls[0].1, 0);
+    }
+
+    #[test]
+    fn zero_days_behaves_like_one() {
+        let config = Config {
+            logs_retention_days: 0,
+            ..Config::default()
+        };
+        let (_, calls) = run(config, None, 40 * DAY);
+        assert_eq!(calls[0].1, 39 * DAY);
+    }
+
+    #[test]
+    fn failure_does_not_stop_other_signals() {
+        let (result, calls) = run(Config::default(), Some(Signal::Logs), 40 * DAY);
+        assert!(matches!(result, Err(Error::StorageUnavailable)));
+        let signals: Vec<_> = calls.iter().map(|call| call.0).collect();
+        assert_eq!(signals, Signal::ALL);
+    }
 
     #[test]
     fn defaults() {
