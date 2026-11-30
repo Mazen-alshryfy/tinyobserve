@@ -102,6 +102,7 @@ function showView(name) {
 
 function showSignin(notice) {
   state.controller?.abort();
+  state.names?.abort();
   showView("signin");
   $("signin-notice").hidden = !notice;
   $("signin-notice").textContent = notice || "";
@@ -667,6 +668,7 @@ async function loadNames() {
     if (controller.signal.aborted) return false;
     failed = true;
   }
+  if (controller.signal.aborted) return false;
   showView("metrics");
   $("metric-names").replaceChildren(
     ...[...new Set(state.metrics.map((metric) => metric.name))].map((name) => Object.assign(el("option"), { value: name })),
@@ -730,7 +732,9 @@ function readQuery() {
   if (by.length) url.set("by", by.join(","));
   for (const line of attrLines()) url.append("attr", line);
   state.last = [start, end];
-  return { body, url, name, step, by, agg: body.aggregation, span: [start, end] };
+  const label = (id) => $(id).selectedOptions[0].textContent;
+  const when = $("range").value === "custom" ? null : label("range").toLowerCase();
+  return { body, url, name, step, by, agg: body.aggregation, aggText: label("agg"), when, span: [start, end] };
 }
 
 function showPanel(sentence) {
@@ -868,10 +872,9 @@ function draw() {
   const font = `${parseFloat(token("--text-small")) * parseFloat(style.fontSize)}px ${token("--font-sans")}`;
   const axis = { stroke: token("--color-text-muted"), font, grid: { stroke: token("--color-grid"), width: 1 }, ticks: { stroke: token("--color-border"), width: 1 } };
   const { query } = view;
-  const kind = (id) => $(id).selectedOptions[0].textContent;
   const chart = $("chart");
-  const span = $("range").value === "custom" ? "between " + between(nanos(query.span[0]), nanos(query.span[1])) : kind("range").toLowerCase();
-  const summary = `Chart of ${query.name}, ${kind("agg")}${query.by.length ? ", by " + query.by.join(", ") : ""}, ${span}, ${drawn.length} ${drawn.length === 1 ? "line" : "lines"}.`;
+  const span = query.when ?? "between " + between(nanos(query.span[0]), nanos(query.span[1]));
+  const summary = `Chart of ${query.name}, ${query.aggText}${query.by.length ? ", by " + query.by.join(", ") : ""}, ${span}, ${drawn.length} ${drawn.length === 1 ? "line" : "lines"}.`;
   chart.setAttribute("aria-label", summary + " Values are in the data table below.");
   const range = (u, min, max) => {
     if (min === null) return [0, 1];

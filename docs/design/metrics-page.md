@@ -187,7 +187,7 @@ Option values are the API names (`avg`, `min`, `max`, `last`, `sum`, `rate`, `p5
 
 ### Library: uPlot 1.6.32, MIT
 
-- Package `uplot` 1.6.32 (latest release), MIT licence, copyright Leon Sorokin. Vendor `dist/uPlot.iife.min.js` as `crates/telemetry-ui/assets/uplot.js`, served at `/uplot.js`, loaded by `<script src="/uplot.js" defer>` before `app.js`.
+- Package `uplot` 1.6.32 (latest release), MIT licence, copyright Leon Sorokin. Vendor `dist/uPlot.iife.min.js` as `crates/telemetry-ui/assets/uplot.js`, served at `/uplot.js`, injected by `app.js` on `/metrics` only, after the first successful query that returns data. There is no script tag in `index.html`.
 - Size measured from the npm tarball: 51,081 bytes minified, 22,021 bytes gzip. Its CSS file (1,857 bytes) is not shipped: about 10 of its rules are needed (positioning of `.u-wrap`, `.u-over`, `.u-under`, `.u-axis`, canvas, cursor lines, `.u-off`), and they go into `app.css` with tokens instead of raw colours.
 - Why uPlot: it draws time series on canvas, keeps `null` as a gap by default, has a cursor with per-series values, handles thousands of points, has no dependencies, and is the smallest maintained library that does this. The bundle uses no HTML parsing sink (`innerHTML`, `eval` and the rest of the `script_uses_no_html_parsing_sink` list are absent) and only sets styles through the CSSOM, which the asset CSP allows.
 - Two existing tests must be adapted:
@@ -364,7 +364,7 @@ Hints for the architect to verify:
 
 - `telemetry-sqlite` `metric_names` and the names port in `telemetry`: return name, kind, monotonic and unit. `telemetry-api` `encode_names`: the new `metrics` shape. `docs/install.md`: the names response.
 - `telemetry-ui`: new `assets/uplot.js`, `asset()` entries for `/uplot.js` and `/metrics` (serving `INDEX`), the two tests above.
-- `index.html`: header nav, the hidden `<h1>` move for logs, the metrics view section, the uPlot script tag.
+- `index.html`: header nav, the hidden `<h1>` move for logs, the metrics view section.
 - `app.css`: nav, chart box, legend, readout, table scroll box, the uPlot layout rules, new tokens.
 - `app.js`: view choice by path, nav href refresh, names loading, the metrics form and query, chart, legend, table. Reuse `fieldError`, `readFilters` range logic, `parseAttrs`, `post` (made to take a URL), `failure`, `showSignin`, `setStatus`. `showView` learns a third view and the title "Metrics".
 - `README.md`: the new tokens and the nav component.
@@ -409,7 +409,7 @@ Layout and accessibility:
 1. `/names` shape: replace `names` with `metrics` (proposed, the API is one release old and the page is its only consumer) or keep `names` and add `metrics` next to it.
 2. uPlot (51 KB, proposed) or a hand-written SVG chart (about 6 to 10 KB, more code to own). The issue already leans to uPlot.
 3. Only the time range is shared. Should each page also remember its own last filters when you come back (for example in `sessionStorage`)? Proposed: no, until someone asks.
-4. `uplot.js` is loaded on the logs page too, for one shared `index.html`. Loading it only on `/metrics` saves 51 KB per logs load for a few lines of script. Proposed: always load.
+4. `uplot.js` is injected by `app.js` on `/metrics` only, after the first successful query that returns data. The logs page never loads it, which saves 52 KB per logs load.
 
 ## Out of scope
 
