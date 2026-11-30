@@ -16,6 +16,7 @@ pub enum Aggregation {
     Min,
     Max,
     Last,
+    Rate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,25 +118,65 @@ impl Cell {
         self.value = match (aggregation, self.count) {
             (Aggregation::Min, 1..) => self.value.min(v),
             (Aggregation::Max, 1..) => self.value.max(v),
-            (Aggregation::Sum | Aggregation::Avg | Aggregation::Last, 1..) => self.value + v,
+            (Aggregation::Sum | Aggregation::Avg | Aggregation::Last | Aggregation::Rate, 1..) => {
+                self.value + v
+            }
             _ => v,
         };
         self.count = self.count.saturating_add(1);
     }
 
-    fn read(&self, aggregation: Aggregation) -> Option<f64> {
+    fn read(&self, aggregation: Aggregation, width_nanos: u64) -> Option<f64> {
         if self.count == 0 {
             return None;
         }
         let v = match aggregation {
             Aggregation::Avg => self.value / self.count as f64,
+            Aggregation::Rate => self.value / (width_nanos as f64 / 1e9),
             _ => self.value,
         };
         v.is_finite().then_some(v)
     }
 }
 
+#[derive(Clone, Copy)]
+struct Previous {
+    value: f64,
+    start_time: u64,
+}
+
+/// A zero start time means unknown and never breaks continuity.
+fn continues(previous_start: u64, start: u64) -> bool {
+    previous_start == 0 || start == 0 || previous_start == start
+}
+
+fn increase(kind: MetricKind, previous: Option<Previous>, start: u64, v: f64) -> Option<f64> {
+    let MetricKind::Sum {
+        monotonic,
+        temporality,
+    } = kind
+    else {
+        return None;
+    };
+    if temporality == Temporality::Delta {
+        return Some(v);
+    }
+    let previous = previous?;
+    let continues = continues(previous.start_time, start);
+    if monotonic {
+        Some(if continues && v >= previous.value {
+            v - previous.value
+        } else {
+            v
+        })
+    } else {
+        continues.then_some(v - previous.value)
+    }
+}
+
 struct SeriesState {
+    kind: MetricKind,
+    previous: Option<Previous>,
     group: usize,
     last_time: Option<u64>,
     pending: Option<(usize, f64)>,
@@ -224,10 +265,17 @@ impl Aggregator {
         if !self.query.matches(resource_attributes, attributes) {
             return Ok(false);
         }
-        if matches!(kind, MetricKind::Histogram { .. }) {
-            return Err(QueryError::InvalidQuery(
-                "histograms support only p50, p95 and p99",
-            ));
+        match (self.query.aggregation, kind) {
+            (Aggregation::Rate, MetricKind::Sum { .. }) => {}
+            (Aggregation::Rate, _) => {
+                return Err(QueryError::InvalidQuery("rate needs a sum metric"));
+            }
+            (_, MetricKind::Histogram { .. }) => {
+                return Err(QueryError::InvalidQuery(
+                    "histograms support only p50, p95 and p99",
+                ));
+            }
+            _ => {}
         }
         if self.series.len() >= self.limits.series {
             return Err(QueryError::InvalidQuery(
@@ -270,6 +318,8 @@ impl Aggregator {
         self.series.insert(
             id,
             SeriesState {
+                kind,
+                previous: None,
                 group,
                 last_time: None,
                 pending: None,
@@ -282,15 +332,28 @@ impl Aggregator {
         self.series.contains_key(&id)
     }
 
-    /// Value aggregations need no earlier point.
+    /// Series whose first in-range increase needs the point before the range.
     pub fn baseline_series(&self) -> Vec<u64> {
-        Vec::new()
+        if self.query.aggregation != Aggregation::Rate {
+            return Vec::new();
+        }
+        let mut ids: Vec<u64> = self
+            .series
+            .iter()
+            .filter(|(_, state)| {
+                matches!(state.kind, MetricKind::Sum { temporality, .. }
+                    if temporality != Temporality::Delta)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub fn point(
         &mut self,
         id: u64,
-        _start_time_unix_nano: u64,
+        start_time_unix_nano: u64,
         time_unix_nano: u64,
         flags: u32,
         value: PointValue,
@@ -305,12 +368,23 @@ impl Aggregator {
             },
             PointValue::Histogram { .. } => return Ok(()),
         };
-        let query = &self.query;
-        if time_unix_nano < query.start_unix_nano || time_unix_nano >= query.end_unix_nano {
-            return Ok(());
-        }
         if flags & 1 != 0 || !v.is_finite() || state.last_time.is_some_and(|t| time_unix_nano <= t)
         {
+            return Ok(());
+        }
+        let query = &self.query;
+        if time_unix_nano >= query.end_unix_nano {
+            return Ok(());
+        }
+        let rate = query.aggregation == Aggregation::Rate;
+        if time_unix_nano < query.start_unix_nano {
+            if rate && state.previous.is_none() {
+                state.previous = Some(Previous {
+                    value: v,
+                    start_time: start_time_unix_nano,
+                });
+                state.last_time = Some(time_unix_nano);
+            }
             return Ok(());
         }
         let index = (time_unix_nano - query.start_unix_nano) / query.step_nanos;
@@ -322,7 +396,15 @@ impl Aggregator {
             return Ok(());
         };
         state.last_time = Some(time_unix_nano);
-        if query.aggregation == Aggregation::Last {
+        if rate {
+            let previous = state.previous.replace(Previous {
+                value: v,
+                start_time: start_time_unix_nano,
+            });
+            if let Some(inc) = increase(state.kind, previous, start_time_unix_nano, v) {
+                cell.add(Aggregation::Rate, inc);
+            }
+        } else if query.aggregation == Aggregation::Last {
             if let Some((step, previous)) = state.pending.take_if(|(step, _)| *step != index) {
                 group.cells[step].add(Aggregation::Last, previous);
             }
@@ -345,7 +427,15 @@ impl Aggregator {
             .into_iter()
             .map(|g| MetricGroup {
                 labels: g.labels,
-                values: g.cells.iter().map(|c| c.read(aggregation)).collect(),
+                values: g
+                    .cells
+                    .iter()
+                    .zip(0u64..)
+                    .map(|(c, i)| {
+                        let width = self.query.step_bounds(i);
+                        c.read(aggregation, width.end - width.start)
+                    })
+                    .collect(),
             })
             .filter(|g| g.values.iter().any(Option::is_some))
             .collect();
@@ -744,5 +834,264 @@ mod tests {
     #[test]
     fn baseline_series_is_empty() {
         assert!(agg(&query(Aggregation::Sum)).baseline_series().is_empty());
+    }
+
+    const SEC: u64 = 1_000_000_000;
+
+    fn rate_query() -> MetricQuery {
+        MetricQuery {
+            start_unix_nano: 100 * SEC,
+            end_unix_nano: 130 * SEC,
+            step_nanos: 10 * SEC,
+            ..query(Aggregation::Rate)
+        }
+    }
+
+    fn kind(monotonic: bool, temporality: Temporality) -> MetricKind {
+        MetricKind::Sum {
+            monotonic,
+            temporality,
+        }
+    }
+
+    fn cum(value: i64) -> PointValue {
+        sum_point(value, true, Temporality::Cumulative)
+    }
+
+    fn sum_point(value: i64, monotonic: bool, temporality: Temporality) -> PointValue {
+        PointValue::Sum {
+            value: Number::Int(value),
+            monotonic,
+            temporality,
+        }
+    }
+
+    /// `at` is in seconds.
+    fn rate_put(a: &mut Aggregator, id: u64, start: u64, at: u64, value: PointValue) {
+        a.point(id, start, at * SEC, 0, value).unwrap();
+    }
+
+    fn rate_of(a: Aggregator) -> Vec<Option<f64>> {
+        a.finish()
+            .groups
+            .into_iter()
+            .next()
+            .map(|g| g.values)
+            .unwrap_or_default()
+    }
+
+    fn counter(q: &MetricQuery, k: MetricKind) -> Aggregator {
+        let mut a = agg(q);
+        assert!(a.series(1, k, &[], &[]).unwrap());
+        a
+    }
+
+    #[test]
+    fn continues_truth_table() {
+        for (p, s, expected) in [
+            (0, 0, true),
+            (0, 5, true),
+            (5, 0, true),
+            (5, 5, true),
+            (5, 6, false),
+        ] {
+            assert_eq!(continues(p, s), expected, "{p} {s}");
+        }
+    }
+
+    #[test]
+    fn steady_counter_has_a_constant_rate() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Cumulative));
+        for (at, v) in [(95, 0), (105, 100), (115, 200), (125, 300)] {
+            rate_put(&mut a, 1, 1, at, cum(v));
+        }
+        assert_eq!(rate_of(a), vec![Some(10.0), Some(10.0), Some(10.0)]);
+    }
+
+    #[test]
+    fn restart_by_value_drop_credits_the_new_value() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Cumulative));
+        for (at, v) in [(95, 500), (105, 600), (115, 30), (125, 130)] {
+            rate_put(&mut a, 1, 1, at, cum(v));
+        }
+        assert_eq!(rate_of(a), vec![Some(10.0), Some(3.0), Some(10.0)]);
+    }
+
+    #[test]
+    fn restart_by_start_time_with_a_higher_value() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Cumulative));
+        rate_put(&mut a, 1, 1, 95, cum(100));
+        rate_put(&mut a, 1, 2, 105, cum(150));
+        assert_eq!(rate_of(a)[0], Some(15.0));
+    }
+
+    #[test]
+    fn unspecified_temporality_behaves_like_cumulative() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Unspecified));
+        let p = |v| sum_point(v, true, Temporality::Unspecified);
+        rate_put(&mut a, 1, 0, 95, p(500));
+        rate_put(&mut a, 1, 0, 105, p(20));
+        assert_eq!(rate_of(a)[0], Some(2.0));
+    }
+
+    #[test]
+    fn non_monotonic_unspecified_decrease_is_not_a_reset() {
+        let mut a = counter(&rate_query(), kind(false, Temporality::Unspecified));
+        let p = |v| sum_point(v, false, Temporality::Unspecified);
+        rate_put(&mut a, 1, 0, 95, p(100));
+        rate_put(&mut a, 1, 0, 105, p(60));
+        assert_eq!(rate_of(a)[0], Some(-4.0));
+    }
+
+    #[test]
+    fn up_down_counter_decrease_is_a_negative_rate() {
+        let k = kind(false, Temporality::Cumulative);
+        let mut a = counter(&rate_query(), k);
+        let p = |v| sum_point(v, false, Temporality::Cumulative);
+        rate_put(&mut a, 1, 1, 95, p(100));
+        rate_put(&mut a, 1, 1, 105, p(60));
+        assert_eq!(rate_of(a)[0], Some(-4.0));
+    }
+
+    #[test]
+    fn up_down_counter_with_a_new_start_time_makes_a_new_baseline() {
+        let k = kind(false, Temporality::Cumulative);
+        let mut a = counter(&rate_query(), k);
+        let p = |v| sum_point(v, false, Temporality::Cumulative);
+        rate_put(&mut a, 1, 1, 95, p(100));
+        rate_put(&mut a, 1, 2, 105, p(10));
+        rate_put(&mut a, 1, 2, 115, p(30));
+        assert_eq!(rate_of(a), vec![None, Some(2.0), None]);
+    }
+
+    #[test]
+    fn delta_sum_is_the_sum_over_the_width() {
+        let k = kind(true, Temporality::Delta);
+        let mut a = counter(&rate_query(), k);
+        let p = |v| sum_point(v, true, Temporality::Delta);
+        rate_put(&mut a, 1, 0, 101, p(30));
+        rate_put(&mut a, 1, 0, 102, p(20));
+        assert_eq!(rate_of(a)[0], Some(5.0));
+    }
+
+    #[test]
+    fn baseline_older_than_a_step_seeds_the_first_step() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Cumulative));
+        rate_put(&mut a, 1, 1, 40, cum(100));
+        rate_put(&mut a, 1, 1, 105, cum(150));
+        assert_eq!(rate_of(a), vec![Some(5.0), None, None]);
+    }
+
+    #[test]
+    fn only_the_first_baseline_point_counts() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Cumulative));
+        rate_put(&mut a, 1, 1, 40, cum(100));
+        rate_put(&mut a, 1, 1, 50, cum(1000));
+        rate_put(&mut a, 1, 1, 105, cum(150));
+        assert_eq!(rate_of(a)[0], Some(5.0));
+    }
+
+    #[test]
+    fn first_point_without_a_baseline_contributes_nothing() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Cumulative));
+        rate_put(&mut a, 1, 1, 105, cum(100));
+        assert!(rate_of(a).is_empty());
+    }
+
+    #[test]
+    fn partial_last_step_uses_its_real_width() {
+        let q = MetricQuery {
+            end_unix_nano: 125 * SEC,
+            ..rate_query()
+        };
+        let mut a = counter(&q, kind(true, Temporality::Cumulative));
+        rate_put(&mut a, 1, 1, 115, cum(0));
+        rate_put(&mut a, 1, 1, 124, cum(10));
+        assert_eq!(rate_of(a), vec![None, None, Some(2.0)]);
+    }
+
+    #[test]
+    fn rate_rejects_gauges_and_histograms() {
+        let mut a = agg(&rate_query());
+        for k in [
+            GAUGE,
+            MetricKind::Histogram {
+                temporality: Temporality::Delta,
+            },
+        ] {
+            let err = a.series(1, k, &[], &[]).unwrap_err();
+            assert!(err.to_string().contains("rate needs a sum metric"));
+        }
+    }
+
+    #[test]
+    fn zero_start_times_never_reset() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Cumulative));
+        rate_put(&mut a, 1, 0, 95, cum(100));
+        rate_put(&mut a, 1, 0, 105, cum(150));
+        rate_put(&mut a, 1, 0, 115, cum(250));
+        assert_eq!(rate_of(a), vec![Some(5.0), Some(10.0), None]);
+    }
+
+    #[test]
+    fn start_time_known_after_unknown_does_not_reset() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Cumulative));
+        rate_put(&mut a, 1, 0, 95, cum(100));
+        rate_put(&mut a, 1, 7, 105, cum(150));
+        assert_eq!(rate_of(a)[0], Some(5.0));
+    }
+
+    #[test]
+    fn monotonic_and_non_monotonic_sums_add_in_a_group() {
+        let mut a = agg(&rate_query());
+        assert!(
+            a.series(1, kind(true, Temporality::Cumulative), &[], &[])
+                .unwrap()
+        );
+        assert!(
+            a.series(2, kind(false, Temporality::Cumulative), &[], &[])
+                .unwrap()
+        );
+        rate_put(&mut a, 1, 1, 95, cum(0));
+        rate_put(&mut a, 1, 1, 105, cum(100));
+        let p = |v| sum_point(v, false, Temporality::Cumulative);
+        rate_put(&mut a, 2, 1, 95, p(50));
+        rate_put(&mut a, 2, 1, 105, p(30));
+        assert_eq!(rate_of(a)[0], Some(8.0));
+    }
+
+    #[test]
+    fn baseline_series_lists_cumulative_and_unspecified_sums_only() {
+        let mut a = agg(&rate_query());
+        assert!(
+            a.series(9, kind(true, Temporality::Cumulative), &[], &[])
+                .unwrap()
+        );
+        assert!(
+            a.series(3, kind(false, Temporality::Unspecified), &[], &[])
+                .unwrap()
+        );
+        assert!(
+            a.series(5, kind(true, Temporality::Delta), &[], &[])
+                .unwrap()
+        );
+        assert_eq!(a.baseline_series(), vec![3, 9]);
+        let mut v = agg(&query(Aggregation::Sum));
+        assert!(v.series(1, COUNTER, &[], &[]).unwrap());
+        assert!(v.baseline_series().is_empty());
+    }
+
+    #[test]
+    fn non_finite_rate_is_none() {
+        let k = kind(true, Temporality::Delta);
+        let mut a = counter(&rate_query(), k);
+        let big = PointValue::Sum {
+            value: Number::Double(f64::MAX),
+            monotonic: true,
+            temporality: Temporality::Delta,
+        };
+        rate_put(&mut a, 1, 0, 101, big.clone());
+        rate_put(&mut a, 1, 0, 102, big);
+        assert!(rate_of(a).is_empty());
     }
 }
