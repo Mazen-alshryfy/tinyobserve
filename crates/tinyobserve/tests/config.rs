@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -146,4 +148,98 @@ fn example_config_is_refused_as_shipped() {
     let out = run(Path::new(example));
     assert_eq!(out.code, Some(1));
     assert!(out.stderr.contains("ingest.tokens[0]"), "{}", out.stderr);
+}
+
+fn next_line_containing(lines: &mpsc::Receiver<String>, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) if line.contains(needle) => return line,
+            Ok(_) => {}
+            Err(err) => panic!("no stderr line containing {needle:?}: {err}"),
+        }
+    }
+}
+
+#[test]
+fn sighup_reloads_alerting_and_keeps_it_on_error() {
+    let dir = tmp("config_sighup_reload");
+    let config = dir.join("config.toml");
+    let base = format!(
+        "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"a\"]\n[storage]\ndata_dir = {:?}\n",
+        dir.join("data").display().to_string()
+    );
+    let connector = |token_env: &str| {
+        format!(
+            "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\n{token_env}\n"
+        )
+    };
+    let monitor = |name: &str, connector: &str| {
+        format!(
+            "[[alerting.monitors]]\nname = \"{name}\"\ninterval_secs = 60\nconnectors = [\"{connector}\"]\ncondition = {{ comparison = \">\", threshold = 1 }}\nquery = {{ metric = \"x\", aggregation = \"max\", step_secs = 60 }}\n"
+        )
+    };
+    let write = |alerting: String| fs::write(&config, format!("{base}{alerting}")).unwrap();
+    write(connector("") + &monitor("m", "c"));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
+        .arg("--config")
+        .arg(&config)
+        .env("TINYOBSERVE_TEST_TOKEN", "t")
+        .env_remove("TINYOBSERVE_TEST_UNSET")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (sender, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    next_line_containing(&lines, "listening on");
+    let pid = child.id().to_string();
+    let hangup = || {
+        let status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+        assert!(status.success());
+    };
+
+    write(monitor("m", "nope"));
+    hangup();
+    let line = next_line_containing(&lines, "config reload failed");
+    assert!(line.contains("keeping monitors: 1"), "{line}");
+    assert!(
+        line.contains("alerting.monitors[0].connectors[0]"),
+        "{line}"
+    );
+
+    write(connector("token_env = \"TINYOBSERVE_TEST_UNSET\"") + &monitor("m", "c"));
+    hangup();
+    let line = next_line_containing(&lines, "config reload failed");
+    assert!(line.contains("keeping monitors: 1"), "{line}");
+    assert!(line.contains("alerting.connectors[0].token_env"), "{line}");
+
+    write(
+        connector("token_env = \"TINYOBSERVE_TEST_TOKEN\"")
+            + &monitor("m", "c")
+            + &monitor("n", "c"),
+    );
+    hangup();
+    next_line_containing(&lines, "config reloaded (monitors: 2, connectors: 1)");
+
+    write(monitor("m", "nope"));
+    hangup();
+    let line = next_line_containing(&lines, "config reload failed");
+    assert!(
+        line.contains("keeping monitors: 2, connectors: 1"),
+        "{line}"
+    );
+
+    let alive = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(alive, "the process died on SIGHUP");
 }

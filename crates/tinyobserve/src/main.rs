@@ -1,12 +1,15 @@
 mod config;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use tinyobserve_telemetry::{DiskCap, DiskSpace, Ingest, PartitionStore, Retention, Search};
 use tinyobserve_telemetry_sqlite::SqliteLogStore;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 
 const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
 const DISK_CAP_INTERVAL: Duration = Duration::from_secs(10);
@@ -19,7 +22,7 @@ fn main() -> ExitCode {
     if flag != "--config" {
         return usage();
     }
-    match Config::load(Path::new(path)).and_then(run) {
+    match Config::load(Path::new(path)).and_then(|config| run(path, config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -28,16 +31,41 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(config: Config) -> anyhow::Result<()> {
-    let data_dir = &config.storage.data_dir;
-    let store = SqliteLogStore::start(data_dir).map_err(|err| {
-        anyhow::anyhow!("cannot use storage.data_dir {}: {err}", data_dir.display())
-    })?;
-
+fn run(path: &str, config: Config) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()?;
+    let _guard = runtime.enter();
+    // Registered before the slow startup work so an early SIGHUP does not kill the process.
+    let mut hangups = signal(SignalKind::hangup())?;
+    let (alerting, live_alerting) = watch::channel(Arc::new(config.alerting));
+    let path = PathBuf::from(path);
+    runtime.spawn(async move {
+        while hangups.recv().await.is_some() {
+            let path = path.clone();
+            let loaded = tokio::task::spawn_blocking(move || Config::load(&path))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|loaded| loaded);
+            match loaded {
+                Ok(new) => {
+                    let new = Arc::new(new.alerting);
+                    eprintln!("config reloaded ({})", counts(&new));
+                    alerting.send_replace(new);
+                }
+                Err(err) => eprintln!(
+                    "config reload failed, keeping {}: {err}",
+                    counts(&alerting.borrow())
+                ),
+            }
+        }
+    });
+
+    let data_dir = &config.storage.data_dir;
+    let store = SqliteLogStore::start(data_dir).map_err(|err| {
+        anyhow::anyhow!("cannot use storage.data_dir {}: {err}", data_dir.display())
+    })?;
     let cap_percent = config.telemetry.disk_cap_percent;
     let retention = Retention::new(store.clone(), config.telemetry);
     runtime.block_on(apply_retention(&retention));
@@ -61,11 +89,7 @@ fn run(config: Config) -> anyhow::Result<()> {
             enforce_cap(&cap, &mut was_full).await;
         }
     });
-    eprintln!(
-        "alerting loaded (monitors: {}, connectors: {})",
-        config.alerting.monitors.len(),
-        config.alerting.connectors.len()
-    );
+    eprintln!("alerting loaded ({})", counts(&live_alerting.borrow()));
     let ingest_addr = config.ingest.listen;
     let ingest_service = Ingest::new(store.clone(), gate);
     let ingest = async move {
@@ -99,6 +123,14 @@ fn run(config: Config) -> anyhow::Result<()> {
         }
     })?;
     Ok(())
+}
+
+fn counts(alerting: &tinyobserve_alerting::Config) -> String {
+    format!(
+        "monitors: {}, connectors: {}",
+        alerting.monitors.len(),
+        alerting.connectors.len()
+    )
 }
 
 fn now_nanos() -> u64 {

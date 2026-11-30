@@ -6,9 +6,14 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/tinyobserve --config /run/credentials/tinyobserve.service/config.toml
-# DynamicUser has no fixed uid, so the root-owned file is handed over as a credential.
-LoadCredential=config.toml:/etc/tinyobserve/config.toml
+# DynamicUser cannot read /etc, so root copies the config at start and on every reload.
+# The + prefix runs these commands as root without the sandbox.
+RuntimeDirectory=tinyobserve
+RuntimeDirectoryMode=0700
+ExecStartPre=+/usr/bin/install -m 0444 /etc/tinyobserve/config.toml /run/tinyobserve/config.toml
+ExecStart=/usr/bin/tinyobserve --config /run/tinyobserve/config.toml
+ExecReload=+/usr/bin/install -m 0444 /etc/tinyobserve/config.toml /run/tinyobserve/config.toml
+ExecReload=+/usr/bin/systemctl kill --signal=HUP --kill-whom=main tinyobserve.service
 DynamicUser=yes
 StateDirectory=tinyobserve
 StateDirectoryMode=0700
