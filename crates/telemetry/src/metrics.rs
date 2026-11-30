@@ -457,6 +457,13 @@ impl Aggregator {
         Ok(true)
     }
 
+    /// Whether a point before the range already seeded this series.
+    pub fn has_baseline(&self, id: u64) -> bool {
+        self.series
+            .get(&id)
+            .is_some_and(|s| s.previous.is_some() || s.previous_histogram.is_some())
+    }
+
     pub fn tracks(&self, id: u64) -> bool {
         self.series.contains_key(&id)
     }

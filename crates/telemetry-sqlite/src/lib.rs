@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -12,8 +12,9 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use tinyobserve_telemetry::{
-    self as telemetry, AnyValue, Cursor, KeyValue, LogRecord, Number, Page, Point, PointValue,
-    Query, QueryError, Signal, Span, SpanEvent, SpanLink, Temporality,
+    self as telemetry, Aggregator, AnyValue, Cursor, KeyValue, LogRecord, MetricKind, MetricLimits,
+    MetricQuery, MetricResult, Number, Page, Point, PointValue, Query, QueryError, Signal, Span,
+    SpanEvent, SpanLink, Temporality,
 };
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +33,8 @@ pub enum Error {
     Decode(#[from] prost::DecodeError),
     #[error(transparent)]
     OutOfRange(#[from] std::num::TryFromIntError),
+    #[error(transparent)]
+    Query(#[from] QueryError),
 }
 
 const NANOS_PER_DAY: u64 = 86_400_000_000_000;
@@ -46,6 +49,10 @@ const MAX_WRITE_FAILURES: usize = 6;
 const SEARCH_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 // Must stay at least the API in-flight limit, or accepted searches could be refused here.
 const READ_QUEUE_DEPTH: usize = 4;
+/// Points one metric query may read, baselines included.
+pub const MAX_METRIC_ROWS: usize = 2_000_000;
+/// Day files before the first day of a query that are searched for a baseline point.
+const BASELINE_DAYS: u64 = 1;
 
 /// Limits per `search` call, counted in stored bytes. JSON output can be larger than
 /// stored bytes (hex doubles `Bytes`, escaping up to 6x), so responses stay within that factor.
@@ -993,6 +1000,175 @@ impl SqliteStore {
         Ok(out)
     }
 
+    fn open_metrics_day(&self, day_index: u64) -> Result<Option<Connection>, Error> {
+        let path = self.path(Signal::Metrics, &day_name(day_index));
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(SEARCH_BUSY_TIMEOUT)?;
+        Ok(Some(conn))
+    }
+
+    /// Streams the matching points of every day file into the aggregator. A cancelled
+    /// query returns the timestamps with no groups.
+    pub fn aggregate_metrics(
+        &self,
+        query: &MetricQuery,
+        limits: MetricLimits,
+        max_rows: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<MetricResult, Error> {
+        let mut aggregator = Aggregator::new(query, limits)?;
+        let empty =
+            || -> Result<MetricResult, Error> { Ok(Aggregator::new(query, limits)?.finish()) };
+        let start = i64::try_from(query.start_unix_nano).unwrap_or(i64::MAX);
+        let last = (query.end_unix_nano - 1).min(i64::MAX as u64);
+        let first_day = query.start_unix_nano / NANOS_PER_DAY;
+        let last_day = last / NANOS_PER_DAY;
+        let mut kinds: HashMap<u64, (i64, bool, Temporality)> = HashMap::new();
+        let mut rows_read = 0usize;
+
+        for day_index in first_day..=last_day {
+            if cancelled() {
+                return empty();
+            }
+            let _guard = lock(&self.files);
+            let Some(conn) = self.open_metrics_day(day_index)? else {
+                continue;
+            };
+            // ponytail: series is scanned per day without a name index; add CREATE INDEX IF NOT EXISTS series_name ON series(name) to METRICS_SCHEMA (new files only) if series per day reach tens of thousands
+            let mut select = conn.prepare(
+                "SELECT id, kind, monotonic, temporality, resource_attributes, attributes
+                 FROM series WHERE name = ?1 ORDER BY id",
+            )?;
+            let mut rows = select.query(params![query.name])?;
+            while let Some(row) = rows.next()? {
+                if cancelled() {
+                    return empty();
+                }
+                let id = row.get::<_, i64>(0)? as u64;
+                if aggregator.tracks(id) {
+                    continue;
+                }
+                let kind: i64 = row.get(1)?;
+                let monotonic: bool = row.get(2)?;
+                let temporality = temporality_from_sql(row.get(3)?)?;
+                let resource = decode_attributes(&row.get::<_, Vec<u8>>(4)?)?;
+                let attributes = decode_attributes(&row.get::<_, Vec<u8>>(5)?)?;
+                let metric_kind = kind_from_sql(kind, monotonic, temporality)?;
+                if aggregator.series(id, metric_kind, &resource, &attributes)? {
+                    kinds.insert(id, (kind, monotonic, temporality));
+                }
+            }
+        }
+
+        let baseline = aggregator.baseline_series();
+        if !baseline.is_empty() {
+            for back in 0..=BASELINE_DAYS {
+                let Some(day_index) = first_day.checked_sub(back) else {
+                    break;
+                };
+                if cancelled() {
+                    return empty();
+                }
+                let _guard = lock(&self.files);
+                let Some(conn) = self.open_metrics_day(day_index)? else {
+                    continue;
+                };
+                let mut select = conn.prepare(
+                    "SELECT time, start_time, flags, value FROM points
+                     WHERE series = ?1 AND time < ?2 ORDER BY time DESC, rowid DESC",
+                )?;
+                for id in &baseline {
+                    if aggregator.has_baseline(*id) {
+                        continue;
+                    }
+                    if cancelled() {
+                        return empty();
+                    }
+                    let mut rows = select.query(params![*id as i64, start])?;
+                    while let Some(row) = rows.next()? {
+                        if cancelled() {
+                            return empty();
+                        }
+                        count_row(&mut rows_read, max_rows)?;
+                        feed_point(&mut aggregator, *id, kinds[id], row)?;
+                        if aggregator.has_baseline(*id) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for day_index in first_day..=last_day {
+            if cancelled() {
+                return empty();
+            }
+            let _guard = lock(&self.files);
+            let Some(conn) = self.open_metrics_day(day_index)? else {
+                continue;
+            };
+            let mut select = conn.prepare("SELECT id FROM series WHERE name = ?1 ORDER BY id")?;
+            let ids = select
+                .query_map(params![query.name], |row| row.get::<_, i64>(0))?
+                .map(|id| id.map(|id| id as u64))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut select = conn.prepare(
+                "SELECT time, start_time, flags, value FROM points
+                 WHERE series = ?1 AND time >= ?2 AND time <= ?3 ORDER BY time, rowid",
+            )?;
+            for id in ids.into_iter().filter(|id| kinds.contains_key(id)) {
+                if cancelled() {
+                    return empty();
+                }
+                let mut rows = select.query(params![id as i64, start, last as i64])?;
+                while let Some(row) = rows.next()? {
+                    if cancelled() {
+                        return empty();
+                    }
+                    count_row(&mut rows_read, max_rows)?;
+                    feed_point(&mut aggregator, id, kinds[&id], row)?;
+                }
+            }
+        }
+        Ok(aggregator.finish())
+    }
+
+    /// Distinct metric names with a series in `range`, ascending, at most `limit`.
+    pub fn metric_names(
+        &self,
+        range: Range<u64>,
+        limit: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<String>, Error> {
+        if range.start >= range.end || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut names = BTreeSet::new();
+        for day_index in range.start / NANOS_PER_DAY..=(range.end - 1) / NANOS_PER_DAY {
+            if cancelled() {
+                return Ok(Vec::new());
+            }
+            let _guard = lock(&self.files);
+            let Some(conn) = self.open_metrics_day(day_index)? else {
+                continue;
+            };
+            let mut select =
+                conn.prepare("SELECT DISTINCT name FROM series ORDER BY name LIMIT ?1")?;
+            let mut rows = select.query(params![limit_sql])?;
+            while let Some(row) = rows.next()? {
+                names.insert(row.get::<_, String>(0)?);
+                if names.len() > limit {
+                    names.pop_last();
+                }
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
     /// Records with `time_unix_nano` in `range`, ascending by time.
     pub fn scan(&self, range: Range<u64>) -> Result<Vec<LogRecord>, Error> {
         let _guard = lock(&self.files);
@@ -1303,19 +1479,70 @@ fn value_to_sql(value: &PointValue) -> rusqlite::types::Value {
     }
 }
 
-fn read_point(row: &rusqlite::Row<'_>) -> Result<Point, Error> {
+fn count_row(rows_read: &mut usize, max_rows: usize) -> Result<(), Error> {
+    *rows_read += 1;
+    if *rows_read > max_rows {
+        return Err(QueryError::InvalidQuery(
+            "query reads too many points, narrow the range or the filters",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn kind_from_sql(
+    kind: i64,
+    monotonic: bool,
+    temporality: Temporality,
+) -> Result<MetricKind, Error> {
+    match kind {
+        KIND_GAUGE => Ok(MetricKind::Gauge),
+        KIND_SUM => Ok(MetricKind::Sum {
+            monotonic,
+            temporality,
+        }),
+        KIND_HISTOGRAM => Ok(MetricKind::Histogram { temporality }),
+        _ => Err(corrupt("kind")),
+    }
+}
+
+/// A row of `SELECT time, start_time, flags, value FROM points`.
+fn feed_point(
+    aggregator: &mut Aggregator,
+    id: u64,
+    (kind, monotonic, temporality): (i64, bool, Temporality),
+    row: &rusqlite::Row<'_>,
+) -> Result<(), Error> {
+    let value = read_value(
+        kind,
+        monotonic,
+        temporality,
+        row.get::<_, rusqlite::types::Value>(3)?,
+    )?;
+    aggregator.point(
+        id,
+        u64::try_from(row.get::<_, i64>(1)?)?,
+        u64::try_from(row.get::<_, i64>(0)?)?,
+        u32::try_from(row.get::<_, i64>(2)?)?,
+        value,
+    )?;
+    Ok(())
+}
+
+fn read_value(
+    kind: i64,
+    monotonic: bool,
+    temporality: Temporality,
+    value: rusqlite::types::Value,
+) -> Result<PointValue, Error> {
     use rusqlite::types::Value;
-    let kind: i64 = row.get(2)?;
-    let monotonic: bool = row.get(3)?;
-    let temporality = temporality_from_sql(row.get(4)?)?;
     let number = |value: Value| match value {
         Value::Integer(v) => Ok(Number::Int(v)),
         Value::Real(v) => Ok(Number::Double(v)),
         Value::Null => Ok(Number::Double(f64::NAN)),
         _ => Err(corrupt("value")),
     };
-    let value = row.get::<_, Value>(10)?;
-    let value = match kind {
+    Ok(match kind {
         KIND_GAUGE => PointValue::Gauge(number(value)?),
         KIND_SUM => PointValue::Sum {
             value: number(value)?,
@@ -1340,7 +1567,16 @@ fn read_point(row: &rusqlite::Row<'_>) -> Result<Point, Error> {
             }
         }
         _ => return Err(corrupt("kind")),
-    };
+    })
+}
+
+fn read_point(row: &rusqlite::Row<'_>) -> Result<Point, Error> {
+    let value = read_value(
+        row.get(2)?,
+        row.get(3)?,
+        temporality_from_sql(row.get(4)?)?,
+        row.get(10)?,
+    )?;
     Ok(Point {
         name: row.get::<_, String>(0)?.into(),
         unit: row.get::<_, String>(1)?.into(),
@@ -3364,5 +3600,335 @@ mod tests {
             block_on(telemetry::TraceStore::append(&store, spans)),
             Err(telemetry::Error::StorageUnavailable)
         ));
+    }
+
+    const SEC: u64 = 1_000_000_000;
+
+    fn sum_point(name: &str, time: u64, value: i64, monotonic: bool, flags: u32) -> Point {
+        Point {
+            start_time_unix_nano: 1,
+            flags,
+            ..metric(
+                name,
+                time,
+                &attrs("svc"),
+                PointValue::Sum {
+                    value: Number::Int(value),
+                    monotonic,
+                    temporality: Temporality::Cumulative,
+                },
+            )
+        }
+    }
+
+    fn counter_point(time: u64, value: i64) -> Point {
+        sum_point("m", time, value, true, 0)
+    }
+
+    fn metric_query(
+        start: u64,
+        end: u64,
+        step: u64,
+        aggregation: telemetry::Aggregation,
+    ) -> MetricQuery {
+        MetricQuery {
+            name: "m".into(),
+            start_unix_nano: start,
+            end_unix_nano: end,
+            step_nanos: step,
+            attributes: Vec::new(),
+            by: Vec::new(),
+            aggregation,
+        }
+    }
+
+    fn aggregate(dir: &Path, query: &MetricQuery, max_rows: usize) -> Result<MetricResult, Error> {
+        SqliteStore::open(dir).unwrap().aggregate_metrics(
+            query,
+            telemetry::DEFAULT_METRIC_LIMITS,
+            max_rows,
+            || false,
+        )
+    }
+
+    fn first_values(result: &MetricResult) -> Vec<Option<f64>> {
+        result.groups[0].values.clone()
+    }
+
+    fn stored(name: &str, points: Vec<Point>) -> PathBuf {
+        let dir = temp_dir(name);
+        let store = SqliteLogStore::start(&dir).unwrap();
+        write_points(&store, points);
+        dir
+    }
+
+    #[test]
+    fn one_series_on_three_days_counts_once() {
+        let dir = stored(
+            "agg_three_days",
+            vec![
+                gauge("m", 10, &attrs("svc")),
+                gauge("m", DAY + 10, &attrs("svc")),
+                gauge("m", 2 * DAY + 10, &attrs("svc")),
+            ],
+        );
+        let limits = MetricLimits {
+            series: 1,
+            ..telemetry::DEFAULT_METRIC_LIMITS
+        };
+        let query = metric_query(0, 3 * DAY, DAY, telemetry::Aggregation::Sum);
+        let result = SqliteStore::open(&dir)
+            .unwrap()
+            .aggregate_metrics(&query, limits, 100, || false)
+            .unwrap();
+        assert_eq!(first_values(&result), vec![Some(3.0); 3]);
+    }
+
+    #[test]
+    fn counter_rate_is_continuous_across_midnight() {
+        let points = (0..6)
+            .map(|i| counter_point(DAY - 25 * SEC + i * 10 * SEC, i as i64 * 100))
+            .collect();
+        let dir = stored("agg_midnight", points);
+        let query = metric_query(
+            DAY - 30 * SEC,
+            DAY + 30 * SEC,
+            10 * SEC,
+            telemetry::Aggregation::Rate,
+        );
+        let result = aggregate(&dir, &query, 100).unwrap();
+        assert_eq!(
+            first_values(&result),
+            vec![
+                None,
+                Some(10.0),
+                Some(10.0),
+                Some(10.0),
+                Some(10.0),
+                Some(10.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn baseline_is_found_in_the_previous_day_file() {
+        let dir = stored(
+            "agg_baseline_prev",
+            vec![
+                counter_point(DAY - 5 * SEC, 100),
+                counter_point(DAY + 5 * SEC, 150),
+                counter_point(DAY + 15 * SEC, 250),
+            ],
+        );
+        let query = metric_query(DAY, DAY + 20 * SEC, 10 * SEC, telemetry::Aggregation::Rate);
+        let result = aggregate(&dir, &query, 100).unwrap();
+        assert_eq!(first_values(&result), vec![Some(5.0), Some(10.0)]);
+    }
+
+    #[test]
+    fn baseline_older_than_the_baseline_days_is_not_found() {
+        let dir = stored(
+            "agg_baseline_old",
+            vec![
+                counter_point(10 * SEC, 100),
+                counter_point(2 * DAY + 5 * SEC, 150),
+                counter_point(2 * DAY + 15 * SEC, 250),
+            ],
+        );
+        let query = metric_query(
+            2 * DAY,
+            2 * DAY + 20 * SEC,
+            10 * SEC,
+            telemetry::Aggregation::Rate,
+        );
+        let result = aggregate(&dir, &query, 100).unwrap();
+        assert_eq!(first_values(&result), vec![None, Some(10.0)]);
+    }
+
+    #[test]
+    fn baseline_rows_count_toward_max_rows() {
+        let dir = stored(
+            "agg_baseline_rows",
+            vec![
+                counter_point(DAY - 5 * SEC, 100),
+                counter_point(DAY + 5 * SEC, 150),
+            ],
+        );
+        let query = metric_query(DAY, DAY + 10 * SEC, 10 * SEC, telemetry::Aggregation::Rate);
+        assert!(aggregate(&dir, &query, 1).is_err());
+        assert_eq!(
+            first_values(&aggregate(&dir, &query, 2).unwrap()),
+            vec![Some(5.0)]
+        );
+    }
+
+    #[test]
+    fn ineligible_newest_baseline_row_is_skipped() {
+        let dir = stored(
+            "agg_baseline_flag",
+            vec![
+                counter_point(DAY - 9 * SEC, 100),
+                sum_point("m", DAY - 5 * SEC, 999, true, 1),
+                counter_point(DAY + 5 * SEC, 150),
+            ],
+        );
+        let query = metric_query(DAY, DAY + 10 * SEC, 10 * SEC, telemetry::Aggregation::Rate);
+        let result = aggregate(&dir, &query, 3).unwrap();
+        assert_eq!(first_values(&result), vec![Some(5.0)]);
+    }
+
+    #[test]
+    fn name_and_attribute_filters_apply() {
+        let dir = stored(
+            "agg_filters",
+            vec![
+                gauge("m", 10, &attrs("a")),
+                gauge("m", 11, &attrs("b")),
+                gauge("other", 12, &attrs("a")),
+            ],
+        );
+        let mut query = metric_query(0, 100, 100, telemetry::Aggregation::Sum);
+        assert_eq!(
+            first_values(&aggregate(&dir, &query, 100).unwrap()),
+            vec![Some(6.0)]
+        );
+        query.attributes = vec![("service.name".into(), AnyValue::String("a".into()))];
+        assert_eq!(
+            first_values(&aggregate(&dir, &query, 100).unwrap()),
+            vec![Some(3.0)]
+        );
+        query.name = "missing".into();
+        assert!(aggregate(&dir, &query, 100).unwrap().groups.is_empty());
+    }
+
+    #[test]
+    fn histogram_series_on_a_later_day_fails_a_sum_query() {
+        let histogram = Point {
+            resource_attributes: attrs("other"),
+            ..metric(
+                "m",
+                DAY + 10,
+                &attrs("other"),
+                PointValue::Histogram {
+                    histogram: telemetry::Histogram {
+                        count: 1,
+                        sum: None,
+                        min: None,
+                        max: None,
+                        bucket_counts: vec![1, 0],
+                        explicit_bounds: vec![1.0],
+                    },
+                    temporality: Temporality::Delta,
+                },
+            )
+        };
+        let dir = stored(
+            "agg_hist_sum",
+            vec![gauge("m", 10, &attrs("svc")), histogram],
+        );
+        let query = metric_query(0, 2 * DAY, DAY, telemetry::Aggregation::Sum);
+        let err = aggregate(&dir, &query, 100).unwrap_err();
+        assert!(matches!(err, Error::Query(QueryError::InvalidQuery(_))));
+    }
+
+    #[test]
+    fn too_many_rows_fail() {
+        let dir = stored(
+            "agg_rows",
+            (1..=3).map(|t| gauge("m", t, &attrs("svc"))).collect(),
+        );
+        let query = metric_query(0, 100, 100, telemetry::Aggregation::Sum);
+        let err = aggregate(&dir, &query, 2).unwrap_err();
+        assert!(err.to_string().contains("too many points"));
+        assert!(aggregate(&dir, &query, 3).is_ok());
+    }
+
+    #[test]
+    fn cancelled_aggregation_returns_no_groups() {
+        let dir = stored(
+            "agg_cancel",
+            (1..=20).map(|t| gauge("m", t, &attrs("svc"))).collect(),
+        );
+        let query = metric_query(0, 100, 100, telemetry::Aggregation::Sum);
+        let calls = std::cell::Cell::new(0);
+        let result = SqliteStore::open(&dir)
+            .unwrap()
+            .aggregate_metrics(&query, telemetry::DEFAULT_METRIC_LIMITS, 100, || {
+                calls.set(calls.get() + 1);
+                calls.get() >= 5
+            })
+            .unwrap();
+        assert!(result.groups.is_empty());
+        assert_eq!(result.timestamps_unix_nano, vec![0]);
+        assert!(calls.get() < 20);
+    }
+
+    #[test]
+    fn metric_names_are_distinct_sorted_and_capped() {
+        let dir = stored(
+            "agg_names",
+            vec![
+                gauge("b", 10, &attrs("svc")),
+                gauge("a", 11, &attrs("svc")),
+                gauge("c", DAY + 10, &attrs("svc")),
+                gauge("a", DAY + 11, &attrs("svc")),
+                gauge("d", 2 * DAY + 10, &attrs("svc")),
+            ],
+        );
+        let reader = SqliteStore::open(&dir).unwrap();
+        let names = |limit| reader.metric_names(0..3 * DAY, limit, || false).unwrap();
+        assert_eq!(names(10), ["a", "b", "c", "d"]);
+        assert_eq!(names(2), ["a", "b"]);
+        assert_eq!(
+            reader.metric_names(DAY..2 * DAY, 10, || false).unwrap(),
+            ["a", "c"]
+        );
+    }
+
+    #[test]
+    fn p95_over_a_stored_cumulative_histogram() {
+        let histogram = |time, counts: Vec<u64>| Point {
+            start_time_unix_nano: 1,
+            ..metric(
+                "m",
+                time,
+                &attrs("svc"),
+                PointValue::Histogram {
+                    histogram: telemetry::Histogram {
+                        count: counts.iter().sum(),
+                        sum: None,
+                        min: None,
+                        max: None,
+                        bucket_counts: counts,
+                        explicit_bounds: vec![0.1, 0.5, 1.0],
+                    },
+                    temporality: Temporality::Cumulative,
+                },
+            )
+        };
+        let dir = stored(
+            "agg_p95",
+            vec![
+                histogram(95 * SEC, vec![0, 0, 0, 0]),
+                histogram(105 * SEC, vec![10, 80, 10, 0]),
+            ],
+        );
+        let query = metric_query(100 * SEC, 110 * SEC, 10 * SEC, telemetry::Aggregation::P95);
+        let value = first_values(&aggregate(&dir, &query, 100).unwrap())[0].unwrap();
+        assert!((value - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn up_down_counter_decrease_is_read_as_last() {
+        let dir = stored(
+            "agg_updown",
+            vec![
+                sum_point("m", 105 * SEC, 10, false, 0),
+                sum_point("m", 115 * SEC, 4, false, 0),
+            ],
+        );
+        let query = metric_query(100 * SEC, 130 * SEC, 10 * SEC, telemetry::Aggregation::Last);
+        let result = aggregate(&dir, &query, 100).unwrap();
+        assert_eq!(first_values(&result), vec![Some(10.0), Some(4.0), None]);
     }
 }
