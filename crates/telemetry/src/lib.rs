@@ -1,3 +1,5 @@
+mod metrics;
+pub use metrics::*;
 mod query;
 pub use query::*;
 mod disk;

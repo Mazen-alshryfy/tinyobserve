@@ -71,7 +71,7 @@ impl<S: LogStore> Search<S> {
     }
 }
 
-fn has(attributes: &[KeyValue], key: &str, value: &AnyValue) -> bool {
+pub(crate) fn has(attributes: &[KeyValue], key: &str, value: &AnyValue) -> bool {
     attributes
         .iter()
         .any(|kv| kv.key == key && kv.value.as_ref() == Some(value))
