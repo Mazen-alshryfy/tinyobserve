@@ -101,7 +101,7 @@ narrow: | tinyobserve                [Sign out] |
 +---------------------------------------------------------------------------+
 ```
 
-- Form: same flex-wrap row as the logs filters, gap `--space-4`, fields aligned on their bottom edge. Widths: Time range `12rem`, Metric `flex: 1 1 16rem`, Aggregation `10rem`, Step `10rem`, Group by `flex: 1 1 12rem`. Show chart is the primary button at the end of the row. Custom From and To get their own full row under it, as on the logs page. More filters is a `<details>` on the last row.
+- Form: same flex-wrap row as the logs filters, gap `--space-4`, fields aligned on their bottom edge. Widths: Time range `12rem`, Metric `flex: 1 1 16rem`, Aggregation `10rem`, Step `12rem`, Group by `flex: 1 1 12rem`. Show chart is the primary button at the end of the row. Custom From and To get their own full row under it, as on the logs page. More filters is a `<details>` on the last row.
 - On tablet widths (48rem to about 70rem) the row wraps into two or three lines. That is expected; field order stays the same.
 - Chart: full main-column width, height `--chart-height`. No border, `--color-bg` behind the plot.
 - Readout line: `--text-small`, `--color-text-muted`, above the legend. "At 13:42" while the cursor is on the chart, "Latest values" otherwise.
