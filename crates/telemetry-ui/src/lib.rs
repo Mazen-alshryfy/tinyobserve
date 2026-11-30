@@ -66,6 +66,13 @@ mod tests {
     }
 
     #[test]
+    fn assets_have_no_em_dash() {
+        for body in [INDEX, CSS, JS, FAVICON] {
+            assert!(!String::from_utf8_lossy(body).contains('\u{2014}'));
+        }
+    }
+
+    #[test]
     fn script_uses_no_html_parsing_sink() {
         for body in [JS, UPLOT] {
             let script = String::from_utf8_lossy(body);
