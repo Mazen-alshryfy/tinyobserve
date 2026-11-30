@@ -159,7 +159,7 @@ tinyobserve answers 413 in these cases:
 - The request holds more than 50,000 records.
 - The body is over 4 MiB, or over 8 MiB once decoded.
 - The records, once expanded in memory, exceed a 16 MiB budget. Each record counts the resource and scope data it shares with its batch, so this can happen below 8 MiB decoded when large resource attributes repeat across many records.
-- The request holds more than 200,000 nested items. Each resource, group of records, record, attribute and value counts as one item.
+- The request holds more than 200,000 nested protobuf messages (resources, groups of records, records, attributes and their values, including array and key-value list values).
 
 The collector does not retry a batch rejected with 413, so those logs are lost. Keep `send_batch_max_size` modest to stay under these limits. At 2048 records, a batch stays under the 8 MiB decoded limit while records average under 4 KiB. Lower the value if your records are larger, or carry large resource attributes or many attributes.
 
