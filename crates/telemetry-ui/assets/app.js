@@ -217,6 +217,7 @@ function pretty(value) {
 }
 
 function valueNode(value) {
+  if (value instanceof Node) return value;
   if (value !== null && typeof value === "object") return el("pre", "", pretty(value));
   return document.createTextNode(String(value));
 }
@@ -242,13 +243,26 @@ function entries(object) {
     .map((key) => [key, object[key]]);
 }
 
+const realId = (id, size) => new RegExp(`^[0-9a-f]{${size}}$`, "i").test(id) && !/^0+$/.test(id);
+
+function traceValue(log) {
+  const id = log.trace_id;
+  if (!realId(id, 32)) return id;
+  const link = el("a", "", "Open trace");
+  const params = rangeParams($("range").value, $("from").value, $("to").value);
+  link.href = `/traces?${params}#trace=${id}${realId(log.span_id, 16) ? "&span=" + log.span_id : ""}`;
+  const box = el("span");
+  box.append(id, " ", link);
+  return box;
+}
+
 function details(log) {
   const stamp = (nanos) => day(new Date(millis(nanos))) + " " + clock(new Date(millis(nanos))) + " (" + utc(nanos) + ")";
   const info = [["Time", stamp(log.time_unix_nano)]];
   if (log.observed_time_unix_nano !== "0") info.push(["Observed time", stamp(log.observed_time_unix_nano)]);
   info.push(["Severity", `${log.severity_text} (${log.severity_number})`]);
   if (log.scope_name || log.scope_version) info.push(["Scope", `${log.scope_name} ${log.scope_version}`.trim()]);
-  if (log.trace_id) info.push(["Trace ID", log.trace_id]);
+  if (log.trace_id) info.push(["Trace ID", traceValue(log)]);
   if (log.span_id) info.push(["Span ID", log.span_id]);
   if (log.flags) info.push(["Flags", log.flags]);
 
