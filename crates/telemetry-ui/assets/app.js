@@ -155,6 +155,7 @@ async function signIn(event) {
       $(PAGE + "-title").focus();
       if (PAGE === "logs") search();
       else if (PAGE === "metrics") startMetrics();
+      else startTraces();
     }
   } catch (err) {
     fail("Error: " + NETWORK_ERROR);
@@ -788,6 +789,18 @@ function load(src, error) {
   return loaded[src];
 }
 
+const TRACES_ERROR = "The traces page did not load. Reload the page, then try again.";
+
+function startTraces() {
+  Promise.all([load("/traces.css", TRACES_ERROR), load("/traces.js", TRACES_ERROR)]).then(
+    () => window.routeTraces(),
+    () => {
+      setStatus(TRACES_ERROR);
+      $("traces-status").focus();
+    },
+  );
+}
+
 function clearChart() {
   plot?.destroy();
   plot = view = null;
@@ -1041,6 +1054,7 @@ if (PAGE === "logs") {
   syncRange();
   updateNav();
   showView("traces");
+  startTraces();
 } else {
   moveFields();
   readUrl();

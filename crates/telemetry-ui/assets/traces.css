@@ -1,0 +1,140 @@
+#traces-form .field-op,
+#traces-form .field-dur,
+#traces-form .field-check {
+  order: 3;
+}
+
+#traces-search {
+  order: 7;
+  width: 100%;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--target);
+}
+
+.field .check input {
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--color-accent);
+}
+
+.traces {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.traces[aria-busy="true"] {
+  opacity: 0.6;
+}
+
+.traces li {
+  border-bottom: 1px solid var(--color-border);
+}
+
+.traces a {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  grid-template-areas: "time sev . dur" "svc name name spans";
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  min-height: var(--target);
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text);
+  font-size: var(--text-small);
+  text-decoration: none;
+}
+
+.traces a:hover {
+  background: var(--color-surface);
+}
+
+.traces time {
+  grid-area: time;
+  color: var(--color-text-muted);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.traces .sev {
+  grid-area: sev;
+}
+
+.traces .svc {
+  grid-area: svc;
+}
+
+.tname {
+  grid-area: name;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+.traces .muted {
+  color: var(--color-text-muted);
+}
+
+.dur,
+.spans {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.dur {
+  grid-area: dur;
+  font-family: var(--font-mono);
+}
+
+.spans {
+  grid-area: spans;
+}
+
+@media (min-width: 48rem) {
+  #traces-form .field-op,
+  #traces-form .field-dur,
+  #traces-form .field-check {
+    order: 1;
+  }
+
+  #traces-form .field-op {
+    flex: 1 1 14rem;
+  }
+
+  #traces-form .field-dur {
+    flex: 0 0 10rem;
+  }
+
+  #traces-form .field-check {
+    flex: 0 0 auto;
+    margin-top: calc(var(--leading) * 1rem + var(--space-1));
+  }
+
+  #traces-search {
+    order: 2;
+    width: auto;
+    margin-top: calc(var(--leading) * 1rem + var(--space-1));
+  }
+
+  .traces a {
+    grid-template-columns: 23ch calc(5ch + 2 * var(--space-1)) minmax(6rem, 12rem) minmax(0, 1fr) 8ch 9ch;
+    grid-template-areas: "time sev svc name dur spans";
+  }
+
+  .tname {
+    display: block;
+    line-clamp: none;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

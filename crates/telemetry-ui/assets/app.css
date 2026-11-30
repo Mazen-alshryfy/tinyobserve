@@ -41,6 +41,10 @@
   --color-grid: #d9dce1;
   --chart-height: 15rem;
   --chart-line: 2px;
+  --bar-height: 0.5rem;
+  --bar-min: 2px;
+  --indent: 0.75rem;
+  --indent-cap: 4;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -656,6 +660,7 @@ h2 {
 
   :root {
     --chart-height: 20rem;
+    --indent-cap: 16;
   }
 
   .gval {
