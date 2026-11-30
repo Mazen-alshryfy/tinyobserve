@@ -375,6 +375,36 @@ impl SqliteStore {
         Ok(Dropped::Days(expired.len()))
     }
 
+    /// Deletes the oldest day found across all signals, from every signal that has it.
+    /// Never deletes today or later days. Returns the deleted day index, or `None`.
+    pub fn drop_oldest(&mut self, now_unix_nano: u64) -> Result<Option<u64>, Error> {
+        let files = Arc::clone(&self.files);
+        let _guard = lock(&files);
+        let today = now_unix_nano / NANOS_PER_DAY;
+        let mut inventories = Vec::new();
+        for signal in Signal::ALL {
+            let dir = self.root.join(signal.as_str());
+            let days = owned_days(&dir, today)?;
+            inventories.push((dir, days));
+        }
+        let Some(oldest) = inventories
+            .iter()
+            .filter_map(|(_, days)| days.keys().next().copied())
+            .filter(|index| *index < today)
+            .min()
+        else {
+            return Ok(None);
+        };
+
+        self.connections.clear();
+        for (dir, days) in &inventories {
+            if let Some(owned) = days.get(&oldest) {
+                remove_day(dir, oldest, owned)?;
+            }
+        }
+        Ok(Some(oldest))
+    }
+
     // Sidecars left by a deleted day would be replayed into a fresh file of the same name.
     fn clear_stale_sidecars(&self, main: &Path) -> Result<(), Error> {
         match fs::symlink_metadata(main) {
@@ -1787,6 +1817,117 @@ mod tests {
         let resource = attrs("svc");
         assert!(store.append(&[record(10, &resource)]).is_err());
         assert!(!dir.join("1970-01-01.sqlite").exists());
+    }
+
+    fn signal_dir(store: &SqliteStore, signal: Signal) -> PathBuf {
+        let dir = store.root.join(signal.as_str());
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn oldest_day_across_signals_goes_first() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_first")).unwrap();
+        let logs = signal_dir(&store, Signal::Logs);
+        let metrics = signal_dir(&store, Signal::Metrics);
+        put_days(&logs, &[3, 10]);
+        put_days(&metrics, &[2, 10]);
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(2));
+        assert_eq!(mains(&metrics), [10]);
+        assert_eq!(mains(&logs), [3, 10]);
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(3));
+        assert_eq!(mains(&logs), [10]);
+    }
+
+    #[test]
+    fn same_day_is_removed_from_every_signal() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_all")).unwrap();
+        let logs = signal_dir(&store, Signal::Logs);
+        let metrics = signal_dir(&store, Signal::Metrics);
+        let traces = signal_dir(&store, Signal::Traces);
+        for dir in [&logs, &metrics] {
+            put_days(dir, &[2, 5]);
+        }
+        put_days(&traces, &[5, 10]);
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(2));
+        assert_eq!(mains(&logs), [5]);
+        assert_eq!(mains(&metrics), [5]);
+        assert_eq!(mains(&traces), [5, 10]);
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(5));
+        assert_eq!(mains(&logs), []);
+        assert_eq!(mains(&metrics), []);
+        assert_eq!(mains(&traces), [10]);
+    }
+
+    #[test]
+    fn today_and_later_days_are_never_dropped() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_today")).unwrap();
+        let logs = signal_dir(&store, Signal::Logs);
+        let metrics = signal_dir(&store, Signal::Metrics);
+        put_days(&logs, &[10, 11]);
+        put_days(&metrics, &[10]);
+        assert_eq!(store.drop_oldest(10 * DAY + 5).unwrap(), None);
+        assert_eq!(mains(&logs), [10, 11]);
+        assert_eq!(mains(&metrics), [10]);
+    }
+
+    #[test]
+    fn missing_signal_dirs_are_skipped() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_missing")).unwrap();
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), None);
+    }
+
+    #[test]
+    fn foreign_entries_of_an_old_day_stay() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_foreign")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[0, 10]);
+        put(&dir, "1970-01-01.sqlite.bak");
+        put(&dir, "1970-01-01.txt");
+        put(&dir, "1970-1-01.sqlite");
+        put(&dir, "x1970-01-01.sqlite");
+        put(&dir, "target.bin");
+        fs::create_dir(dir.join("1970-01-01.sqlite-wal")).unwrap();
+        std::os::unix::fs::symlink(dir.join("target.bin"), dir.join("1970-01-01.sqlite-shm"))
+            .unwrap();
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(0));
+        assert_eq!(
+            names(&dir),
+            [
+                "1970-01-01.sqlite-shm",
+                "1970-01-01.sqlite-wal",
+                "1970-01-01.sqlite.bak",
+                "1970-01-01.txt",
+                "1970-01-11.sqlite",
+                "1970-1-01.sqlite",
+                "target.bin",
+                "x1970-01-01.sqlite",
+            ]
+        );
+    }
+
+    #[test]
+    fn orphan_sidecars_of_an_old_day_are_removed() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_orphans")).unwrap();
+        let dir = logs_dir(&store);
+        put_days(&dir, &[10]);
+        put(&dir, "1970-01-01.sqlite-wal");
+        put(&dir, "1970-01-01.sqlite-shm");
+        assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(0));
+        assert_eq!(names(&dir), ["1970-01-11.sqlite"]);
+    }
+
+    #[test]
+    fn append_for_today_works_after_drop_oldest() {
+        let mut store = SqliteStore::open(&temp_dir("oldest_append")).unwrap();
+        let resource = attrs("svc");
+        let old = record(2 * DAY, &resource);
+        let today = record(10 * DAY + 1, &resource);
+        store.append(&[old]).unwrap();
+        assert_eq!(store.drop_oldest(10 * DAY + 2).unwrap(), Some(2));
+        store.append(std::slice::from_ref(&today)).unwrap();
+        assert_eq!(store.drop_oldest(10 * DAY + 2).unwrap(), None);
+        assert_eq!(store.scan(0..11 * DAY).unwrap(), [today]);
     }
 
     fn drop_through_port(
