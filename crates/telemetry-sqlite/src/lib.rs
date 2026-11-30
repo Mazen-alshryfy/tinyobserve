@@ -260,16 +260,18 @@ impl SqliteLogStore {
         let mut store = SqliteStore::open(data_dir)?;
         let reader = store.reader();
         let (reads, mut read_queue) = mpsc::channel::<ReadJob>(READ_QUEUE_DEPTH);
-        thread::spawn(move || {
-            while let Some((query, limit, after, reply)) = read_queue.blocking_recv() {
-                let result = reader
-                    .search(&query, limit, after, DEFAULT_BUDGET, || reply.is_closed())
-                    .map_err(|err| err.to_string());
-                let _ = reply.send(result);
-            }
-        });
+        thread::Builder::new()
+            .name("storage-reader".into())
+            .spawn(move || {
+                while let Some((query, limit, after, reply)) = read_queue.blocking_recv() {
+                    let result = reader
+                        .search(&query, limit, after, DEFAULT_BUDGET, || reply.is_closed())
+                        .map_err(|err| err.to_string());
+                    let _ = reply.send(result);
+                }
+            })?;
         let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
-        thread::spawn(move || {
+        thread::Builder::new().name("storage-writer".into()).spawn(move || {
             while let Some(job) = queue.blocking_recv() {
                 match job {
                     Job::Append(records, reply) => {
@@ -326,12 +328,22 @@ impl SqliteLogStore {
                     }
                 }
             }
-        });
+        })?;
         Ok(Self {
             jobs,
             reads,
             data_dir: Arc::from(data_dir),
         })
+    }
+
+    /// Resolves once the writer thread is gone.
+    pub async fn writer_stopped(&self) {
+        self.jobs.closed().await
+    }
+
+    /// Resolves once the reader thread is gone.
+    pub async fn reader_stopped(&self) {
+        self.reads.closed().await
     }
 }
 
@@ -1440,6 +1452,8 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::task::{Context, Waker};
     const DAY: u64 = NANOS_PER_DAY;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1726,6 +1740,29 @@ mod tests {
             vec![record(1, &resource)],
         ));
         assert!(matches!(result, Err(telemetry::Error::StorageUnavailable)));
+        block_on(store.writer_stopped());
+    }
+
+    #[test]
+    fn live_threads_are_not_reported_stopped() {
+        let (jobs, _jobs_queue) = mpsc::channel(1);
+        let (reads, _read_queue) = mpsc::channel(1);
+        let store = SqliteLogStore {
+            jobs,
+            reads,
+            data_dir: Arc::from(Path::new(".")),
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            std::pin::pin!(store.writer_stopped())
+                .poll(&mut cx)
+                .is_pending()
+        );
+        assert!(
+            std::pin::pin!(store.reader_stopped())
+                .poll(&mut cx)
+                .is_pending()
+        );
     }
 
     fn scan_all(store: &SqliteLogStore) -> Result<Page, QueryError> {
@@ -1746,6 +1783,7 @@ mod tests {
             scan_all(&store),
             Err(QueryError::StorageUnavailable)
         ));
+        block_on(store.reader_stopped());
     }
 
     #[test]
