@@ -23,6 +23,7 @@ systemd-units = { unit-scripts = "../../deploy", enable = true, start = true, re
 [features]
 default = ["ui"]
 ui = ["dep:tinyobserve-telemetry-ui"]
+fault-injection = ["tinyobserve-telemetry-sqlite/fault-injection"]
 
 [dependencies]
 anyhow = { workspace = true }

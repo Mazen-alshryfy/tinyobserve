@@ -68,18 +68,31 @@ fn run(config: Config) -> anyhow::Result<()> {
             .await
             .map_err(|err| anyhow::anyhow!("cannot listen on ingest.listen {ingest_addr}: {err}"))
     };
-    match config.api {
-        Some(api) => {
-            let api_addr = api.listen;
-            let search = async move {
-                tinyobserve_telemetry_api::serve(api, Search::new(store), assets())
-                    .await
-                    .map_err(|err| anyhow::anyhow!("cannot listen on api.listen {api_addr}: {err}"))
-            };
-            runtime.block_on(async { tokio::try_join!(ingest, search) })?;
+    let watched = store.clone();
+    let servers = async move {
+        match config.api {
+            Some(api) => {
+                let api_addr = api.listen;
+                let search = async move {
+                    tinyobserve_telemetry_api::serve(api, Search::new(store), assets())
+                        .await
+                        .map_err(|err| {
+                            anyhow::anyhow!("cannot listen on api.listen {api_addr}: {err}")
+                        })
+                };
+                tokio::try_join!(ingest, search).map(|_| ())
+            }
+            None => ingest.await,
         }
-        None => runtime.block_on(ingest)?,
-    }
+    };
+    // Exiting non-zero lets systemd Restart=on-failure bring the storage threads back.
+    runtime.block_on(async {
+        tokio::select! {
+            result = servers => result,
+            () = watched.writer_stopped() => Err(anyhow::anyhow!("storage writer stopped")),
+            () = watched.reader_stopped() => Err(anyhow::anyhow!("storage reader stopped")),
+        }
+    })?;
     Ok(())
 }
 

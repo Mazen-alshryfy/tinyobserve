@@ -138,6 +138,8 @@ systemctl is-active tinyobserve
 
 The output is `active`. Reboot the VM once and run `systemctl is-active tinyobserve` again. The service must come back without a manual step.
 
+tinyobserve also exits with status 1 when its storage writer stops (after a crash or after 6 failed writes in a row) or when its storage reader stops. The same policy restarts it after 5 seconds. The log shows `storage writer stopped` or `storage reader stopped`.
+
 ## 4. Configure the collector
 
 Create the queue directory and make it writable by the collector user. The user name depends on how you installed the collector. `otelcol-contrib` is the name used by the distribution packages.

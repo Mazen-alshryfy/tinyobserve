@@ -39,3 +39,7 @@ jobs:
         run: cargo build -p tinyobserve --no-default-features --locked
       - name: Test without the UI
         run: cargo test -p tinyobserve --no-default-features --locked
+      - name: Clippy with fault injection
+        run: cargo clippy -p tinyobserve --features fault-injection --all-targets --locked -- -D warnings
+      - name: Test a dead writer
+        run: cargo test -p tinyobserve --features fault-injection --locked --test ingest writer
