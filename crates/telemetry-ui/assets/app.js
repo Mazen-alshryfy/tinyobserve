@@ -7,19 +7,21 @@ const SEVERITIES = [[21, "FATAL"], [17, "ERROR"], [13, "WARN"], [9, "INFO"], [5,
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const SESSION_ENDED = "Your session has ended. Enter the token again.";
 const NETWORK_ERROR = "Can't reach tinyobserve. Check your connection, then try again.";
+const SEARCH_SLOW = "The search took too long. Try a shorter time range or add a filter.";
 const BUSY_SENTENCES = {
-  "search timed out": "The search took too long. Try a shorter time range or add a filter.",
+  "search timed out": SEARCH_SLOW,
+  "storage read timed out": SEARCH_SLOW,
   "too many requests in flight": "The server is busy with other searches. Try again in a moment.",
   "query timed out": "The query took too long. Try a shorter time range, a larger step or a filter.",
   "storage is not available":
-    "The log storage is not available. Check that tinyobserve is running correctly, then try again.",
+    "The storage is not available. Check that tinyobserve is running correctly, then try again.",
 };
 
 const $ = (id) => document.getElementById(id);
 const MAX_RANGE = 31 * 86400 * 1000;
 const ROW_CAP = 5000;
-const PAGE = location.pathname === "/metrics" ? "metrics" : "logs";
-const TITLES = { signin: "Sign in", logs: "Logs", metrics: "Metrics" };
+const PAGE = { "/metrics": "metrics", "/traces": "traces" }[location.pathname] || "logs";
+const TITLES = { signin: "Sign in", logs: "Logs", metrics: "Metrics", traces: "Traces" };
 const state = { names: null, metrics: [], ran: false, controller: null, services: new Set(), query: null, last: null, cursor: null, count: 0, loading: false };
 
 function el(tag, className, text) {
@@ -97,12 +99,14 @@ function showView(name) {
   $("signin-view").hidden = name !== "signin";
   $("logs-view").hidden = name !== "logs";
   $("metrics-view").hidden = name !== "metrics";
+  $("traces-view").hidden = name !== "traces";
   document.title = TITLES[name] + " · tinyobserve";
 }
 
 function showSignin(notice) {
   state.controller?.abort();
   state.names?.abort();
+  window.routeTraces?.reset();
   showView("signin");
   $("signin-notice").hidden = !notice;
   $("signin-notice").textContent = notice || "";
@@ -151,7 +155,8 @@ async function signIn(event) {
       showView(PAGE);
       $(PAGE + "-title").focus();
       if (PAGE === "logs") search();
-      else startMetrics();
+      else if (PAGE === "metrics") startMetrics();
+      else startTraces();
     }
   } catch (err) {
     fail("Error: " + NETWORK_ERROR);
@@ -213,6 +218,7 @@ function pretty(value) {
 }
 
 function valueNode(value) {
+  if (value instanceof Node) return value;
   if (value !== null && typeof value === "object") return el("pre", "", pretty(value));
   return document.createTextNode(String(value));
 }
@@ -238,13 +244,26 @@ function entries(object) {
     .map((key) => [key, object[key]]);
 }
 
+const realId = (id, size) => new RegExp(`^[0-9a-f]{${size}}$`, "i").test(id) && !/^0+$/.test(id);
+
+function traceValue(log) {
+  const id = log.trace_id;
+  if (!realId(id, 32)) return id;
+  const link = el("a", "", "Open trace");
+  const params = rangeParams($("range").value, $("from").value, $("to").value);
+  link.href = `/traces?${params}#trace=${id}${realId(log.span_id, 16) ? "&span=" + log.span_id : ""}`;
+  const box = el("span");
+  box.append(id, " ", link);
+  return box;
+}
+
 function details(log) {
   const stamp = (nanos) => day(new Date(millis(nanos))) + " " + clock(new Date(millis(nanos))) + " (" + utc(nanos) + ")";
   const info = [["Time", stamp(log.time_unix_nano)]];
   if (log.observed_time_unix_nano !== "0") info.push(["Observed time", stamp(log.observed_time_unix_nano)]);
   info.push(["Severity", `${log.severity_text} (${log.severity_number})`]);
   if (log.scope_name || log.scope_version) info.push(["Scope", `${log.scope_name} ${log.scope_version}`.trim()]);
-  if (log.trace_id) info.push(["Trace ID", log.trace_id]);
+  if (log.trace_id) info.push(["Trace ID", traceValue(log)]);
   if (log.span_id) info.push(["Span ID", log.span_id]);
   if (log.flags) info.push(["Flags", log.flags]);
 
@@ -404,7 +423,7 @@ function updateNav() {
   const params = rangeParams($("range").value, $("from").value, $("to").value);
   for (const link of document.querySelectorAll(".pages a")) {
     if (link.dataset.page === PAGE) link.setAttribute("aria-current", "page");
-    else link.href = (PAGE === "logs" ? "/metrics?" : "/?") + params;
+    else link.search = params;
   }
 }
 
@@ -438,7 +457,7 @@ function readUrl() {
 }
 
 function setStatus(text) {
-  $(PAGE === "logs" ? "status" : "metrics-status").textContent = text;
+  $(PAGE === "logs" ? "status" : PAGE + "-status").textContent = text;
 }
 
 function showError(sentence, more) {
@@ -766,21 +785,35 @@ const DASHES = [[], [8, 4], [2, 4]];
 const DASH_STYLES = ["solid", "dashed", "dotted"];
 let view = null;
 let plot = null;
-let uplotLoad = null;
+const loaded = {};
 
-function loadUplot() {
-  uplotLoad ??= new Promise((done, fail) => {
-    const script = el("script");
-    script.src = "/uplot.js";
-    script.onload = done;
-    script.onerror = () => {
-      uplotLoad = null;
-      script.remove();
-      fail(LIB_ERROR);
+function load(src, error) {
+  loaded[src] ??= new Promise((done, fail) => {
+    const css = src.endsWith(".css");
+    const node = el(css ? "link" : "script");
+    if (css) node.rel = "stylesheet";
+    node[css ? "href" : "src"] = src;
+    node.onload = done;
+    node.onerror = () => {
+      delete loaded[src];
+      node.remove();
+      fail(error);
     };
-    document.head.append(script);
+    document.head.append(node);
   });
-  return uplotLoad;
+  return loaded[src];
+}
+
+const TRACES_ERROR = "The traces page did not load. Reload the page, then try again.";
+
+function startTraces() {
+  Promise.all([load("/traces.css", TRACES_ERROR), load("/traces.js", TRACES_ERROR)]).then(
+    () => window.routeTraces(),
+    () => {
+      setStatus(TRACES_ERROR);
+      $("traces-status").focus();
+    },
+  );
 }
 
 function clearChart() {
@@ -963,7 +996,7 @@ async function runQuery() {
     }
     if (!response.ok) return await queryFailure(response);
     const data = await response.json();
-    if (data.groups.length) await loadUplot();
+    if (data.groups.length) await load("/uplot.js", LIB_ERROR);
     if (controller.signal.aborted) return;
     history.replaceState(null, "", "?" + query.url);
     updateNav();
@@ -1004,6 +1037,7 @@ $("tz-name").textContent = TZ;
 $("signin-form").addEventListener("submit", signIn);
 $("signout-button").addEventListener("click", signOut);
 $("metrics-signout-button").addEventListener("click", signOut);
+$("traces-signout-button").addEventListener("click", signOut);
 $("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   search();
@@ -1030,6 +1064,12 @@ if (PAGE === "logs") {
   updateSummary();
   updateNav();
   search();
+} else if (PAGE === "traces") {
+  readUrl();
+  syncRange();
+  updateNav();
+  showView("traces");
+  startTraces();
 } else {
   moveFields();
   readUrl();
