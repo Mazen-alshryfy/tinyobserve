@@ -157,8 +157,30 @@ impl Cell {
 
 #[derive(Clone, Copy)]
 struct Previous {
-    value: f64,
+    value: Number,
     start_time: u64,
+}
+
+fn as_f64(n: Number) -> f64 {
+    match n {
+        Number::Int(i) => i as f64,
+        Number::Double(d) => d,
+    }
+}
+
+/// Exact when both are integers, so counters above 2^53 keep their order.
+fn is_below(a: Number, b: Number) -> bool {
+    match (a, b) {
+        (Number::Int(a), Number::Int(b)) => a < b,
+        _ => as_f64(a) < as_f64(b),
+    }
+}
+
+fn difference(a: Number, b: Number) -> f64 {
+    match (a, b) {
+        (Number::Int(a), Number::Int(b)) => (i128::from(a) - i128::from(b)) as f64,
+        _ => as_f64(a) - as_f64(b),
+    }
 }
 
 /// A zero start time means unknown and never breaks continuity.
@@ -166,7 +188,7 @@ fn continues(previous_start: u64, start: u64) -> bool {
     previous_start == 0 || start == 0 || previous_start == start
 }
 
-fn increase(kind: MetricKind, previous: Option<Previous>, start: u64, v: f64) -> Option<f64> {
+fn increase(kind: MetricKind, previous: Option<Previous>, start: u64, n: Number) -> Option<f64> {
     let MetricKind::Sum {
         monotonic,
         temporality,
@@ -175,18 +197,18 @@ fn increase(kind: MetricKind, previous: Option<Previous>, start: u64, v: f64) ->
         return None;
     };
     if temporality == Temporality::Delta {
-        return Some(v);
+        return Some(as_f64(n));
     }
     let previous = previous?;
     let continues = continues(previous.start_time, start);
     if monotonic {
-        Some(if continues && v >= previous.value {
-            v - previous.value
+        Some(if continues && !is_below(n, previous.value) {
+            difference(n, previous.value)
         } else {
-            v
+            as_f64(n)
         })
     } else {
-        continues.then_some(v - previous.value)
+        continues.then(|| difference(n, previous.value))
     }
 }
 
@@ -276,18 +298,27 @@ fn size_of_value(value: &AnyValue) -> usize {
         }
 }
 
-fn labels_size(labels: &[(String, Option<AnyValue>)]) -> usize {
+/// Takes the fields apart so labels borrowed from the query stay usable.
+fn charge(used: &mut usize, limit: usize, bytes: usize) -> Result<(), QueryError> {
+    *used = used
+        .checked_add(bytes)
+        .filter(|used| *used <= limit)
+        .ok_or(QueryError::InvalidQuery(TOO_MUCH_MEMORY))?;
+    Ok(())
+}
+
+fn labels_size(labels: &[(&str, Option<&AnyValue>)]) -> usize {
     labels
         .iter()
-        .map(|(key, value)| NODE_BYTES + key.len() + value.as_ref().map_or(0, size_of_value))
+        .map(|(key, value)| NODE_BYTES + key.len() + value.map_or(0, size_of_value))
         .sum()
 }
 
-fn first_value(key: &str, lists: [&[KeyValue]; 2]) -> Option<AnyValue> {
+fn first_value<'a>(key: &str, lists: [&'a [KeyValue]; 2]) -> Option<&'a AnyValue> {
     lists
         .iter()
         .find_map(|list| list.iter().find(|kv| kv.key == key))
-        .and_then(|kv| kv.value.clone())
+        .and_then(|kv| kv.value.as_ref())
 }
 
 impl Aggregator {
@@ -309,12 +340,7 @@ impl Aggregator {
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), QueryError> {
-        self.used = self
-            .used
-            .checked_add(bytes)
-            .filter(|used| *used <= self.limits.bytes)
-            .ok_or(QueryError::InvalidQuery(TOO_MUCH_MEMORY))?;
-        Ok(())
+        charge(&mut self.used, self.limits.bytes, bytes)
     }
 
     /// `false` means the series does not match the filters. A tracked id is kept as is.
@@ -354,18 +380,24 @@ impl Aggregator {
                 "query matches too many series, add filters",
             ));
         }
-        let labels: Vec<_> = self
+        let labels: Vec<(&str, Option<&AnyValue>)> = self
             .query
             .by
             .iter()
             .map(|key| {
                 (
-                    key.clone(),
+                    key.as_str(),
                     first_value(key, [attributes, resource_attributes]),
                 )
             })
             .collect();
-        let group = match self.groups.iter().position(|g| g.labels == labels) {
+        let same = |g: &GroupState| {
+            g.labels
+                .iter()
+                .zip(&labels)
+                .all(|((k, v), (key, value))| k.as_str() == *key && v.as_ref() == *value)
+        };
+        let group = match self.groups.iter().position(same) {
             Some(group) => group,
             None => {
                 if self.groups.len() >= self.limits.groups {
@@ -378,12 +410,25 @@ impl Aggregator {
                 } else {
                     CELL_BYTES
                 };
+                let per_step = per_step + size_of::<Option<f64>>();
+                let timestamps = if self.groups.is_empty() {
+                    self.steps.saturating_mul(size_of::<u64>())
+                } else {
+                    0
+                };
                 let cells = self.steps.saturating_mul(per_step);
-                self.charge(
+                charge(
+                    &mut self.used,
+                    self.limits.bytes,
                     GROUP_BYTES
                         .saturating_add(labels_size(&labels))
-                        .saturating_add(cells),
+                        .saturating_add(cells)
+                        .saturating_add(timestamps),
                 )?;
+                let labels = labels
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.cloned()))
+                    .collect();
                 self.groups.push(GroupState {
                     labels,
                     cells: vec![Cell::default(); self.steps],
@@ -445,11 +490,8 @@ impl Aggregator {
         flags: u32,
         value: PointValue,
     ) -> Result<(), QueryError> {
-        let v = match value {
-            PointValue::Gauge(n) | PointValue::Sum { value: n, .. } => match n {
-                Number::Int(i) => i as f64,
-                Number::Double(d) => d,
-            },
+        let n = match value {
+            PointValue::Gauge(n) | PointValue::Sum { value: n, .. } => n,
             PointValue::Histogram { histogram, .. } => {
                 return self.histogram_point(
                     id,
@@ -460,6 +502,7 @@ impl Aggregator {
                 );
             }
         };
+        let v = as_f64(n);
         let Some(state) = self.series.get_mut(&id) else {
             return Ok(());
         };
@@ -478,7 +521,7 @@ impl Aggregator {
         if time_unix_nano < query.start_unix_nano {
             if rate && state.previous.is_none() {
                 state.previous = Some(Previous {
-                    value: v,
+                    value: n,
                     start_time: start_time_unix_nano,
                 });
                 state.last_time = Some(time_unix_nano);
@@ -496,10 +539,10 @@ impl Aggregator {
         state.last_time = Some(time_unix_nano);
         if rate {
             let previous = state.previous.replace(Previous {
-                value: v,
+                value: n,
                 start_time: start_time_unix_nano,
             });
-            if let Some(inc) = increase(state.kind, previous, start_time_unix_nano, v) {
+            if let Some(inc) = increase(state.kind, previous, start_time_unix_nano, n) {
                 cell.add(Aggregation::Rate, inc);
             }
         } else if query.aggregation == Aggregation::Last {
@@ -630,15 +673,13 @@ impl Aggregator {
         let Some(cell) = self.groups[group].histograms[index].as_mut() else {
             return Ok(());
         };
+        let same = cell.bounds == bounds;
         for (i, count) in counts.into_iter().enumerate() {
-            let target = if cell.bounds == bounds {
+            let target = if same {
                 i
             } else {
                 let upper = bounds.get(i).copied().unwrap_or(f64::INFINITY);
-                cell.bounds
-                    .iter()
-                    .position(|b| *b >= upper)
-                    .unwrap_or(cell.counts.len() - 1)
+                cell.bounds.partition_point(|b| *b < upper)
             };
             let slot = &mut cell.counts[target];
             *slot = slot.checked_add(count).ok_or(OVERFLOW)?;
@@ -1582,5 +1623,39 @@ mod tests {
         assert!(a.series(2, unspecified, &[], &[]).unwrap());
         assert!(a.series(4, DELTA, &[], &[]).unwrap());
         assert_eq!(a.baseline_series(), vec![2, 7]);
+    }
+
+    #[test]
+    fn result_bytes_are_charged_at_registration() {
+        let limits = MetricLimits {
+            bytes: GROUP_BYTES + 3 * CELL_BYTES + SERIES_BYTES,
+            ..DEFAULT_METRIC_LIMITS
+        };
+        let mut a = Aggregator::new(&query(Aggregation::Sum), limits).unwrap();
+        assert!(a.series(1, GAUGE, &[], &[]).is_err());
+        let enough = MetricLimits {
+            bytes: GROUP_BYTES + 3 * (CELL_BYTES + 16) + 3 * 8 + SERIES_BYTES,
+            ..DEFAULT_METRIC_LIMITS
+        };
+        let mut a = Aggregator::new(&query(Aggregation::Sum), enough).unwrap();
+        assert!(a.series(1, GAUGE, &[], &[]).unwrap());
+    }
+
+    #[test]
+    fn counter_decrease_above_2_pow_53_is_a_reset() {
+        let mut a = counter(&rate_query(), kind(true, Temporality::Cumulative));
+        rate_put(&mut a, 1, 1, 95, cum(9_007_199_254_740_993));
+        rate_put(&mut a, 1, 1, 105, cum(9_007_199_254_740_992));
+        assert_eq!(rate_of(a)[0], Some(9_007_199_254_740_992.0 / 10.0));
+    }
+
+    #[test]
+    fn up_down_difference_above_2_pow_53_is_exact() {
+        let k = kind(false, Temporality::Cumulative);
+        let mut a = counter(&rate_query(), k);
+        let p = |v| sum_point(v, false, Temporality::Cumulative);
+        rate_put(&mut a, 1, 1, 95, p(9_007_199_254_740_993));
+        rate_put(&mut a, 1, 1, 105, p(9_007_199_254_740_995));
+        assert_eq!(rate_of(a)[0], Some(0.2));
     }
 }
