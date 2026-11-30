@@ -37,8 +37,10 @@ impl Config {
         let config: Config = toml::from_str(text)?;
         config.ingest.validate()?;
         config.telemetry.validate()?;
+        refuse_example_tokens("ingest", &config.ingest.tokens)?;
         if let Some(api) = &config.api {
             api.validate()?;
+            refuse_example_tokens("api", &api.tokens)?;
             if api
                 .tokens
                 .iter()
@@ -46,10 +48,6 @@ impl Config {
             {
                 anyhow::bail!("api.tokens must not reuse an ingest token");
             }
-        }
-        refuse_example_tokens("ingest", &config.ingest.tokens)?;
-        if let Some(api) = &config.api {
-            refuse_example_tokens("api", &api.tokens)?;
         }
         Ok(config)
     }
@@ -175,6 +173,12 @@ mod tests {
         let text =
             "[ingest]\ntokens = [\"a\", \"replace-with-api-token\"]\n[storage]\ndata_dir = \"/d\"";
         assert!(parse_err(text).contains("ingest.tokens[1]"));
+    }
+
+    #[test]
+    fn example_token_in_both_sections_reports_the_example_error() {
+        let text = "[ingest]\ntokens = [\"replace-with-api-token\"]\n[storage]\ndata_dir = \"/d\"\n[api]\ntokens = [\"replace-with-api-token\"]";
+        assert!(parse_err(text).contains("ingest.tokens[0]"));
     }
 
     #[test]
