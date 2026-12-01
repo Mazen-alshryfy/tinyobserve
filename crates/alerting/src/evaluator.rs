@@ -1,28 +1,32 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
-use tinyobserve_telemetry::{AnyValue, MetricStore, Search};
+use tinyobserve_telemetry::{AnyValue, KeyValue, MetricStore, Search};
 
 use crate::{Alert, AlertStore, Change, Config, Error, Monitor, State};
 
 const NANOS: u64 = 1_000_000_000;
+const FORGET_AFTER: u64 = 7 * 24 * 3600 * NANOS;
 
 #[derive(Clone, Copy)]
 struct Group {
     state: State,
     streak: u32,
+    since: u64,
 }
 
 struct Tracked {
     monitor: Monitor,
     last_eval: Option<u64>,
     last_step_end: Option<u64>,
+    first_seen: u64,
 }
 
 struct Evaluation {
     step_end: u64,
     groups: Vec<(String, Group)>,
     changes: Vec<Change>,
+    forgotten: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -45,13 +49,18 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             monitor,
             group,
             state,
+            since_unix_nano,
             ..
         } in alerts.alerts().await?
         {
-            groups
-                .entry(monitor)
-                .or_default()
-                .insert(group, Group { state, streak: 0 });
+            groups.entry(monitor).or_default().insert(
+                group,
+                Group {
+                    state,
+                    streak: 0,
+                    since: since_unix_nano,
+                },
+            );
         }
         Ok(Self {
             search: Search::new(metrics),
@@ -81,7 +90,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             }
         }
         for monitor in &config.monitors {
-            let result = match self.apply_definition(monitor).await {
+            let result = match self.apply_definition(monitor, now_unix_nano).await {
                 Ok(()) => {
                     self.evaluate_if_due(monitor, now_unix_nano, &mut out.changes)
                         .await
@@ -95,14 +104,18 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
         out
     }
 
-    async fn apply_definition(&mut self, monitor: &Monitor) -> Result<(), Error> {
+    async fn apply_definition(&mut self, monitor: &Monitor, now: u64) -> Result<(), Error> {
+        let mut first_seen = now;
         match self.tracked.get(&monitor.name) {
             Some(t) if t.monitor == *monitor => return Ok(()),
             Some(t) if t.monitor.query != monitor.query => {
                 self.alerts.forget(monitor.name.clone()).await?;
                 self.groups.remove(&monitor.name);
             }
-            _ => {
+            other => {
+                if let Some(t) = other {
+                    first_seen = t.first_seen;
+                }
                 for group in self
                     .groups
                     .entry(monitor.name.clone())
@@ -119,6 +132,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
                 monitor: monitor.clone(),
                 last_eval: None,
                 last_step_end: None,
+                first_seen,
             },
         );
         Ok(())
@@ -141,10 +155,15 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             return Ok(());
         }
         tracked.last_eval = Some(now);
-        let last_step_end = tracked.last_step_end;
-        let Some(done) = self.evaluate(monitor, now, last_step_end).await? else {
+        let (last_step_end, started) = (tracked.last_step_end, tracked.first_seen);
+        let Some(done) = self.evaluate(monitor, now, started, last_step_end).await? else {
             return Ok(());
         };
+        if !done.forgotten.is_empty() {
+            self.alerts
+                .forget_alerts(monitor.name.clone(), done.forgotten.clone())
+                .await?;
+        }
         if !done.changes.is_empty() {
             self.alerts.record(done.changes.clone()).await?;
         }
@@ -153,6 +172,9 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             group.streak = 0;
         }
         groups.extend(done.groups);
+        for key in &done.forgotten {
+            groups.remove(key);
+        }
         if let Some(tracked) = self.tracked.get_mut(&monitor.name) {
             tracked.last_step_end = Some(done.step_end);
         }
@@ -165,6 +187,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
         &self,
         monitor: &Monitor,
         now: u64,
+        started: u64,
         last_step_end: Option<u64>,
     ) -> Result<Option<Evaluation>, Error> {
         let step = monitor.query.step_secs.saturating_mul(NANOS);
@@ -186,12 +209,15 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             step_end: end,
             groups: Vec::new(),
             changes: Vec::new(),
+            forgotten: Vec::new(),
         };
+        let mut seen = HashSet::new();
         for group in result.groups {
             let Some(value) = group.values.first().copied().flatten() else {
                 continue;
             };
             let key = group_key(&group.labels);
+            seen.insert(key.clone());
             let prev = known.and_then(|k| k.get(&key)).copied();
             let (state, streak) = prev.map_or((State::Ok, 0), |p| (p.state, p.streak));
             let (next, streak) = if monitor.condition.holds(value) {
@@ -201,7 +227,8 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             } else {
                 (State::Ok, 0)
             };
-            if prev.is_none() || next != state {
+            let changed = prev.is_none() || next != state;
+            if changed {
                 done.changes.push(Change {
                     monitor: monitor.name.clone(),
                     group: key.clone(),
@@ -217,10 +244,72 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
                 Group {
                     state: next,
                     streak,
+                    since: if changed {
+                        now
+                    } else {
+                        prev.map_or(now, |p| p.since)
+                    },
                 },
             ));
         }
+        if start >= started && monitor.no_data {
+            self.judge_no_data(monitor, now, &seen, &mut done);
+        }
         Ok(Some(done))
+    }
+}
+
+impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
+    /// Moves the groups without a value to no_data, and drops the grouped ones kept there too long.
+    fn judge_no_data(
+        &self,
+        monitor: &Monitor,
+        now: u64,
+        seen: &HashSet<String>,
+        done: &mut Evaluation,
+    ) {
+        let known = self.groups.get(&monitor.name);
+        let grouped = !monitor.query.by.is_empty();
+        let mut absent: BTreeSet<String> = known
+            .into_iter()
+            .flatten()
+            .map(|(key, _)| key.clone())
+            .filter(|key| !seen.contains(key))
+            .collect();
+        if !grouped && !seen.contains("{}") {
+            absent.insert("{}".into());
+        }
+        for key in absent {
+            let prev = known.and_then(|k| k.get(&key)).copied();
+            if let Some(Group {
+                state: State::NoData,
+                since,
+                ..
+            }) = prev
+            {
+                if grouped && now.saturating_sub(since) >= FORGET_AFTER {
+                    done.forgotten.push(key);
+                }
+                continue;
+            }
+            done.changes.push(Change {
+                monitor: monitor.name.clone(),
+                group: key.clone(),
+                from: prev.map(|p| p.state),
+                to: State::NoData,
+                at_unix_nano: now,
+                connectors: unique_connectors(monitor),
+                labels: display_labels(&labels_of(&key)),
+            });
+            done.groups.push((
+                key,
+                Group {
+                    state: State::NoData,
+                    streak: 0,
+                    since: now,
+                },
+            ));
+        }
     }
 }
 
@@ -289,6 +378,63 @@ fn tag(value: Option<&AnyValue>) -> Value {
     }
 }
 
+/// Inverse of `group_key`. An unparsable key gives no labels.
+fn labels_of(key: &str) -> Vec<(String, Option<AnyValue>)> {
+    let Ok(Value::Object(map)) = serde_json::from_str(key) else {
+        return Vec::new();
+    };
+    map.iter()
+        .map(|(name, value)| Some((name.clone(), untag(value)?)))
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
+fn untag(value: &Value) -> Option<Option<AnyValue>> {
+    if value.is_null() {
+        return Some(None);
+    }
+    let (kind, inner) = value.as_object()?.iter().next()?;
+    Some(Some(match kind.as_str() {
+        "empty" => AnyValue::Empty,
+        "s" => AnyValue::String(inner.as_str()?.into()),
+        "i" => AnyValue::Int(inner.as_i64()?),
+        "d" => AnyValue::Double(f64::from_bits(
+            u64::from_str_radix(inner.as_str()?, 16).ok()?,
+        )),
+        "bool" => AnyValue::Bool(inner.as_bool()?),
+        "b" => {
+            let hex = inner.as_str()?;
+            let bytes = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok());
+            AnyValue::Bytes(bytes.collect::<Option<_>>()?)
+        }
+        "a" => AnyValue::Array(
+            inner
+                .as_array()?
+                .iter()
+                .map(|item| untag(item)?)
+                .collect::<Option<_>>()?,
+        ),
+        "kv" => AnyValue::KeyValueList(
+            inner
+                .as_array()?
+                .iter()
+                .map(|pair| {
+                    let [name, value] = pair.as_array()?.as_slice() else {
+                        return None;
+                    };
+                    Some(KeyValue {
+                        key: name.as_str()?.into(),
+                        value: untag(value)?,
+                    })
+                })
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
@@ -345,11 +491,14 @@ mod tests {
         }
     }
 
+    type ForgottenGroups = (String, Vec<String>);
+
     #[derive(Clone, Default)]
     struct Alerts {
         stored: Arc<Mutex<Vec<Alert>>>,
         recorded: Arc<Mutex<Vec<Change>>>,
         forgotten: Arc<Mutex<Vec<String>>>,
+        forgotten_groups: Arc<Mutex<Vec<ForgottenGroups>>>,
         fail: Arc<AtomicBool>,
     }
 
@@ -370,6 +519,22 @@ mod tests {
         fn forget(&self, monitor: String) -> impl Future<Output = Result<(), Error>> + Send {
             self.forgotten.lock().unwrap().push(monitor);
             std::future::ready(Ok(()))
+        }
+
+        fn forget_alerts(
+            &self,
+            monitor: String,
+            groups: Vec<String>,
+        ) -> impl Future<Output = Result<(), Error>> + Send {
+            std::future::ready(if self.fail.load(Ordering::SeqCst) {
+                Err(Error::Store("down".into()))
+            } else {
+                self.forgotten_groups
+                    .lock()
+                    .unwrap()
+                    .push((monitor, groups));
+                Ok(())
+            })
         }
     }
 
@@ -605,19 +770,22 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_group_keeps_its_state() {
+    fn an_absent_group_keeps_its_state_without_no_data() {
         let (mut ev, metrics, alerts) = start(Alerts::default());
-        let cfg = config(vec![monitor(1)]);
+        let mut m = monitor(1);
+        m.no_data = false;
+        let cfg = config(vec![m]);
         *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
         tick(&mut ev, &cfg, 125 * S);
         *metrics.groups.lock().unwrap() = Vec::new();
-        tick(&mut ev, &cfg, 185 * S);
+        tick(&mut ev, &cfg, 245 * S);
+        tick(&mut ev, &cfg, 305 * S);
         assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
         *metrics.groups.lock().unwrap() = vec![group("a", 10.0)];
-        tick(&mut ev, &cfg, 245 * S);
+        tick(&mut ev, &cfg, 365 * S);
         assert_eq!(
             alerts.recorded.lock().unwrap()[1],
-            change("a", Some(State::Firing), State::Ok, 245 * S)
+            change("a", Some(State::Firing), State::Ok, 365 * S)
         );
     }
 
@@ -704,5 +872,330 @@ mod tests {
                 .iter()
                 .all(|c| c.from.is_none())
         );
+    }
+
+    fn stored(state: State, since: u64, group: String) -> Alerts {
+        let alerts = Alerts::default();
+        alerts.stored.lock().unwrap().push(Alert {
+            monitor: "hot".into(),
+            group,
+            state,
+            since_unix_nano: since,
+            notification_failed: false,
+        });
+        alerts
+    }
+
+    fn ungrouped() -> Monitor {
+        let mut m = monitor(1);
+        m.query.by = Vec::new();
+        m
+    }
+
+    #[test]
+    fn a_vanished_group_goes_no_data_once() {
+        let (mut ev, metrics, alerts) = start(Alerts::default());
+        let cfg = config(vec![monitor(1)]);
+        *metrics.groups.lock().unwrap() = vec![group("a", 10.0)];
+        tick(&mut ev, &cfg, 125 * S);
+        *metrics.groups.lock().unwrap() = Vec::new();
+        let ticked = tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            ticked.changes,
+            [change("a", Some(State::Ok), State::NoData, 245 * S)]
+        );
+        assert!(tick(&mut ev, &cfg, 305 * S).changes.is_empty());
+        assert!(tick(&mut ev, &cfg, 365 * S).changes.is_empty());
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_step_that_began_before_the_first_tick_is_never_no_data() {
+        let (mut ev, _, alerts) = start(stored(State::Ok, 1, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        tick(&mut ev, &cfg, 185 * S);
+        assert!(alerts.recorded.lock().unwrap().is_empty());
+        tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_ungrouped_monitor_without_data_goes_no_data() {
+        let (mut ev, _, _) = start(Alerts::default());
+        let cfg = config(vec![ungrouped()]);
+        tick(&mut ev, &cfg, 125 * S);
+        let ticked = tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            ticked.changes,
+            [Change {
+                monitor: "hot".into(),
+                group: "{}".into(),
+                from: None,
+                to: State::NoData,
+                at_unix_nano: 245 * S,
+                connectors: Vec::new(),
+                labels: String::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_no_data_alert_recovers_when_data_returns() {
+        let (mut ev, metrics, _) = start(stored(State::NoData, 1, key("a")));
+        *metrics.groups.lock().unwrap() = vec![group("a", 10.0)];
+        let ticked = tick(&mut ev, &config(vec![monitor(1)]), 125 * S);
+        assert_eq!(
+            ticked.changes,
+            [change("a", Some(State::NoData), State::Ok, 125 * S)]
+        );
+        let (mut ev, metrics, _) = start(stored(State::NoData, 1, key("a")));
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        let ticked = tick(&mut ev, &config(vec![monitor(1)]), 125 * S);
+        assert_eq!(
+            ticked.changes,
+            [change("a", Some(State::NoData), State::Firing, 125 * S)]
+        );
+    }
+
+    #[test]
+    fn a_failing_query_never_means_no_data() {
+        let (mut ev, metrics, alerts) = start(stored(State::Ok, 1, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        metrics.fail.store(true, Ordering::SeqCst);
+        let ticked = tick(&mut ev, &cfg, 245 * S);
+        assert!(matches!(ticked.failures[..], [(_, Error::Query(_))]));
+        tick(&mut ev, &cfg, 305 * S);
+        assert!(alerts.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stored_no_data_alert_stays_quiet_after_a_restart() {
+        let (mut ev, _, alerts) = start(stored(State::NoData, 1, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        for now in [125, 185, 245, 305] {
+            tick(&mut ev, &cfg, now * S);
+        }
+        assert!(alerts.recorded.lock().unwrap().is_empty());
+        assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_grouped_no_data_alert_is_forgotten_after_seven_days() {
+        let since = 125 * S;
+        let (mut ev, _, alerts) = start(stored(State::NoData, since, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        tick(&mut ev, &cfg, 245 * S);
+        tick(&mut ev, &cfg, since + FORGET_AFTER - 60 * S);
+        assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
+        tick(&mut ev, &cfg, since + FORGET_AFTER);
+        let expected = [("hot".to_string(), vec![key("a")])];
+        assert_eq!(*alerts.forgotten_groups.lock().unwrap(), expected);
+        tick(&mut ev, &cfg, since + FORGET_AFTER + 60 * S);
+        assert_eq!(alerts.forgotten_groups.lock().unwrap().len(), 1);
+        assert!(alerts.recorded.lock().unwrap().is_empty());
+
+        let (mut ev, _, alerts) = start(stored(State::NoData, since, key("a")));
+        tick(&mut ev, &cfg, since + FORGET_AFTER + 10 * S);
+        assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
+        tick(&mut ev, &cfg, since + FORGET_AFTER + 120 * S);
+        assert_eq!(*alerts.forgotten_groups.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_group_returning_after_being_forgotten_is_a_new_alert() {
+        let since = 125 * S;
+        let (mut ev, metrics, _) = start(stored(State::NoData, since, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 245 * S);
+        tick(&mut ev, &cfg, since + FORGET_AFTER);
+        let back = since + FORGET_AFTER + 60 * S;
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        let ticked = tick(&mut ev, &cfg, back);
+        assert_eq!(ticked.changes, [change("a", None, State::Firing, back)]);
+    }
+
+    #[test]
+    fn an_ungrouped_no_data_alert_is_never_forgotten() {
+        let since = 125 * S;
+        let (mut ev, _, alerts) = start(stored(State::NoData, since, "{}".into()));
+        let cfg = config(vec![ungrouped()]);
+        tick(&mut ev, &cfg, 245 * S);
+        tick(&mut ev, &cfg, since + FORGET_AFTER + 60 * S);
+        tick(&mut ev, &cfg, since + FORGET_AFTER + 120 * S);
+        assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
+        assert!(alerts.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_forget_keeps_the_group_and_is_retried() {
+        let since = 125 * S;
+        let (mut ev, _, alerts) = start(stored(State::NoData, since, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 245 * S);
+        alerts.fail.store(true, Ordering::SeqCst);
+        let ticked = tick(&mut ev, &cfg, since + FORGET_AFTER);
+        assert!(matches!(ticked.failures[..], [(_, Error::Store(_))]));
+        alerts.fail.store(false, Ordering::SeqCst);
+        tick(&mut ev, &cfg, since + FORGET_AFTER + 10 * S);
+        assert_eq!(alerts.forgotten_groups.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn labels_of_inverts_group_key() {
+        let labels = vec![
+            ("n".to_string(), None),
+            ("e".to_string(), Some(AnyValue::Empty)),
+            ("s".to_string(), Some(AnyValue::String("x\"y".into()))),
+            ("i".to_string(), Some(AnyValue::Int(-3))),
+            ("d".to_string(), Some(AnyValue::Double(1.5))),
+            ("nan".to_string(), Some(AnyValue::Double(f64::NAN))),
+            ("t".to_string(), Some(AnyValue::Bool(true))),
+            ("b".to_string(), Some(AnyValue::Bytes(vec![0, 255, 16]))),
+            (
+                "a".to_string(),
+                Some(AnyValue::Array(vec![AnyValue::Int(1), AnyValue::Empty])),
+            ),
+            (
+                "kv".to_string(),
+                Some(AnyValue::KeyValueList(vec![KeyValue {
+                    key: "k".into(),
+                    value: Some(AnyValue::Bool(false)),
+                }])),
+            ),
+        ];
+        let key = group_key(&labels);
+        assert_eq!(group_key(&labels_of(&key)), key);
+        assert_eq!(labels_of(&key).len(), labels.len());
+        assert!(labels_of("not json").is_empty());
+        assert!(labels_of(r#"{"k":{"i":"x"}}"#).is_empty());
+        assert!(labels_of(r#"{"k":{"zz":1}}"#).is_empty());
+        assert!(labels_of("{}").is_empty());
+    }
+
+    #[test]
+    fn going_no_data_restarts_the_seven_day_clock() {
+        let (mut ev, _, alerts) = start(stored(State::Ok, 1, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        let at = 245 * S;
+        tick(&mut ev, &cfg, at);
+        tick(&mut ev, &cfg, at + FORGET_AFTER - 60 * S);
+        assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
+        tick(&mut ev, &cfg, at + FORGET_AFTER);
+        assert_eq!(alerts.forgotten_groups.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recovering_and_vanishing_again_restarts_the_clock() {
+        let (mut ev, metrics, alerts) = start(stored(State::Ok, 1, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        tick(&mut ev, &cfg, 245 * S);
+        *metrics.groups.lock().unwrap() = vec![group("a", 10.0)];
+        tick(&mut ev, &cfg, 305 * S);
+        *metrics.groups.lock().unwrap() = Vec::new();
+        let again = 365 * S;
+        tick(&mut ev, &cfg, again);
+        tick(&mut ev, &cfg, again + FORGET_AFTER - 60 * S);
+        assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
+        tick(&mut ev, &cfg, again + FORGET_AFTER);
+        assert_eq!(alerts.forgotten_groups.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn for_does_not_delay_no_data_but_applies_to_recovery_firing() {
+        let (mut ev, _, _) = start(stored(State::Ok, 1, key("a")));
+        tick(&mut ev, &config(vec![monitor(3)]), 125 * S);
+        let ticked = tick(&mut ev, &config(vec![monitor(3)]), 245 * S);
+        assert_eq!(
+            ticked.changes,
+            [change("a", Some(State::Ok), State::NoData, 245 * S)]
+        );
+
+        let (mut ev, metrics, _) = start(stored(State::NoData, 1, key("a")));
+        let cfg = config(vec![monitor(3)]);
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        let first = tick(&mut ev, &cfg, 125 * S);
+        assert_eq!(
+            first.changes,
+            [change("a", Some(State::NoData), State::Ok, 125 * S)]
+        );
+        assert!(tick(&mut ev, &cfg, 185 * S).changes.is_empty());
+        let third = tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            third.changes,
+            [change("a", Some(State::Ok), State::Firing, 245 * S)]
+        );
+    }
+
+    #[test]
+    fn a_firing_alert_goes_no_data() {
+        let (mut ev, _, _) = start(stored(State::Firing, 1, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        let ticked = tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            ticked.changes,
+            [change("a", Some(State::Firing), State::NoData, 245 * S)]
+        );
+    }
+
+    #[test]
+    fn a_group_with_a_null_value_counts_as_no_data() {
+        let (mut ev, metrics, _) = start(stored(State::Ok, 1, key("a")));
+        *metrics.groups.lock().unwrap() = vec![MetricGroup {
+            labels: labels("a"),
+            values: vec![None],
+        }];
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        let ticked = tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            ticked.changes,
+            [change("a", Some(State::Ok), State::NoData, 245 * S)]
+        );
+    }
+
+    #[test]
+    fn a_monitor_added_later_is_not_judged_on_a_step_before_it() {
+        let (mut ev, _, alerts) = start(Alerts::default());
+        tick(&mut ev, &config(vec![monitor(1)]), 125 * S);
+        tick(&mut ev, &config(vec![monitor(1)]), 605 * S);
+        let mut added = ungrouped();
+        added.name = "cold".into();
+        let cfg = config(vec![monitor(1), added]);
+        tick(&mut ev, &cfg, 665 * S);
+        tick(&mut ev, &cfg, 725 * S);
+        assert!(
+            alerts
+                .recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.monitor != "cold")
+        );
+        let ticked = tick(&mut ev, &cfg, 785 * S);
+        assert_eq!(ticked.changes.len(), 1);
+        assert_eq!(ticked.changes[0].monitor, "cold");
+        assert_eq!(ticked.changes[0].to, State::NoData);
+    }
+
+    #[test]
+    fn a_monitor_whose_query_changed_is_not_judged_on_a_step_before_it() {
+        let (mut ev, _, alerts) = start(Alerts::default());
+        let mut m = ungrouped();
+        tick(&mut ev, &config(vec![m.clone()]), 125 * S);
+        tick(&mut ev, &config(vec![m.clone()]), 245 * S);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
+        m.query.metric = "other".into();
+        let cfg = config(vec![m]);
+        tick(&mut ev, &cfg, 605 * S);
+        tick(&mut ev, &cfg, 665 * S);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
+        tick(&mut ev, &cfg, 725 * S);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 2);
     }
 }

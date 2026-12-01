@@ -26,14 +26,15 @@ pub struct Notification {
 
 impl Notification {
     pub fn is_firing(&self) -> bool {
-        self.to == State::Firing
+        // firing and no_data both page
+        self.to != State::Ok
     }
 
     pub fn title(&self) -> String {
-        let what = if self.is_firing() {
-            "firing"
-        } else {
-            "recovered"
+        let what = match self.to {
+            State::Firing => "firing",
+            State::NoData => "no data",
+            State::Ok => "recovered",
         };
         let title = if self.labels.is_empty() {
             format!("{} {what}", self.monitor)
@@ -312,7 +313,11 @@ mod tests {
     fn titles_name_the_state_and_drop_empty_labels() {
         let mut n = row(1, "a", 0, 0);
         assert_eq!(n.title(), "hot firing: host=a");
+        n.to = State::NoData;
+        assert_eq!(n.title(), "hot no data: host=a");
+        assert!(n.is_firing());
         n.to = State::Ok;
+        assert!(!n.is_firing());
         assert_eq!(n.title(), "hot recovered: host=a");
         n.labels = String::new();
         assert_eq!(n.title(), "hot recovered");
