@@ -1,8 +1,12 @@
 use std::future::Future;
 
+use serde::Serialize;
 use tinyobserve_telemetry::QueryError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::Config;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum State {
     Ok,
     Firing,
@@ -25,12 +29,46 @@ impl State {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Alert {
+    #[serde(skip_serializing)]
     pub monitor: String,
     pub group: String,
     pub state: State,
     pub since_unix_nano: u64,
+    pub notification_failed: bool,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct MonitorAlerts {
+    pub name: String,
+    pub alerts: Vec<Alert>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Overview {
+    pub monitors: Vec<MonitorAlerts>,
+}
+
+/// Monitors in config order, their Alerts sorted by group; Alerts of removed Monitors are dropped.
+pub fn overview(config: &Config, alerts: Vec<Alert>) -> Overview {
+    let monitors = config
+        .monitors
+        .iter()
+        .map(|m| {
+            let mut alerts: Vec<Alert> = alerts
+                .iter()
+                .filter(|a| a.monitor == m.name)
+                .cloned()
+                .collect();
+            alerts.sort_by(|a, b| a.group.cmp(&b.group));
+            MonitorAlerts {
+                name: m.name.clone(),
+                alerts,
+            }
+        })
+        .collect();
+    Overview { monitors }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,5 +108,87 @@ mod tests {
             assert_eq!(State::parse(state.as_str()), Some(state));
         }
         assert_eq!(State::parse("resolved"), None);
+    }
+
+    fn config(names: &[&str]) -> Config {
+        let monitors: String = names
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"
+[[monitors]]
+name = "{name}"
+interval_secs = 60
+
+[monitors.query]
+metric = "system.cpu"
+aggregation = "max"
+step_secs = 10
+
+[monitors.condition]
+comparison = "<"
+threshold = 1.5
+"#
+                )
+            })
+            .collect();
+        toml::from_str(&monitors).unwrap()
+    }
+
+    fn alert(monitor: &str, group: &str, state: State, failed: bool) -> Alert {
+        Alert {
+            monitor: monitor.into(),
+            group: group.into(),
+            state,
+            since_unix_nano: 7,
+            notification_failed: failed,
+        }
+    }
+
+    #[test]
+    fn overview_lists_config_monitors_with_sorted_alerts() {
+        let alerts = vec![
+            alert("disk", "b", State::Ok, false),
+            alert("gone", "a", State::Firing, false),
+            alert("cpu", "z", State::Ok, false),
+            alert("disk", "a", State::Firing, false),
+            alert("cpu", "m", State::Firing, false),
+        ];
+        let got = overview(&config(&["disk", "idle", "cpu"]), alerts);
+        let shape: Vec<(&str, Vec<&str>)> = got
+            .monitors
+            .iter()
+            .map(|m| {
+                (
+                    m.name.as_str(),
+                    m.alerts.iter().map(|a| a.group.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("disk", vec!["a", "b"]),
+                ("idle", vec![]),
+                ("cpu", vec!["m", "z"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn overview_serializes_state_time_and_notification_failure() {
+        let got = overview(
+            &config(&["cpu"]),
+            vec![alert("cpu", "host=a", State::Firing, true)],
+        );
+        assert_eq!(
+            serde_json::to_value(got).unwrap(),
+            serde_json::json!({"monitors": [{"name": "cpu", "alerts": [{
+                "group": "host=a",
+                "state": "firing",
+                "since_unix_nano": 7,
+                "notification_failed": true,
+            }]}]})
+        );
     }
 }

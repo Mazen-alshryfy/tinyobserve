@@ -74,6 +74,8 @@ impl AlertStore for SqliteAlertStore {
                     group,
                     state,
                     since_unix_nano: since as u64,
+                    // The outbox story joins the delivery outcome here.
+                    notification_failed: false,
                 });
             }
             Ok(alerts)
@@ -221,6 +223,7 @@ mod tests {
                 group: "a".into(),
                 state: State::Ok,
                 since_unix_nano: 9,
+                notification_failed: false,
             }]
         );
     }
