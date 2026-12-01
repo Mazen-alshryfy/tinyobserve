@@ -272,6 +272,8 @@ mod tests {
             connector: "a".into(),
             monitor: "hot".into(),
             labels: "host=a".into(),
+            group: r#"{"host":{"s":"a"}}"#.into(),
+            from: State::Ok,
             to,
             created_unix_nano: 0,
             next_unix_nano: 0,

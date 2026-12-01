@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
+use crate::evaluator::{label_text, labels_of};
 use crate::{Config, Connector, Error, State};
 
 const NANOS: u64 = 1_000_000_000;
@@ -28,6 +29,10 @@ pub struct Notification {
     pub monitor: String,
     /// Human-readable `by` labels of the group.
     pub labels: String,
+    /// Canonical key of the group, the same as `Alert::group`.
+    pub group: String,
+    /// State the alert changed from.
+    pub from: State,
     /// State the alert changed to.
     pub to: State,
     /// When the change happened, in Unix nanoseconds.
@@ -37,6 +42,16 @@ pub struct Notification {
 }
 
 impl Notification {
+    /// The `by` labels of the group, with `None` for a label the series lacks. A key that
+    /// cannot be decoded gives an empty map.
+    #[must_use]
+    pub fn group_labels(&self) -> BTreeMap<String, Option<String>> {
+        labels_of(&self.group)
+            .into_iter()
+            .map(|(name, value)| (name, value.as_ref().map(label_text)))
+            .collect()
+    }
+
     /// Whether the notification should page: anything but a recovery.
     #[must_use]
     pub fn is_firing(&self) -> bool {
@@ -249,6 +264,8 @@ mod tests {
             connector: connector.into(),
             monitor: "hot".into(),
             labels: "host=a".into(),
+            group: r#"{"host":{"s":"a"}}"#.into(),
+            from: State::Ok,
             to: State::Firing,
             created_unix_nano: created,
             next_unix_nano: next,
@@ -351,6 +368,47 @@ mod tests {
         assert_eq!(n.title(), "hot recovered");
         n.monitor = "ho\nt".into();
         assert_eq!(n.title(), "hot recovered");
+    }
+
+    #[test]
+    fn group_labels_decode_the_group_key() {
+        let mut n = row(1, "a", 0, 0);
+        let map = |pairs: &[(&str, Option<&str>)]| -> BTreeMap<String, Option<String>> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.map(str::to_string)))
+                .collect()
+        };
+        assert_eq!(n.group_labels(), map(&[("host", Some("a"))]));
+        n.group = r#"{"port":{"i":80}}"#.into();
+        assert_eq!(n.group_labels(), map(&[("port", Some("80"))]));
+        n.group = r#"{"zone":null}"#.into();
+        assert_eq!(n.group_labels(), map(&[("zone", None)]));
+        n.group = "{}".into();
+        assert!(n.group_labels().is_empty());
+        n.group = "not json".into();
+        assert!(n.group_labels().is_empty());
+    }
+
+    #[test]
+    fn label_text_pins_every_value_kind() {
+        use tinyobserve_telemetry::{AnyValue, KeyValue};
+        assert_eq!(label_text(&AnyValue::Bool(true)), "true");
+        assert_eq!(label_text(&AnyValue::Double(1.5)), "1.5");
+        assert_eq!(label_text(&AnyValue::Bytes(vec![1, 2])), "Bytes([1, 2])");
+        assert_eq!(
+            label_text(&AnyValue::Array(vec![AnyValue::Int(1)])),
+            "Array([Int(1)])"
+        );
+        let kv = KeyValue {
+            key: "k".into(),
+            value: None,
+        };
+        assert_eq!(
+            label_text(&AnyValue::KeyValueList(vec![kv])),
+            r#"KeyValueList([KeyValue { key: "k", value: None }])"#
+        );
+        assert_eq!(label_text(&AnyValue::Empty), "Empty");
     }
 
     #[test]
