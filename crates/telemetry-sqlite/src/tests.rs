@@ -740,6 +740,32 @@ fn filter_rejecting_rows_between_pages_has_no_gaps_under_a_row_budget() {
 }
 
 #[test]
+fn search_gives_each_record_its_cursor() {
+    let mut store = SqliteStore::open(&temp_dir("cursors")).unwrap();
+    let records: Vec<_> = (1..=7)
+        .map(|t| LogRecord {
+            attributes: vec![kv("even", Some(AnyValue::Bool(t % 2 == 0)))],
+            ..tagged(t, "x")
+        })
+        .collect();
+    store.append(&records).unwrap();
+    let even = Query {
+        attributes: vec![("even".into(), AnyValue::Bool(true))],
+        ..query(0, 100)
+    };
+
+    let page = store.search(&even, 10, None, UNLIMITED, || false).unwrap();
+    assert_eq!(page.cursors.len(), page.records.len());
+    for (record, cursor) in page.records.iter().zip(&page.cursors) {
+        assert_eq!(cursor.time_unix_nano, record.time_unix_nano);
+    }
+    let rest = store
+        .search(&even, 10, Some(page.cursors[0]), UNLIMITED, || false)
+        .unwrap();
+    assert_eq!(times(&[rest]), [4, 2]);
+}
+
+#[test]
 fn examined_bytes_budget_ends_the_page() {
     let store = store_with("budget_examined", 1..=3);
     let budget = Budget {

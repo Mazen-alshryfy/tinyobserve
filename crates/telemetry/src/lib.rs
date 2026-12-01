@@ -550,6 +550,7 @@ mod tests {
             self.1.lock().unwrap().push((query, limit, after));
             std::future::ready(Ok(Page {
                 records: Vec::new(),
+                cursors: Vec::new(),
                 next: None,
             }))
         }
