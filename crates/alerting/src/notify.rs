@@ -6,31 +6,45 @@ use crate::{Config, Connector, Error, State};
 
 const NANOS: u64 = 1_000_000_000;
 
+/// Age in nanoseconds after which a failing notification is given up.
 pub const MAX_AGE: u64 = 24 * 3600 * NANOS;
+/// Shortest wait before a retry, in nanoseconds.
 pub const MIN_BACKOFF: u64 = 10 * NANOS;
+/// Longest wait before a retry, in nanoseconds.
 pub const MAX_BACKOFF: u64 = 3600 * NANOS;
+/// Most pending rows read per connector in one dispatch.
 pub const BATCH: usize = 100;
 /// How long Alert changes and failed Notifications are kept.
 pub const KEEP: Duration = Duration::from_hours(30 * 24);
 
+/// A queued message about one alert state change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
+    /// Id of the outbox row.
     pub id: i64,
+    /// Name of the target connector.
     pub connector: String,
+    /// Name of the monitor.
     pub monitor: String,
+    /// Human-readable `by` labels of the group.
     pub labels: String,
+    /// State the alert changed to.
     pub to: State,
+    /// When the change happened, in Unix nanoseconds.
     pub created_unix_nano: u64,
+    /// Earliest time of the next send attempt, in Unix nanoseconds.
     pub next_unix_nano: u64,
 }
 
 impl Notification {
+    /// Whether the notification should page: anything but a recovery.
     #[must_use]
     pub fn is_firing(&self) -> bool {
         // firing and no_data both page
         self.to != State::Ok
     }
 
+    /// Short summary of the monitor, the state and the labels, with control characters stripped.
     #[must_use]
     pub fn title(&self) -> String {
         let what = match self.to {
@@ -47,6 +61,7 @@ impl Notification {
     }
 }
 
+/// Durable queue of notifications awaiting delivery.
 pub trait Outbox: Send + Sync {
     /// Non-failed rows ordered by id, at most `limit` per connector so one stuck connector
     /// cannot hide the rows of another.
@@ -55,18 +70,23 @@ pub trait Outbox: Send + Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Notification>, Error>> + Send;
 
+    /// Marks the row as sent.
     fn delivered(&self, id: i64) -> impl Future<Output = Result<(), Error>> + Send;
 
+    /// Schedules the next attempt at `next_unix_nano`.
     fn retry(&self, id: i64, next_unix_nano: u64)
     -> impl Future<Output = Result<(), Error>> + Send;
 
+    /// Marks the row as permanently failed, so it is no longer pending.
     fn failed(&self, id: i64, at_unix_nano: u64) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// Drops history older than `before_unix_nano`. Pending rows are kept.
     fn prune(&self, before_unix_nano: u64) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
+/// Delivers a notification to a connector.
 pub trait Notifier: Send + Sync {
+    /// Sends `notification` to `connector`. `dispatch` retries failures with backoff.
     fn send(
         &self,
         connector: &Connector,
@@ -74,10 +94,14 @@ pub trait Notifier: Send + Sync {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
+/// Outcome of dispatching one row.
 #[derive(Debug)]
 pub enum Dispatched {
+    /// Sent and marked as delivered.
     Delivered(Notification),
+    /// The send failed and the row was rescheduled with a backoff.
     Retrying(Notification, Error),
+    /// The send failed and the row is older than `MAX_AGE`, so it was given up.
     Failed(Notification, Error),
 }
 

@@ -5,15 +5,20 @@ use tinyobserve_telemetry::QueryError;
 
 use crate::Config;
 
+/// Alert state of one group of a monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
+    /// The condition does not hold.
     Ok,
+    /// The condition held for enough consecutive evaluations.
     Firing,
+    /// The group had no value in the last step.
     NoData,
 }
 
 impl State {
+    /// Stable lowercase name, as stored and serialized.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -23,6 +28,7 @@ impl State {
         }
     }
 
+    /// Inverse of `as_str`; `None` for an unknown name.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         match text {
@@ -34,14 +40,20 @@ impl State {
     }
 }
 
+/// The current state of one group of a monitor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Alert {
+    /// Name of the monitor; not serialized.
     #[serde(skip_serializing)]
     pub monitor: String,
+    /// Canonical JSON of the `by` label values, `{}` when the monitor is ungrouped.
     pub group: String,
+    /// Current state.
     pub state: State,
+    /// When the state last changed, in Unix nanoseconds; serialized as a decimal string.
     #[serde(serialize_with = "decimal")]
     pub since_unix_nano: u64,
+    /// Whether the notification for the current state change was given up on.
     pub notification_failed: bool,
 }
 
@@ -51,14 +63,19 @@ fn decimal<S: serde::Serializer>(nanos: &u64, out: S) -> Result<S::Ok, S::Error>
     out.collect_str(nanos)
 }
 
+/// The alerts of one monitor.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct MonitorAlerts {
+    /// Monitor name.
     pub name: String,
+    /// Alerts sorted by group.
     pub alerts: Vec<Alert>,
 }
 
+/// All configured monitors with their alerts.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Overview {
+    /// In config order.
     pub monitors: Vec<MonitorAlerts>,
 }
 
@@ -84,28 +101,42 @@ pub fn overview(config: &Config, alerts: Vec<Alert>) -> Overview {
     Overview { monitors }
 }
 
+/// A state change of one alert group, to be stored and notified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
+    /// Name of the monitor.
     pub monitor: String,
+    /// Group key, as `Alert::group`.
     pub group: String,
+    /// Previous state, `None` the first time the group is seen.
     pub from: Option<State>,
+    /// New state.
     pub to: State,
+    /// Evaluation time in Unix nanoseconds.
     pub at_unix_nano: u64,
+    /// Names of the connectors to notify, without duplicates.
     pub connectors: Vec<String>,
+    /// Human-readable `by` labels, empty when the monitor is ungrouped.
     pub labels: String,
 }
 
+/// Why an evaluation or a notification step failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The metric query was refused or failed.
     #[error("query failed: {0}")]
     Query(#[from] QueryError),
+    /// The alert store failed.
     #[error("alert store failed: {0}")]
     Store(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// A notification could not be sent.
     #[error("notification failed: {0}")]
     Send(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
+/// Persistence of alerts and their state changes.
 pub trait AlertStore: Send + Sync {
+    /// All stored alerts.
     fn alerts(&self) -> impl Future<Output = Result<Vec<Alert>, Error>> + Send;
 
     /// Each change applies only if the stored state still equals `from`.

@@ -3,9 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{Error, PartitionStore};
 
+/// Usage of the disk that holds the data, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskUsage {
+    /// Bytes in use.
     pub used_bytes: u64,
+    /// Bytes an unprivileged writer can still use.
     pub available_bytes: u64,
 }
 
@@ -17,7 +20,9 @@ impl DiskUsage {
     }
 }
 
+/// Measures the disk that holds the stored telemetry.
 pub trait DiskSpace: Send + Sync {
+    /// Current usage; errors when it cannot be measured.
     fn usage(&self) -> impl Future<Output = Result<DiskUsage, Error>> + Send;
 }
 
@@ -32,12 +37,14 @@ impl Default for DiskGate {
 }
 
 impl DiskGate {
+    /// A gate that starts open, so tests need no measurement first.
     #[cfg(test)]
     #[must_use]
     pub fn open() -> Self {
         Self(Arc::new(AtomicBool::new(false)))
     }
 
+    /// Whether ingest must refuse writes. `true` until a measurement is under the cap.
     #[must_use]
     pub fn is_full(&self) -> bool {
         self.0.load(Ordering::SeqCst)
@@ -48,6 +55,7 @@ impl DiskGate {
     }
 }
 
+/// Keeps disk usage under a cap by dropping the oldest days, and drives the `DiskGate`.
 pub struct DiskCap<S, D> {
     store: S,
     space: D,
@@ -56,6 +64,7 @@ pub struct DiskCap<S, D> {
 }
 
 impl<S: PartitionStore, D: DiskSpace> DiskCap<S, D> {
+    /// `cap_percent` is the share of used bytes over total bytes above which days are dropped.
     pub fn new(store: S, space: D, cap_percent: u8) -> Self {
         Self {
             store,
@@ -65,6 +74,7 @@ impl<S: PartitionStore, D: DiskSpace> DiskCap<S, D> {
         }
     }
 
+    /// Handle on the gate that `enforce` closes and opens.
     pub fn gate(&self) -> DiskGate {
         self.gate.clone()
     }

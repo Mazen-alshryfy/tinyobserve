@@ -4,12 +4,17 @@ use crate::{Error, PartitionStore, Signal};
 
 const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 
+/// Retention and disk cap settings of the `telemetry` config section.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Days of logs kept, at least 1.
     pub logs_retention_days: u32,
+    /// Days of metrics kept, at least 1.
     pub metrics_retention_days: u32,
+    /// Days of traces kept, at least 1.
     pub traces_retention_days: u32,
+    /// Disk usage percent above which the oldest days are dropped, from 1 to 99.
     pub disk_cap_percent: u8,
 }
 
@@ -25,6 +30,7 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Days kept for `signal`.
     #[must_use]
     pub fn retention_days(&self, signal: Signal) -> u32 {
         match signal {
@@ -34,6 +40,7 @@ impl Config {
         }
     }
 
+    /// Errors on a zero retention or a disk cap outside 1 to 99.
     pub fn validate(&self) -> Result<(), ConfigError> {
         for signal in Signal::ALL {
             if self.retention_days(signal) == 0 {
@@ -47,20 +54,25 @@ impl Config {
     }
 }
 
+/// A setting that is out of range.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// A retention of 0 days; carries the signal name.
     #[error("telemetry.{0}_retention_days must be at least 1")]
     ZeroRetention(&'static str),
+    /// The disk cap is not between 1 and 99 percent.
     #[error("telemetry.disk_cap_percent must be between 1 and 99")]
     DiskCapOutOfRange,
 }
 
+/// Drops each signal's partitions older than its retention period.
 pub struct Retention<S> {
     store: S,
     config: Config,
 }
 
 impl<S: PartitionStore> Retention<S> {
+    /// Applies `config` to `store`.
     pub fn new(store: S, config: Config) -> Self {
         Self { store, config }
     }

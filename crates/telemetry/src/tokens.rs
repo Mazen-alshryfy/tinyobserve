@@ -1,11 +1,15 @@
 use subtle::{Choice, ConstantTimeEq};
 
+/// Why a list of API tokens is unusable.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TokenError {
+    /// The list is empty.
     NoTokens,
+    /// A token is the empty string.
     EmptyToken,
 }
 
+/// Accepts a token list only when it is non-empty and holds no empty token.
 pub fn validate_tokens(tokens: &[String]) -> Result<(), TokenError> {
     if tokens.is_empty() {
         return Err(TokenError::NoTokens);

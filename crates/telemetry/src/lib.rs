@@ -1,3 +1,8 @@
+//! Telemetry domain types, storage traits and the ingest, search, retention and disk cap logic.
+//! Storage adapters implement the store traits; this crate holds no I/O of its own.
+
+#![warn(missing_docs)]
+
 mod metrics;
 pub use metrics::*;
 mod query;
@@ -24,16 +29,22 @@ pub fn nanos_from_sql(stored: i64) -> Result<u64, TryFromIntError> {
     u64::try_from(stored)
 }
 
+/// Kind of telemetry; each has its own storage partitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Signal {
+    /// Log records.
     Logs,
+    /// Metric points.
     Metrics,
+    /// Trace spans.
     Traces,
 }
 
 impl Signal {
+    /// Every signal, for iterating over all of them.
     pub const ALL: [Self; 3] = [Self::Logs, Self::Metrics, Self::Traces];
 
+    /// Lowercase name, also used as the storage directory name.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -44,139 +55,229 @@ impl Signal {
     }
 }
 
+/// A dynamically typed attribute or body value, as in OTLP `AnyValue`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnyValue {
+    /// Present but carries no value.
     Empty,
+    /// UTF-8 text.
     String(String),
+    /// Boolean.
     Bool(bool),
+    /// Signed 64-bit integer.
     Int(i64),
+    /// 64-bit float.
     Double(f64),
+    /// Ordered list of values.
     Array(Vec<Self>),
+    /// Nested map as ordered key-value pairs.
     KeyValueList(Vec<KeyValue>),
+    /// Raw bytes.
     Bytes(Vec<u8>),
 }
 
 /// `None` is an absent value, `Some(AnyValue::Empty)` a present but empty one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyValue {
+    /// Attribute name.
     pub key: String,
+    /// Attribute value.
     pub value: Option<AnyValue>,
 }
 
+/// One log record with its resource and scope context.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogRecord {
+    /// Event time in Unix nanoseconds. `Ingest::logs` falls back to the observed time, then to the receipt time, when zero.
     pub time_unix_nano: u64,
+    /// Time the collector observed the record, in Unix nanoseconds.
     pub observed_time_unix_nano: u64,
+    /// OTLP severity number, 0 when unspecified.
     pub severity_number: i32,
+    /// The source's own severity label.
     pub severity_text: String,
+    /// Message payload, if any.
     pub body: Option<AnyValue>,
+    /// Record attributes.
     pub attributes: Vec<KeyValue>,
+    /// Attributes of the emitting resource, shared by every record of one request.
     pub resource_attributes: Arc<[KeyValue]>,
+    /// Name of the instrumentation scope.
     pub scope_name: Arc<str>,
+    /// Version of the instrumentation scope.
     pub scope_version: Arc<str>,
+    /// Id of the trace the record belongs to, empty when none.
     pub trace_id: Vec<u8>,
+    /// Id of the span the record belongs to, empty when none.
     pub span_id: Vec<u8>,
+    /// OTLP log record flags.
     pub flags: u32,
 }
 
+/// Whether a metric point reports a change or a running total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Temporality {
+    /// Not set by the sender.
     Unspecified,
+    /// The value is the change since the previous point.
     Delta,
+    /// The value is the total since `start_time_unix_nano`.
     Cumulative,
 }
 
+/// A numeric sample, integer or floating point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Number {
+    /// Signed 64-bit integer sample.
     Int(i64),
+    /// 64-bit float sample.
     Double(f64),
 }
 
+/// An explicit-bucket histogram distribution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Histogram {
+    /// Number of recorded values.
     pub count: u64,
+    /// Sum of recorded values, if reported.
     pub sum: Option<f64>,
+    /// Smallest recorded value, if reported.
     pub min: Option<f64>,
+    /// Largest recorded value, if reported.
     pub max: Option<f64>,
+    /// Observations per bucket, one more than `explicit_bounds` for the final overflow bucket.
     pub bucket_counts: Vec<u64>,
+    /// Upper bucket bounds, finite and strictly ascending.
     pub explicit_bounds: Vec<f64>,
 }
 
+/// Payload of a metric point; the variant sets the metric kind.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PointValue {
+    /// Instantaneous value.
     Gauge(Number),
+    /// Value that accumulates over time, like a counter.
     Sum {
+        /// The sample.
         value: Number,
+        /// Whether the sum only ever increases.
         monotonic: bool,
+        /// Whether `value` is a change or a running total.
         temporality: Temporality,
     },
+    /// Distribution of recorded values.
     Histogram {
+        /// The distribution.
         histogram: Histogram,
+        /// Whether the buckets cover a change or a running total.
         temporality: Temporality,
     },
 }
 
+/// One metric data point with the identity of its series.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Point {
+    /// Metric name.
     pub name: Arc<str>,
+    /// Unit of the values, as sent.
     pub unit: Arc<str>,
+    /// Attributes of the emitting resource.
     pub resource_attributes: Arc<[KeyValue]>,
+    /// Point attributes; with the name and resource they identify the series.
     pub attributes: Vec<KeyValue>,
+    /// Start of the reporting window in Unix nanoseconds.
     pub start_time_unix_nano: u64,
+    /// Sample time in Unix nanoseconds. `Ingest::metrics` sets it to the receipt time when zero.
     pub time_unix_nano: u64,
+    /// OTLP data point flags.
     pub flags: u32,
+    /// Sample payload.
     pub value: PointValue,
 }
 
+/// A timestamped annotation inside a span.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpanEvent {
+    /// Event time in Unix nanoseconds.
     pub time_unix_nano: u64,
+    /// Event name.
     pub name: String,
+    /// Event attributes.
     pub attributes: Vec<KeyValue>,
 }
 
+/// A reference from a span to another span, possibly in another trace.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpanLink {
+    /// Id of the linked trace.
     pub trace_id: Vec<u8>,
+    /// Id of the linked span.
     pub span_id: Vec<u8>,
+    /// W3C trace state of the linked span.
     pub trace_state: String,
+    /// Link attributes.
     pub attributes: Vec<KeyValue>,
+    /// OTLP span flags of the linked span.
     pub flags: u32,
 }
 
+/// One span of a trace with its resource and scope context.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Span {
+    /// Id of the trace the span belongs to.
     pub trace_id: Vec<u8>,
+    /// Id of the span.
     pub span_id: Vec<u8>,
+    /// Id of the parent span, empty or all zero bytes for a root span.
     pub parent_span_id: Vec<u8>,
+    /// W3C trace state.
     pub trace_state: String,
+    /// OTLP span flags.
     pub flags: u32,
+    /// Span name.
     pub name: String,
+    /// OTLP span kind number.
     pub kind: i32,
+    /// Start in Unix nanoseconds. `Ingest::traces` falls back to the end time, then to the receipt time, when zero.
     pub start_time_unix_nano: u64,
+    /// End in Unix nanoseconds.
     pub end_time_unix_nano: u64,
+    /// Span attributes.
     pub attributes: Vec<KeyValue>,
+    /// Events recorded during the span.
     pub events: Vec<SpanEvent>,
+    /// Links to other spans.
     pub links: Vec<SpanLink>,
+    /// OTLP status code number.
     pub status_code: i32,
+    /// Human-readable status description.
     pub status_message: String,
+    /// Attributes of the emitting resource.
     pub resource_attributes: Arc<[KeyValue]>,
+    /// Name of the instrumentation scope.
     pub scope_name: Arc<str>,
+    /// Version of the instrumentation scope.
     pub scope_version: Arc<str>,
 }
 
+/// Why a write was refused or failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// A timestamp does not fit in a signed 64-bit integer.
     #[error("timestamp out of range")]
     TimestampOutOfRange,
+    /// The store cannot be reached, for example because its writer stopped.
     #[error("storage is not available")]
     StorageUnavailable,
+    /// The store failed to commit the write.
     #[error("write failed: {0}")]
     WriteFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The disk gate is full, so new data is refused.
     #[error("disk is above its cap")]
     DiskFull,
 }
 
+/// Storage for log records.
 pub trait LogStore: Send + Sync {
     /// Resolves only after the records are committed.
     fn append(&self, records: Vec<LogRecord>) -> impl Future<Output = Result<(), Error>> + Send;
@@ -190,10 +291,12 @@ pub trait LogStore: Send + Sync {
     ) -> impl Future<Output = Result<Page, QueryError>> + Send;
 }
 
+/// Storage for metric points.
 pub trait MetricStore: Send + Sync {
     /// Resolves only after the points are committed.
     fn append(&self, points: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send;
 
+    /// Aggregates the points matching the query into groups over time.
     fn aggregate(
         &self,
         query: MetricQuery,
@@ -208,6 +311,7 @@ pub trait MetricStore: Send + Sync {
     ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send;
 }
 
+/// Storage for trace spans.
 pub trait TraceStore: Send + Sync {
     /// Resolves only after the spans are committed.
     fn append(&self, spans: Vec<Span>) -> impl Future<Output = Result<(), Error>> + Send;
@@ -227,6 +331,7 @@ pub trait TraceStore: Send + Sync {
     ) -> impl Future<Output = Result<Option<Trace>, QueryError>> + Send;
 }
 
+/// Storage organized in partitions that retention can drop.
 pub trait PartitionStore: Send + Sync {
     /// Drops every partition of `signal` entirely before `cutoff_unix_nano`; partitions at or
     /// after it are kept whole. `now_unix_nano` lets the adapter ignore future-dated partitions.
@@ -245,18 +350,21 @@ pub trait PartitionStore: Send + Sync {
     ) -> impl Future<Output = Result<bool, Error>> + Send;
 }
 
+/// Entry point for writes: fixes up timestamps, then appends to the store unless the disk gate is full.
 pub struct Ingest<S> {
     store: S,
     gate: DiskGate,
 }
 
 impl<S> Ingest<S> {
+    /// Wraps `store`; every write is refused while `gate` is full.
     pub fn new(store: S, gate: DiskGate) -> Self {
         Self { store, gate }
     }
 }
 
 impl<S: MetricStore> Ingest<S> {
+    /// Fills a zero point time with `received_unix_nano`, rejects timestamps above `i64::MAX`, then appends. Empty input is a no-op.
     pub async fn metrics(
         &self,
         mut points: Vec<Point>,
@@ -283,6 +391,7 @@ impl<S: MetricStore> Ingest<S> {
 }
 
 impl<S: TraceStore> Ingest<S> {
+    /// Fills a zero start time from the end time, then `received_unix_nano`, rejects timestamps above `i64::MAX`, then appends. Empty input is a no-op.
     pub async fn traces(&self, mut spans: Vec<Span>, received_unix_nano: u64) -> Result<(), Error> {
         if spans.is_empty() {
             return Ok(());
@@ -309,6 +418,7 @@ impl<S: TraceStore> Ingest<S> {
 }
 
 impl<S: LogStore> Ingest<S> {
+    /// Fills a zero time from the observed time, then `received_unix_nano`, rejects times above `i64::MAX`, then appends. Empty input is a no-op.
     pub async fn logs(
         &self,
         mut records: Vec<LogRecord>,

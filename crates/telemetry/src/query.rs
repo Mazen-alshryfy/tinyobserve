@@ -3,21 +3,29 @@ use crate::{
     MetricQuery, MetricResult, MetricStore, Trace, TracePage, TraceQuery, TraceStore,
 };
 
+/// Filters for a log search; every filter that is set must match.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
     /// Inclusive.
     pub start_unix_nano: u64,
     /// Exclusive.
     pub end_unix_nano: u64,
+    /// Required `service.name` resource attribute.
     pub service: Option<String>,
+    /// Lowest severity number accepted; records without a severity (0) never match.
     pub min_severity_number: Option<i32>,
+    /// Pairs that must equal a record attribute or a resource attribute.
     pub attributes: Vec<(String, AnyValue)>,
+    /// Case-insensitive substring the string body must contain.
     pub text: Option<String>,
 }
 
+/// Position of a record in a search, used to resume right after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
+    /// Time of the record in Unix nanoseconds.
     pub time_unix_nano: u64,
+    /// Store-assigned order among records with the same time.
     pub sequence: u64,
 }
 
@@ -25,40 +33,58 @@ pub struct Cursor {
 /// `None` means nothing older matches in the range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
+    /// Records of this page, newest first.
     pub records: Vec<LogRecord>,
+    /// Where to resume the search.
     pub next: Option<Cursor>,
 }
 
+/// Why a read failed.
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
+    /// The query is malformed or exceeds a limit; the message says which.
     #[error("invalid query: {0}")]
     InvalidQuery(&'static str),
+    /// The store cannot be reached.
     #[error("storage is not available")]
     StorageUnavailable,
+    /// The store failed while reading.
     #[error("read failed: {0}")]
     ReadFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The requested item does not exist.
     #[error("{0}")]
     NotFound(&'static str),
+    /// The read hit its time limit.
     #[error("storage read timed out")]
     TimedOut,
 }
 
+/// Records per page when the caller gives no limit.
 pub const DEFAULT_LIMIT: usize = 100;
+/// Most records per page; larger limits are capped.
 pub const MAX_LIMIT: usize = 1000;
+/// Longest query range, 31 days.
 pub const MAX_RANGE_NANOS: u64 = 31 * 86_400_000_000_000;
 
+/// Most metric names one listing returns.
 pub const MAX_NAMES: usize = 1000;
 
+/// Kind of a metric as shown in listings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MetricNameKind {
+    /// Instantaneous value.
     Gauge,
     // Declared before Counter so the derived order matches the stored (kind, monotonic) order.
+    /// Sum that can decrease.
     UpDownCounter,
+    /// Sum that only increases.
     Counter,
+    /// Distribution of recorded values.
     Histogram,
 }
 
 impl MetricNameKind {
+    /// Lowercase name of the kind.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -70,24 +96,33 @@ impl MetricNameKind {
     }
 }
 
+/// A metric listed with its kind and unit.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MetricName {
+    /// Metric name.
     pub name: String,
+    /// Kind of the metric.
     pub kind: MetricNameKind,
+    /// Unit of the values.
     pub unit: String,
 }
 
+/// Result of listing metric names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetricNames {
+    /// Names found, in ascending order.
     pub metrics: Vec<MetricName>,
+    /// Whether more than `MAX_NAMES` names matched.
     pub truncated: bool,
 }
 
+/// Read entry point: validates each query and clamps limits and ranges before calling the store.
 pub struct Search<S> {
     store: S,
 }
 
 impl<S> Search<S> {
+    /// Reads from `store`.
     pub fn new(store: S) -> Self {
         Self { store }
     }
@@ -106,6 +141,7 @@ fn checked_range(start: u64, end: u64) -> Result<u64, QueryError> {
 }
 
 impl<S: MetricStore> Search<S> {
+    /// Rejects an empty name, an invalid range or step, too many steps and repeated `by` keys, then aggregates.
     pub async fn metrics(&self, mut query: MetricQuery) -> Result<MetricResult, QueryError> {
         if query.name.is_empty() {
             return Err(QueryError::InvalidQuery("metric name must not be empty"));
@@ -126,6 +162,7 @@ impl<S: MetricStore> Search<S> {
         self.store.aggregate(query).await
     }
 
+    /// Lists metrics with a series in the range, ascending, truncated at `MAX_NAMES`.
     pub async fn metric_names(&self, start: u64, end: u64) -> Result<MetricNames, QueryError> {
         let end = checked_range(start, end)?;
         let mut metrics = self.store.names(start, end, MAX_NAMES + 1).await?;
@@ -136,6 +173,7 @@ impl<S: MetricStore> Search<S> {
 }
 
 impl<S: TraceStore> Search<S> {
+    /// Searches traces newest first. `limit` defaults to `DEFAULT_TRACE_LIMIT`, must be at least 1 and is capped at `MAX_TRACE_LIMIT`.
     pub async fn traces(
         &self,
         mut query: TraceQuery,
@@ -152,6 +190,7 @@ impl<S: TraceStore> Search<S> {
             .await
     }
 
+    /// Fetches one trace. The id must be 16 bytes; an unknown id is `NotFound`.
     pub async fn trace(&self, trace_id: Vec<u8>) -> Result<Trace, QueryError> {
         if trace_id.len() != 16 {
             return Err(QueryError::InvalidQuery("trace_id must be 16 bytes"));
@@ -164,6 +203,7 @@ impl<S: TraceStore> Search<S> {
 }
 
 impl<S: LogStore> Search<S> {
+    /// Searches logs newest first. `limit` defaults to `DEFAULT_LIMIT`, must be at least 1 and is capped at `MAX_LIMIT`.
     pub async fn logs(
         &self,
         mut query: Query,
@@ -186,6 +226,7 @@ pub(crate) fn has(attributes: &[KeyValue], key: &str, value: &AnyValue) -> bool 
 }
 
 impl Query {
+    /// Whether the record satisfies every filter that is set.
     #[must_use]
     pub fn matches(&self, record: &LogRecord) -> bool {
         (self.start_unix_nano..self.end_unix_nano).contains(&record.time_unix_nano)
