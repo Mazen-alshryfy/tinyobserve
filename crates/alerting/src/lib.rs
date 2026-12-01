@@ -1,3 +1,8 @@
+//! Alert monitors: config, evaluation of metric conditions into alert states, and notification
+//! dispatch through storage and sender traits.
+
+#![warn(missing_docs)]
+
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Deserializer};
