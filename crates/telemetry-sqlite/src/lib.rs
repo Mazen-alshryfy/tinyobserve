@@ -52,8 +52,8 @@ const SEARCH_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 const STATEMENT_DEADLINE: Duration = Duration::from_secs(10);
 /// Spans one trace lookup returns.
 const MAX_TRACE_SPANS: usize = 10_000;
-// Must stay at least the API in-flight limit, or accepted searches could be refused here.
-const READ_QUEUE_DEPTH: usize = 4;
+// API in-flight limit plus one alerting read, or accepted searches could be refused here.
+const READ_QUEUE_DEPTH: usize = 5;
 /// Points one metric query may read, baselines included.
 pub const MAX_METRIC_ROWS: usize = 2_000_000;
 /// Day files before the first day of a query that are searched for a baseline point.
