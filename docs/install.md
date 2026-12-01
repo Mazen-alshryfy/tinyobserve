@@ -446,6 +446,40 @@ A request that breaks a limit gets a 400 response with a message in `error`:
 
 A trace ID with no stored span gets a 404 response with `{"error": "trace not found"}`. A request that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A request gets a 503 response with `Retry-After: 1` when it cannot be queued for the storage reader, because the queue is full or the reader is gone. A read that fails, or a reader that stops after it accepted the request, gets a 500 response.
 
+### Check tinyobserve's own metrics
+
+tinyobserve counts the batches it refuses and the records it sets aside, and stores the counts as metrics under the service `tinyobserve`. They are queried like any other metric. This example shows the total of each reason over the last hour, in one-minute steps:
+
+```sh
+NOW="$(date +%s)"
+STEP=60
+END=$(( NOW / STEP * STEP ))
+START=$(( END - 3600 ))
+curl -s -X POST http://127.0.0.1:8080/api/metrics/query \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\": \"tinyobserve.ingest.refused\", \"start_unix_nano\": \"$(( START * 1000000000 ))\", \"end_unix_nano\": \"$(( END * 1000000000 ))\", \"step_nanos\": \"$(( STEP * 1000000000 ))\", \"aggregation\": \"last\", \"attributes\": {\"service.name\": \"tinyobserve\"}, \"by\": [\"reason\"]}"
+```
+
+Use `"aggregation": "rate"` for a per-second value. Replace the name with `tinyobserve.ingest.set_aside` for the set-aside records.
+
+| Metric | Unit | Kind | `reason` | Meaning |
+| --- | --- | --- | --- | --- |
+| `tinyobserve.ingest.set_aside` | `{record}` | `counter` (cumulative, monotonic Sum) | `unsupported_point_kind` | Exponential histogram and summary points, which are not stored. |
+| | | | `invalid_span_id` | Spans with a missing or invalid trace or span ID. |
+| `tinyobserve.ingest.refused` | `{batch}` | `counter` (cumulative, monotonic Sum) | `disk_full` | The disk is above its cap. |
+| | | | `storage_unavailable` | The storage writer queue is full, or the writer has stopped. |
+| | | | `write_failed` | The storage commit failed. |
+| | | | `timestamp_out_of_range` | A timestamp does not fit in a signed 64-bit integer. |
+
+Every reason is written from the first flush and reads 0 until something happens.
+
+- A total counts since the process started and starts again from 0 after a restart. `rate` handles the reset, as described above.
+- The first values appear about 1 minute after the start, then one set every minute. Up to 1 minute of counts is lost when the process crashes or is killed.
+- Nothing is written while the disk is above its cap. The totals catch up at the first write after space is freed.
+- Every refused attempt counts, including a batch that the collector sends again. A set-aside record counts only when its batch is not refused.
+- Batches refused before ingest are not counted: bad or missing token, wrong path or method, wrong content type, body too large or not decodable, read timeout, and too many requests in flight.
+
 ## 7. Change the config or the memory limit
 
 Edit `/etc/tinyobserve/config.toml`, then restart:
