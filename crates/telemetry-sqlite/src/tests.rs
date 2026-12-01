@@ -3147,6 +3147,20 @@ fn stored_bytes_counts_owned_files_only() {
     assert_eq!(store.stored_bytes().unwrap(), [18, 0, 7]);
 }
 
+#[cfg(unix)]
+#[test]
+fn stored_bytes_ignores_symlinks_named_like_day_files() {
+    let dir = temp_dir("stored_bytes_symlink");
+    let store = SqliteStore::open(&dir).unwrap();
+    let logs = logs_dir(&store);
+    fs::create_dir_all(&dir).unwrap();
+    put_bytes(&dir, "external", 1000);
+    for name in ["2026-01-01.sqlite", "2026-01-01.sqlite-wal"] {
+        std::os::unix::fs::symlink(dir.join("external"), logs.join(name)).unwrap();
+    }
+    assert_eq!(store.stored_bytes().unwrap(), [0, 0, 0]);
+}
+
 #[test]
 fn stored_bytes_includes_future_days() {
     let store = SqliteStore::open(&temp_dir("stored_bytes_future")).unwrap();

@@ -231,11 +231,11 @@ impl SqliteStore {
                     .file_name()
                     .to_str()
                     .is_some_and(|name| owned_file(name).is_some());
-                if !owned {
+                if !owned || !entry.file_type()?.is_file() {
                     continue;
                 }
                 match entry.metadata() {
-                    Ok(meta) if meta.is_file() => *total += meta.len(),
+                    Ok(meta) => *total += meta.len(),
                     Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                         return Err(err.into());
                     }
