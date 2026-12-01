@@ -218,8 +218,28 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     drop(server);
 
     let server = Server::start(&dir);
-    let again = server.wait_for(Duration::from_secs(4), |line| {
-        fired("a")(line).or_else(|| fired("b")(line))
+    let start = now_nanos() - SEC;
+    let hot_b = (0..60u64)
+        .map(|n| temperature(start + n * SEC / 10, "b", 90))
+        .collect();
+    server.ingest_metrics(vec![gauge(hot_b)]);
+    // b firing proves the evaluator ran after the restart, so a stayed quiet on purpose.
+    let mut a_again = false;
+    let b_fired = server.wait_for(Duration::from_secs(15), |line| {
+        a_again |= fired("a")(line).is_some();
+        fired("b")(line)
     });
-    assert!(again.is_none(), "the restored alert fired again");
+    assert!(b_fired.is_some(), "host b never fired after the restart");
+    assert!(!a_again, "the restored alert fired again");
+    drop(server);
+
+    let conn = rusqlite::Connection::open(dir.join("data").join("alerting.sqlite")).unwrap();
+    let changes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM changes WHERE group_labels LIKE '%\"s\":\"a\"%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(changes, 1);
 }

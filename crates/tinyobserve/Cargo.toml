@@ -41,4 +41,5 @@ toml = { workspace = true, features = ["parse", "serde", "std"] }
 [dev-dependencies]
 flate2 = { workspace = true }
 prost = { workspace = true }
+rusqlite = { workspace = true }
 serde_json = { workspace = true }
