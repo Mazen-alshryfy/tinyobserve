@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -21,6 +21,7 @@ const SEC: u64 = 1_000_000_000;
 
 struct Server {
     child: Child,
+    dir: PathBuf,
     ingest: SocketAddr,
     api: SocketAddr,
     lines: Receiver<String>,
@@ -58,6 +59,7 @@ impl Server {
         });
         let mut server = Server {
             child,
+            dir: dir.to_path_buf(),
             ingest: "127.0.0.1:0".parse().unwrap(),
             api: "127.0.0.1:0".parse().unwrap(),
             lines,
@@ -91,6 +93,25 @@ impl Server {
                 Err(RecvTimeoutError::Disconnected) => panic!("server exited"),
             }
         }
+    }
+
+    /// Rewrites the config, sends SIGHUP and returns the "config reloaded" log line.
+    fn reload(&self, edit: impl FnOnce(&str) -> String) -> String {
+        let path = self.dir.join("config.toml");
+        let before = fs::read_to_string(&path).unwrap();
+        let after = edit(&before);
+        assert_ne!(before, after, "the edit changed nothing");
+        fs::write(&path, after).unwrap();
+        let pid = self.child.id().to_string();
+        let status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+        assert!(status.success());
+        let line = self
+            .wait_for(Duration::from_secs(10), |line| {
+                line.starts_with("config reload").then(|| line.to_string())
+            })
+            .expect("no config reload line");
+        assert!(line.starts_with("config reloaded ("), "{line}");
+        line
     }
 
     fn ingest_metrics(&self, metrics: Vec<Metric>) {
@@ -508,4 +529,34 @@ fn with_no_data_off_a_silent_host_sends_nothing() {
     assert!(b_fired.is_some(), "host b was never notified");
     assert!(!saw_no_data, "host a went no data");
     assert!(ntfy.accepted("hot no data: host=a").is_empty());
+}
+
+#[test]
+fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_added_monitor");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ntfy = FakeNtfy::start(200);
+    let server = Server::start(&dir, ntfy.addr, false);
+
+    let sent = Instant::now();
+    let line = server.reload(|config| {
+        format!(
+            "{config}\n[[alerting.monitors]]\nname = \"quiet\"\ninterval_secs = 1\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"silent\", aggregation = \"max\", step_secs = 5 }}\n"
+        )
+    });
+    assert_eq!(line, "config reloaded (monitors: 2, connectors: 1)");
+
+    let judged = server.wait_for(Duration::from_secs(20), |line| {
+        line.starts_with("alert quiet ").then(|| line.to_string())
+    });
+    assert_eq!(
+        judged.as_deref(),
+        Some("alert quiet {} ok -> no_data"),
+        "the added monitor was never evaluated"
+    );
+    assert!(
+        sent.elapsed() >= Duration::from_secs(5),
+        "judged before a full Step"
+    );
 }
