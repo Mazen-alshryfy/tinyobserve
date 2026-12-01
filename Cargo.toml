@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/jdrouet/tinyobserve"
+publish = false
 
 [workspace.dependencies]
 anyhow = "1"
