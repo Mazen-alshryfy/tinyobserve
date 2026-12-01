@@ -204,6 +204,10 @@ impl<S: MetricStore + StoredSize> SelfMetrics<S> {
         if let Ok(bytes) = self.store.stored_bytes().await {
             points.extend(size_points(bytes, now_unix_nano));
         }
+        // The cap may have closed the gate during the size read.
+        if self.gate.is_full() {
+            return Ok(());
+        }
         self.store.append(points).await
     }
 }
@@ -457,6 +461,31 @@ mod tests {
             PointValue::Gauge(Number::Double(61.0))
         );
         assert_eq!(size_values(&points), expected_sizes([50, 20, 0]));
+    }
+
+    struct ClosingGate(DiskGate);
+
+    impl StoredSize for ClosingGate {
+        fn stored_bytes(&self) -> impl Future<Output = Result<[u64; 3], QueryError>> + Send {
+            self.0.set_full(true);
+            std::future::ready(Ok([1, 2, 3]))
+        }
+    }
+
+    impl MetricStore for ClosingGate {
+        fn append(&self, _: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send {
+            panic!("appended after the gate closed");
+            #[allow(unreachable_code)]
+            std::future::ready(Ok(()))
+        }
+        unused_reads!();
+    }
+
+    #[test]
+    fn gate_closed_during_the_size_read_skips_the_append() {
+        let gate = DiskGate::open();
+        let metrics = SelfMetrics::new(ClosingGate(gate.clone()), Arc::default(), gate, 0);
+        poll_ready(metrics.flush(1)).unwrap();
     }
 
     #[test]
