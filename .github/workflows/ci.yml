@@ -41,5 +41,7 @@ jobs:
         run: cargo test -p tinyobserve --no-default-features --locked
       - name: Clippy with fault injection
         run: cargo clippy -p tinyobserve --features fault-injection --all-targets --locked -- -D warnings
-      - name: Test a dead writer
-        run: cargo test -p tinyobserve --features fault-injection --locked --test ingest writer
+      - name: Test with fault injection
+        run: cargo test -p tinyobserve --features fault-injection --locked --test ingest
+      - name: Build a release with fault injection
+        run: cargo build -p tinyobserve --release --features fault-injection --locked

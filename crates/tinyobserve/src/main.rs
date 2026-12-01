@@ -19,6 +19,20 @@ const DISK_CAP_INTERVAL: Duration = Duration::from_secs(10);
 const EVALUATION_INTERVAL: Duration = Duration::from_secs(1);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
+// Test-only tick override.
+#[cfg(all(feature = "fault-injection", debug_assertions))]
+fn interval(default: Duration) -> Duration {
+    std::env::var("TINYOBSERVE_FAULT_TICK_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(default, Duration::from_millis)
+}
+
+#[cfg(not(all(feature = "fault-injection", debug_assertions)))]
+fn interval(default: Duration) -> Duration {
+    default
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let [_, flag, path] = args.as_slice() else {
@@ -75,8 +89,8 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     let retention = Retention::new(store.clone(), config.telemetry);
     runtime.block_on(apply_retention(&retention));
     runtime.spawn(async move {
-        let start = tokio::time::Instant::now() + RETENTION_INTERVAL;
-        let mut ticks = tokio::time::interval_at(start, RETENTION_INTERVAL);
+        let period = interval(RETENTION_INTERVAL);
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             ticks.tick().await;
             apply_retention(&retention).await;
@@ -87,8 +101,8 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     let mut was_full = false;
     runtime.block_on(enforce_cap(&cap, &mut was_full));
     runtime.spawn(async move {
-        let start = tokio::time::Instant::now() + DISK_CAP_INTERVAL;
-        let mut ticks = tokio::time::interval_at(start, DISK_CAP_INTERVAL);
+        let period = interval(DISK_CAP_INTERVAL);
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             ticks.tick().await;
             enforce_cap(&cap, &mut was_full).await;

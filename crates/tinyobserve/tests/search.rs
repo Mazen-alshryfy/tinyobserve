@@ -28,8 +28,18 @@ struct Server {
 
 impl Server {
     fn start(test: &str) -> Server {
+        let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
+        Server::launch(test)
+    }
+
+    fn restart(mut self, test: &str) -> Server {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        Server::launch(test)
+    }
+
+    fn launch(test: &str) -> Server {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
-        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let config = dir.join("config.toml");
         fs::write(
@@ -828,6 +838,22 @@ fn one_series_across_two_days_is_one_group() {
     assert_values(&single_group(&result), &[Some(7.0)]);
 }
 
+#[test]
+fn acknowledged_metric_point_survives_kill_and_restart() {
+    let server = Server::start("metrics_restart");
+    let base = yesterday();
+    server.ingest_metrics(
+        "svc",
+        vec![gauge_of(
+            "m",
+            vec![number(base + 30 * SEC, base, 7, Vec::new())],
+        )],
+    );
+    let server = server.restart("metrics_restart");
+    let result = server.metric_query(query_body("m", base, base + 60 * SEC, 60 * SEC, "sum"));
+    assert_values(&single_group(&result), &[Some(7.0)]);
+}
+
 const SPAN_ERROR: i32 = 2;
 
 impl Server {
@@ -903,6 +929,27 @@ fn trace_ids(traces: &[Value]) -> Vec<&str> {
         .iter()
         .map(|trace| trace["trace_id"].as_str().unwrap())
         .collect()
+}
+
+#[test]
+fn acknowledged_span_survives_kill_and_restart() {
+    let server = Server::start("traces_restart");
+    let base = yesterday();
+    server.ingest_traces(
+        "svc",
+        vec![trace_span(1, 1, 0, "root", base + SEC, base + 2 * SEC)],
+    );
+    let server = server.restart("traces_restart");
+    let response = server.trace_get(&trace_hex(1));
+    assert_eq!(response.status, 200, "{}", response.text());
+    let trace: Value = serde_json::from_slice(&response.body).unwrap();
+    let names: Vec<_> = trace["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|span| span["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["root"]);
 }
 
 #[test]

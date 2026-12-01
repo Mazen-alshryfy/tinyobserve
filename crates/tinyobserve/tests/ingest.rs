@@ -26,6 +26,8 @@ const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
 const LONG_TIMEOUT_SECS: u64 = 60;
 const DAY: u64 = 86_400_000_000_000;
 const TEST_DISK_CAP_PERCENT: u8 = 99;
+#[cfg(feature = "fault-injection")]
+const FAST_TICKS: (&str, &str) = ("TINYOBSERVE_FAULT_TICK_MS", "100");
 
 struct Server {
     child: Child,
@@ -66,6 +68,15 @@ impl Server {
     }
 
     fn launch(test: &str, read_timeout_secs: u64, disk_cap_percent: u8) -> Server {
+        Server::launch_with_env(test, read_timeout_secs, disk_cap_percent, &[])
+    }
+
+    fn launch_with_env(
+        test: &str,
+        read_timeout_secs: u64,
+        disk_cap_percent: u8,
+        env: &[(&str, &str)],
+    ) -> Server {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
         fs::create_dir_all(&dir).unwrap();
         let data_dir = dir.join("data");
@@ -82,6 +93,7 @@ impl Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
             .arg("--config")
             .arg(&config)
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -1640,4 +1652,58 @@ fn panicking_writer_stops_the_process() {
 
     let relaunched = Server::launch("panicking_writer", LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT);
     assert_eq!(correlation_ids(&relaunched.stored()), [kept]);
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn expired_day_files_are_deleted_by_the_periodic_retention() {
+    const TEST: &str = "periodic_retention";
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("data")).unwrap();
+    fs::write(
+        dir.join("data")
+            .join(tinyobserve_telemetry_sqlite::FAKE_DISK_USAGE),
+        "1 99",
+    )
+    .unwrap();
+    let server = Server::launch_with_env(
+        TEST,
+        LONG_TIMEOUT_SECS,
+        TEST_DISK_CAP_PERCENT,
+        &[FAST_TICKS],
+    );
+    server.expect_ok();
+    let logs = server.data_dir.join("logs");
+    let today = server.day_files("logs").pop().unwrap();
+    let expired = logs.join("1970-01-01.sqlite");
+    let expired_wal = logs.join("1970-01-01.sqlite-wal");
+    fs::write(&expired, b"").unwrap();
+    fs::write(&expired_wal, b"").unwrap();
+
+    eventually(|| (!expired.exists() && !expired_wal.exists()).then_some(()));
+    assert!(logs.join(today).exists());
+    server.expect_ok();
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn ingest_resumes_when_disk_space_is_freed() {
+    const TEST: &str = "disk_space_freed";
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
+    let _ = fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let fake = data.join(tinyobserve_telemetry_sqlite::FAKE_DISK_USAGE);
+    fs::write(&fake, "99 1").unwrap();
+    let server = Server::launch_with_env(TEST, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
+
+    let id = unique_id();
+    assert_disk_full(&server.post_valid(&timonier_batch(&[&id])));
+
+    let staged = data.join("staged");
+    fs::write(&staged, "1 99").unwrap();
+    fs::rename(&staged, &fake).unwrap();
+    eventually(|| (server.post_valid(&timonier_batch(&[&id])).status == 200).then_some(()));
+    assert_eq!(correlation_ids(&server.stored()), [id]);
 }

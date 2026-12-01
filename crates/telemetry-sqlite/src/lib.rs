@@ -264,6 +264,8 @@ const KIND_HISTOGRAM: i64 = 3;
 pub const PANIC_WRITER: &str = "tinyobserve-fault-panic-writer";
 #[cfg(any(test, all(feature = "fault-injection", debug_assertions)))]
 pub const FAIL_WRITE: &str = "tinyobserve-fault-fail-write";
+#[cfg(all(feature = "fault-injection", debug_assertions))]
+pub const FAKE_DISK_USAGE: &str = "tinyobserve-fault-disk-usage";
 
 type Reply = oneshot::Sender<Result<(), String>>;
 
@@ -655,7 +657,23 @@ fn remove_day(dir: &Path, index: u64, owned: &[&str]) -> Result<(), Error> {
 
 impl telemetry::DiskSpace for SqliteLogStore {
     async fn usage(&self) -> Result<telemetry::DiskUsage, telemetry::Error> {
+        #[cfg(all(feature = "fault-injection", debug_assertions))]
+        if let Ok(fake) = fs::read_to_string(self.data_dir.join(FAKE_DISK_USAGE)) {
+            return parse_fake_usage(&fake);
+        }
         statvfs_usage(&self.data_dir)
+    }
+}
+
+#[cfg(all(feature = "fault-injection", debug_assertions))]
+fn parse_fake_usage(text: &str) -> Result<telemetry::DiskUsage, telemetry::Error> {
+    let mut numbers = text.split_whitespace().map(str::parse::<u64>);
+    match (numbers.next(), numbers.next(), numbers.next()) {
+        (Some(Ok(used_bytes)), Some(Ok(available_bytes)), None) => Ok(telemetry::DiskUsage {
+            used_bytes,
+            available_bytes,
+        }),
+        _ => Err(telemetry::Error::StorageUnavailable),
     }
 }
 
