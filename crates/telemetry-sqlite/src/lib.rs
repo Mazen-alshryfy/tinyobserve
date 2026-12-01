@@ -241,6 +241,7 @@ impl SqliteLogStore {
         let (jobs, mut queue) = mpsc::channel::<Job>(QUEUE_DEPTH);
         thread::Builder::new().name("storage-writer".into()).spawn(move || {
             let mut failures = 0;
+            let mut cap_refused = false;
             while let Some(job) = queue.blocking_recv() {
                 match job {
                     Job::Append(records, reply) => {
@@ -277,11 +278,22 @@ impl SqliteLogStore {
                     }
                     Job::DropOldest(now, reply) => {
                         let result = match store.drop_oldest(now) {
-                            Ok(Some(day)) => {
+                            Ok(DroppedOldest::Day(day)) => {
+                                cap_refused = false;
                                 eprintln!("disk cap deleted {}", day_name(day));
                                 Ok(true)
                             }
-                            Ok(None) => Ok(false),
+                            Ok(DroppedOldest::Nothing) => Ok(false),
+                            Ok(DroppedOldest::Refused(day)) => {
+                                if !cap_refused {
+                                    eprintln!(
+                                        "disk cap refused for {}: it is the newest stored day and more than 1 day behind today, check the clock",
+                                        day_name(day)
+                                    );
+                                }
+                                cap_refused = true;
+                                Ok(false)
+                            }
                             Err(err) => {
                                 eprintln!("disk cap failed: {err}");
                                 Err(err)
@@ -408,6 +420,15 @@ impl telemetry::TraceStore for SqliteLogStore {
 pub enum Dropped {
     Days(usize),
     Refused,
+}
+
+/// Outcome of `SqliteStore::drop_oldest`. `Refused` holds the newest stored day, which was
+/// the oldest day before today and more than 1 day behind it, so nothing was deleted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DroppedOldest {
+    Day(u64),
+    Nothing,
+    Refused(u64),
 }
 
 pub struct SqliteStore {
