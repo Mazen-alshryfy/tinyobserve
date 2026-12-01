@@ -385,6 +385,20 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_hides_every_secret() {
+        let text = "[ingest]\ntokens = [\"ingest-secret-a1\"]\n[storage]\ndata_dir = \"/d\"\n\
+            [api]\ntokens = [\"api-secret-b2\"]\n[alerting]\n\
+            [[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\ntoken_env = \"ENV_SECRET_C3\"";
+        let config = Config::parse_with_env(text, |_| Some("secret".into())).unwrap();
+        for shown in [format!("{config:?}"), format!("{config:#?}")] {
+            for secret in ["ingest-secret-a1", "api-secret-b2", "ENV_SECRET_C3"] {
+                assert!(!shown.contains(secret), "{secret} leaked");
+            }
+            assert!(shown.contains("redacted"));
+        }
+    }
+
+    #[test]
     fn example_with_alerting_uncommented_parses() {
         let text: String = EXAMPLE
             .replace("replace-with-", "own-")
