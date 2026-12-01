@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command};
+use std::sync::mpsc::Receiver;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -22,6 +22,10 @@ use tinyobserve_telemetry_otlp::{
 };
 use tinyobserve_telemetry_sqlite::SqliteStore;
 
+mod common;
+
+use common::eventually;
+
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
 const LONG_TIMEOUT_SECS: u64 = 60;
@@ -35,7 +39,7 @@ struct Server {
     addr: SocketAddr,
     data_dir: PathBuf,
     #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
-    log: Option<thread::JoinHandle<String>>,
+    lines: Receiver<String>,
 }
 
 impl Server {
@@ -91,33 +95,18 @@ impl Server {
         )
         .unwrap();
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
+        command
             .arg("--config")
             .arg(&config)
-            .envs(env.iter().copied())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        let mut line = String::new();
-        let addr = loop {
-            line.clear();
-            assert!(stderr.read_line(&mut line).unwrap() > 0, "server exited");
-            if let Some(addr) = line.trim().strip_prefix("listening on ") {
-                break addr.parse().unwrap();
-            }
-        };
-        let log = thread::spawn(move || {
-            let mut rest = String::new();
-            let _ = stderr.read_to_string(&mut rest);
-            rest
-        });
+            .envs(env.iter().copied());
+        let (mut child, lines) = common::spawn(command);
+        let (addr, _) = common::listening(&mut child, &lines, false);
         Self {
             child,
             addr,
             data_dir,
-            log: Some(log),
+            lines,
         }
     }
 
@@ -183,23 +172,14 @@ impl Server {
 
 #[cfg(feature = "fault-injection")]
 fn wait_for_exit(server: &mut Server) -> i32 {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = server.child.try_wait().unwrap() {
-            return status.code().unwrap();
-        }
-        assert!(Instant::now() < deadline, "server did not exit");
-        thread::sleep(Duration::from_millis(100));
-    }
+    common::wait_for_exit(&mut server.child)
 }
 
 #[cfg(feature = "fault-injection")]
 fn post_raw(server: &Server, body: &[u8]) -> Vec<u8> {
     let length = body.len().to_string();
     let mut stream = TcpStream::connect(server.addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
     let _ = stream
         .write_all(
             head(
@@ -225,7 +205,7 @@ fn fault_batch(severity_text: &str) -> Vec<u8> {
 
 #[cfg(feature = "fault-injection")]
 fn exit_log(server: &mut Server) -> String {
-    server.log.take().unwrap().join().unwrap()
+    server.lines.iter().collect::<Vec<_>>().join("\n")
 }
 
 impl Drop for Server {
@@ -272,9 +252,7 @@ fn exchange(
     body: &[u8],
 ) -> Response {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
     let _ = stream
         .write_all(head(method, path, headers).as_bytes())
         .and_then(|()| stream.write_all(body));
@@ -680,9 +658,7 @@ fn stall_mid_body(server: &Server, count: usize) -> Vec<TcpStream> {
 
 // The server must close the connection, optionally after answering 408.
 fn assert_closed_by_server(mut stream: TcpStream) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
     let mut raw = Vec::new();
     if let Err(err) = stream.read_to_end(&mut raw) {
         use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
@@ -698,7 +674,7 @@ fn assert_closed_by_server(mut stream: TcpStream) {
 
 #[test]
 fn stalled_bodies_release_their_permits_after_the_read_timeout() {
-    let server = Server::start_with_timeout("stalled_bodies", 1);
+    let server = Server::start_with_timeout("stalled_bodies", 5);
     let mut stalled = stall_mid_body(&server, 4);
 
     let body = timonier_batch(&[&unique_id()]);
@@ -939,17 +915,6 @@ fn declared_length_wins_over_the_in_flight_limit() {
     let response = exchange(server.addr, "POST", "/v1/logs", &headers, &[]);
     assert_eq!(response.status, 413);
     assert_eq!(response.status_message().code, 8);
-}
-
-fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(value) = attempt() {
-            return value;
-        }
-        assert!(Instant::now() < deadline, "condition not reached in time");
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn attribute(key: &str, value: &str) -> KeyValue {
@@ -1941,6 +1906,9 @@ fn disk_cap_keeps_the_newest_day_when_every_day_is_old() {
 
     assert_eq!(server.day_files("logs"), ["1970-01-02.sqlite"]);
     assert_disk_full(&server.post_valid(&timonier_batch(&[&unique_id()])));
-    thread::sleep(Duration::from_millis(500));
+    // Only a periodic full-disk tick deletes this older day, so its removal proves one ran.
+    let older = data.join("logs").join("1970-01-01.sqlite");
+    fs::write(&older, "").unwrap();
+    eventually(|| (!older.exists()).then_some(()));
     assert_eq!(server.day_files("logs"), ["1970-01-02.sqlite"]);
 }

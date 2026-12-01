@@ -96,3 +96,18 @@ pub fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+pub fn wait_for_exit(child: &mut Child) -> i32 {
+    let end = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code().unwrap();
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("server did not exit");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
