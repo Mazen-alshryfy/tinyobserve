@@ -1736,3 +1736,27 @@ fn ingest_resumes_when_disk_space_is_freed() {
     eventually(|| (server.post_valid(&timonier_batch(&[&id])).status == 200).then_some(()));
     assert_eq!(correlation_ids(&server.stored()), [id]);
 }
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn disk_cap_keeps_the_newest_day_when_every_day_is_old() {
+    const TEST: &str = "disk_cap_newest_day";
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
+    let _ = fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    fs::create_dir_all(data.join("logs")).unwrap();
+    for day in ["1970-01-01.sqlite", "1970-01-02.sqlite"] {
+        fs::write(data.join("logs").join(day), "").unwrap();
+    }
+    fs::write(
+        data.join(tinyobserve_telemetry_sqlite::FAKE_DISK_USAGE),
+        "99 1",
+    )
+    .unwrap();
+    let server = Server::launch_with_env(TEST, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
+
+    assert_eq!(server.day_files("logs"), ["1970-01-02.sqlite"]);
+    assert_disk_full(&server.post_valid(&timonier_batch(&[&unique_id()])));
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(server.day_files("logs"), ["1970-01-02.sqlite"]);
+}

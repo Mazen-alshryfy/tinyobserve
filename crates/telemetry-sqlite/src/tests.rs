@@ -1204,10 +1204,10 @@ fn oldest_day_across_signals_goes_first() {
     let metrics = signal_dir(&store, Signal::Metrics);
     put_days(&logs, &[3, 10]);
     put_days(&metrics, &[2, 10]);
-    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(2));
+    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), DroppedOldest::Day(2));
     assert_eq!(mains(&metrics), [10]);
     assert_eq!(mains(&logs), [3, 10]);
-    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(3));
+    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), DroppedOldest::Day(3));
     assert_eq!(mains(&logs), [10]);
 }
 
@@ -1221,11 +1221,11 @@ fn same_day_is_removed_from_every_signal() {
         put_days(dir, &[2, 5]);
     }
     put_days(&traces, &[5, 10]);
-    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(2));
+    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), DroppedOldest::Day(2));
     assert_eq!(mains(&logs), [5]);
     assert_eq!(mains(&metrics), [5]);
     assert_eq!(mains(&traces), [5, 10]);
-    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(5));
+    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), DroppedOldest::Day(5));
     assert_eq!(mains(&logs), []);
     assert_eq!(mains(&metrics), []);
     assert_eq!(mains(&traces), [10]);
@@ -1238,7 +1238,10 @@ fn today_and_later_days_are_never_dropped() {
     let metrics = signal_dir(&store, Signal::Metrics);
     put_days(&logs, &[10, 11]);
     put_days(&metrics, &[10]);
-    assert_eq!(store.drop_oldest(10 * DAY + 5).unwrap(), None);
+    assert_eq!(
+        store.drop_oldest(10 * DAY + 5).unwrap(),
+        DroppedOldest::Nothing
+    );
     assert_eq!(mains(&logs), [10, 11]);
     assert_eq!(mains(&metrics), [10]);
 }
@@ -1246,7 +1249,7 @@ fn today_and_later_days_are_never_dropped() {
 #[test]
 fn missing_signal_dirs_are_skipped() {
     let mut store = SqliteStore::open(&temp_dir("oldest_missing")).unwrap();
-    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), None);
+    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), DroppedOldest::Nothing);
 }
 
 #[test]
@@ -1261,7 +1264,7 @@ fn foreign_entries_of_an_old_day_stay() {
     put(&dir, "target.bin");
     fs::create_dir(dir.join("1970-01-01.sqlite-wal")).unwrap();
     std::os::unix::fs::symlink(dir.join("target.bin"), dir.join("1970-01-01.sqlite-shm")).unwrap();
-    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(0));
+    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), DroppedOldest::Day(0));
     assert_eq!(
         names(&dir),
         [
@@ -1284,7 +1287,7 @@ fn orphan_sidecars_of_an_old_day_are_removed() {
     put_days(&dir, &[10]);
     put(&dir, "1970-01-01.sqlite-wal");
     put(&dir, "1970-01-01.sqlite-shm");
-    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), Some(0));
+    assert_eq!(store.drop_oldest(10 * DAY).unwrap(), DroppedOldest::Day(0));
     assert_eq!(names(&dir), ["1970-01-11.sqlite"]);
 }
 
@@ -1292,13 +1295,75 @@ fn orphan_sidecars_of_an_old_day_are_removed() {
 fn append_for_today_works_after_drop_oldest() {
     let mut store = SqliteStore::open(&temp_dir("oldest_append")).unwrap();
     let resource = attrs("svc");
-    let old = record(2 * DAY, &resource);
     let today = record(10 * DAY + 1, &resource);
-    store.append(&[old]).unwrap();
-    assert_eq!(store.drop_oldest(10 * DAY + 2).unwrap(), Some(2));
+    store
+        .append(&[record(8 * DAY, &resource), record(9 * DAY, &resource)])
+        .unwrap();
+    assert_eq!(
+        store.drop_oldest(10 * DAY + 2).unwrap(),
+        DroppedOldest::Day(8)
+    );
     store.append(std::slice::from_ref(&today)).unwrap();
-    assert_eq!(store.drop_oldest(10 * DAY + 2).unwrap(), None);
+    assert_eq!(
+        store.drop_oldest(10 * DAY + 2).unwrap(),
+        DroppedOldest::Day(9)
+    );
+    assert_eq!(
+        store.drop_oldest(10 * DAY + 2).unwrap(),
+        DroppedOldest::Nothing
+    );
     assert_eq!(store.scan(0..11 * DAY).unwrap(), [today]);
+}
+
+#[test]
+fn forward_clock_jump_keeps_the_newest_day() {
+    let mut store = SqliteStore::open(&temp_dir("oldest_clock_jump")).unwrap();
+    let logs = signal_dir(&store, Signal::Logs);
+    let metrics = signal_dir(&store, Signal::Metrics);
+    put_days(&logs, &[8, 9, 10]);
+    put_days(&metrics, &[9]);
+    let now = 1000 * DAY;
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Day(8));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Day(9));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Refused(10));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Refused(10));
+    assert_eq!(mains(&logs), [10]);
+    assert_eq!(mains(&metrics), []);
+}
+
+#[test]
+fn yesterday_is_deleted_right_after_midnight() {
+    let mut store = SqliteStore::open(&temp_dir("oldest_yesterday")).unwrap();
+    let logs = signal_dir(&store, Signal::Logs);
+    put_days(&logs, &[3, 9]);
+    let now = 10 * DAY + 5;
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Day(3));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Day(9));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Nothing);
+    assert_eq!(mains(&logs), []);
+}
+
+#[test]
+fn newest_day_two_days_behind_is_refused() {
+    let mut store = SqliteStore::open(&temp_dir("oldest_two_behind")).unwrap();
+    let logs = signal_dir(&store, Signal::Logs);
+    put_days(&logs, &[3, 8]);
+    let now = 10 * DAY + 5;
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Day(3));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Refused(8));
+    assert_eq!(mains(&logs), [8]);
+}
+
+#[test]
+fn orphan_only_oldest_day_does_not_count_as_newest() {
+    let mut store = SqliteStore::open(&temp_dir("oldest_orphan_newest")).unwrap();
+    let dir = logs_dir(&store);
+    put_days(&dir, &[5]);
+    put(&dir, "1970-01-01.sqlite-wal");
+    let now = 1000 * DAY;
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Day(0));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Refused(5));
+    assert_eq!(names(&dir), ["1970-01-06.sqlite"]);
 }
 
 #[test]
@@ -1398,6 +1463,38 @@ fn port_drops_the_oldest_day_but_never_today() {
     block_on(telemetry::LogStore::append(&store, records)).unwrap();
 
     assert!(block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+    assert!(!block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+
+    let page = scan_days(&store, 11 * DAY).unwrap();
+    let times: Vec<_> = page.records.iter().map(|r| r.time_unix_nano).collect();
+    assert_eq!(times, [10 * DAY + 1]);
+}
+
+#[test]
+fn port_drops_yesterday_right_after_midnight() {
+    let store = SqliteLogStore::start(&temp_dir("port_yesterday")).unwrap();
+    let resource = attrs("svc");
+    let records = vec![record(9 * DAY + 1, &resource)];
+    block_on(telemetry::LogStore::append(&store, records)).unwrap();
+
+    let now = 10 * DAY + 5;
+    assert!(block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+    assert!(!block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+}
+
+#[test]
+fn port_refuses_the_newest_day_after_a_clock_jump() {
+    let store = SqliteLogStore::start(&temp_dir("port_clock_jump")).unwrap();
+    let resource = attrs("svc");
+    let now = 1000 * DAY;
+    let records = vec![
+        record(9 * DAY + 1, &resource),
+        record(10 * DAY + 1, &resource),
+    ];
+    block_on(telemetry::LogStore::append(&store, records)).unwrap();
+
+    assert!(block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+    assert!(!block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
     assert!(!block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
 
     let page = scan_days(&store, 11 * DAY).unwrap();
