@@ -1,4 +1,4 @@
-use std::fmt::{Display, Write};
+use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,8 +48,12 @@ impl NtfyNotifier {
         self
     }
 
-    async fn exchange(&self, connector: &Connector, n: &Notification) -> Result<(), String> {
-        let server: Uri = connector.server.parse().map_err(fail)?;
+    async fn exchange(
+        &self,
+        connector: &Connector,
+        n: &Notification,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let server: Uri = connector.server.parse()?;
         let authority = server.authority().ok_or("server has no host")?;
         let path = format!(
             "{}/{}",
@@ -61,10 +65,7 @@ impl NtfyNotifier {
             .method(Method::POST)
             .uri(path)
             .header(HOST, authority.as_str())
-            .header(
-                "Title",
-                HeaderValue::from_bytes(title.as_bytes()).map_err(fail)?,
-            )
+            .header("Title", HeaderValue::from_bytes(title.as_bytes())?)
             .header("Priority", if n.is_firing() { "high" } else { "default" })
             .header(
                 "Tags",
@@ -74,20 +75,17 @@ impl NtfyNotifier {
                     "white_check_mark"
                 },
             )
-            .body(Full::new(Bytes::from(title)))
-            .map_err(fail)?;
+            .body(Full::new(Bytes::from(title)))?;
         if let Some(token) = connector.token_env.as_deref().and_then(self.env) {
             let value = HeaderValue::from_bytes(format!("Bearer {token}").as_bytes())
                 .map_err(|_| "token is not a valid header value")?;
             request.headers_mut().insert(AUTHORIZATION, value);
         }
 
-        let stream = TcpStream::connect((authority.host(), port(&server)))
-            .await
-            .map_err(fail)?;
+        let stream = TcpStream::connect((authority.host(), port(&server))).await?;
         if server.scheme_str() == Some("https") {
-            let name = ServerName::try_from(authority.host().to_owned()).map_err(fail)?;
-            let stream = self.tls.connect(name, stream).await.map_err(fail)?;
+            let name = ServerName::try_from(authority.host().to_owned())?;
+            let stream = self.tls.connect(name, stream).await?;
             post(stream, request).await
         } else {
             post(stream, request).await
@@ -98,18 +96,16 @@ impl NtfyNotifier {
 async fn post(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     request: Request<Full<Bytes>>,
-) -> Result<(), String> {
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-        .await
-        .map_err(fail)?;
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
     let _driver = AbortOnDrop(tokio::spawn(async move {
         let _ = connection.await;
     }));
-    let response = sender.send_request(request).await.map_err(fail)?;
+    let response = sender.send_request(request).await?;
     if response.status().is_success() {
         Ok(())
     } else {
-        Err(format!("server answered {}", response.status()))
+        Err(format!("server answered {}", response.status()).into())
     }
 }
 
@@ -141,10 +137,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-fn fail(error: impl Display) -> String {
-    error.to_string()
-}
-
 fn percent_encode(segment: &str) -> String {
     let mut out = String::new();
     for byte in segment.bytes() {
@@ -161,7 +153,7 @@ impl Notifier for NtfyNotifier {
     async fn send(&self, connector: &Connector, notification: &Notification) -> Result<(), Error> {
         match tokio::time::timeout(self.timeout, self.exchange(connector, notification)).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(text)) => Err(Error::Send(text.into())),
+            Ok(Err(err)) => Err(Error::Send(err)),
             Err(_) => Err(Error::Send("timed out".into())),
         }
     }
@@ -386,6 +378,13 @@ mod tests {
         let notifier = NtfyNotifier::new(env).with_timeout(Duration::from_secs(5));
         let error = block_on(notifier.send(&c, &notification(State::Firing))).unwrap_err();
         assert!(matches!(&error, Error::Send(_)) && error.to_string().contains("UnknownIssuer"));
+        let mut cause = std::error::Error::source(&error);
+        let mut has_io = false;
+        while let Some(err) = cause {
+            has_io |= err.is::<std::io::Error>();
+            cause = err.source();
+        }
+        assert!(has_io);
         assert!(!error.to_string().contains("timed out"));
         assert!(thread.join().unwrap().is_empty());
     }
