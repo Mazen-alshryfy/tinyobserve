@@ -324,6 +324,7 @@ threshold = 1.5
     }
 
     #[test]
+    #[allow(clippy::float_cmp)]
     fn parses_full_config() {
         let config = full();
         let m = &config.monitors[0];

@@ -19,10 +19,10 @@ pub fn validate_tokens(tokens: &[String]) -> Result<(), TokenError> {
 /// Checks an `Authorization` header value against every token without an early exit.
 #[must_use]
 pub fn accepts_bearer(tokens: &[String], authorization: Option<&[u8]>) -> bool {
+    const PREFIX: &[u8] = b"bearer ";
     let Some(header) = authorization else {
         return false;
     };
-    const PREFIX: &[u8] = b"bearer ";
     if header.len() < PREFIX.len() || !header[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
         return false;
     }

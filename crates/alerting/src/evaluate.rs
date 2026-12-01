@@ -46,6 +46,7 @@ pub struct Alert {
 }
 
 // Epoch nanoseconds exceed JS safe integers, so the API sends them as decimal strings.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde serialize_with passes a reference
 fn decimal<S: serde::Serializer>(nanos: &u64, out: S) -> Result<S::Ok, S::Error> {
     out.collect_str(nanos)
 }

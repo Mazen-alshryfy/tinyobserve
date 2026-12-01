@@ -833,7 +833,7 @@ impl SqliteStore {
     }
 
     // Sidecars left by a deleted day would be replayed into a fresh file of the same name.
-    fn clear_stale_sidecars(&self, main: &Path) -> Result<(), Error> {
+    fn clear_stale_sidecars(main: &Path) -> Result<(), Error> {
         match fs::symlink_metadata(main) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Ok(()),
@@ -872,7 +872,7 @@ impl SqliteStore {
         let files = Arc::clone(&self.files);
         let _guard = lock(&files);
         let path = self.path(signal, day);
-        self.clear_stale_sidecars(&path)?;
+        Self::clear_stale_sidecars(&path)?;
         let conn = Connection::open(path)?;
         conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "FULL")?;

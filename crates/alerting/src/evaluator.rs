@@ -389,6 +389,7 @@ fn labels_of(key: &str) -> Vec<(String, Option<AnyValue>)> {
         .unwrap_or_default()
 }
 
+#[allow(clippy::option_option)] // None: untaggable, Some(None): JSON null
 fn untag(value: &Value) -> Option<Option<AnyValue>> {
     if value.is_null() {
         return Some(None);
