@@ -481,6 +481,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tinyobserve-alerting",
+ "tinyobserve-alerting-sqlite",
  "tinyobserve-telemetry",
  "tinyobserve-telemetry-api",
  "tinyobserve-telemetry-otlp",
