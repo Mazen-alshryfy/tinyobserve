@@ -4815,6 +4815,88 @@ mod tests {
         assert_eq!(first_values(&result), vec![Some(3.0); 3]);
     }
 
+    /// Offsets in seconds inside each Step: two points per Step, none in Step 3.
+    fn one_step_matches_the_wide_query(
+        name: &str,
+        aggregation: telemetry::Aggregation,
+        point: impl Fn(u64, i64) -> Point,
+    ) {
+        let (start, step) = (100 * SEC, 10 * SEC);
+        let mut points = vec![point(start - 5 * SEC, 1)];
+        for k in (0..10u64).filter(|k| *k != 3) {
+            for (offset, value) in [(2, 10 + k as i64), (7, 40 + 3 * k as i64)] {
+                points.push(point(start + k * step + offset * SEC, value));
+            }
+        }
+        let dir = stored(name, points);
+        let wide = metric_query(start, start + 10 * step, step, aggregation);
+        let wide = first_values(&aggregate(&dir, &wide, 1000).unwrap());
+        // A Step with no point yields no group, which reads as no value.
+        let values = |result: &MetricResult| {
+            result
+                .groups
+                .first()
+                .map_or(vec![None], |_| first_values(result))
+        };
+        for k in [0, 1, 3, 5, 9] {
+            let one = metric_query(start + k * step, start + (k + 1) * step, step, aggregation);
+            let one = values(&aggregate(&dir, &one, 1000).unwrap());
+            assert_eq!(one, vec![wide[k as usize]], "{aggregation:?} step {k}");
+        }
+    }
+
+    #[test]
+    fn a_one_step_query_equals_that_step_of_a_wider_query() {
+        let gauge_at = |time, value| {
+            metric(
+                "m",
+                time,
+                &attrs("svc"),
+                PointValue::Gauge(Number::Int(value)),
+            )
+        };
+        for (i, aggregation) in [
+            telemetry::Aggregation::Sum,
+            telemetry::Aggregation::Avg,
+            telemetry::Aggregation::Min,
+            telemetry::Aggregation::Max,
+            telemetry::Aggregation::Last,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            one_step_matches_the_wide_query(&format!("one_step_{i}"), aggregation, gauge_at);
+        }
+        one_step_matches_the_wide_query(
+            "one_step_rate",
+            telemetry::Aggregation::Rate,
+            |time, value| counter_point(time, value * 100),
+        );
+        one_step_matches_the_wide_query(
+            "one_step_p95",
+            telemetry::Aggregation::P95,
+            |time, value| {
+                let value = value as u64;
+                metric(
+                    "m",
+                    time,
+                    &attrs("svc"),
+                    PointValue::Histogram {
+                        histogram: telemetry::Histogram {
+                            count: value + 3,
+                            sum: None,
+                            min: None,
+                            max: None,
+                            bucket_counts: vec![value, 2, 1],
+                            explicit_bounds: vec![1.0, 5.0],
+                        },
+                        temporality: Temporality::Delta,
+                    },
+                )
+            },
+        );
+    }
+
     #[test]
     fn counter_rate_is_continuous_across_midnight() {
         let points = (0..6)
