@@ -45,7 +45,8 @@ impl Notification {
 }
 
 pub trait Outbox: Send + Sync {
-    /// Non-failed rows ordered by id, at most `limit`.
+    /// Non-failed rows ordered by id, at most `limit` per connector so one stuck connector
+    /// cannot hide the rows of another.
     fn pending(
         &self,
         limit: usize,

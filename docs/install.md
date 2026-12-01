@@ -473,12 +473,12 @@ Then run `sudo systemctl restart tinyobserve`.
 
 ### Monitors and Connectors
 
-The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid.
+The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid. A Connector `server` must be a plain `http` endpoint for now, because `https` Connectors are not supported yet.
 
 ```toml
 [[alerting.connectors]]
 name = "phone"
-server = "https://ntfy.sh"
+server = "http://ntfy.lan:2586"
 topic = "your-topic"
 token_env = "NTFY_TOKEN"
 

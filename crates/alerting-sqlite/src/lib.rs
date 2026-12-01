@@ -155,8 +155,10 @@ impl Outbox for SqliteAlertStore {
         self.run(move |conn| {
             let mut statement = conn
                 .prepare(
-                    "SELECT id, connector, monitor, labels, to_state, created, next_at \
-                     FROM notifications WHERE failed = 0 ORDER BY id LIMIT ?1",
+                    "SELECT id, connector, monitor, labels, to_state, created, next_at FROM ( \
+                         SELECT *, ROW_NUMBER() OVER (PARTITION BY connector ORDER BY id) AS rn \
+                         FROM notifications WHERE failed = 0) \
+                     WHERE rn <= ?1 ORDER BY id",
                 )
                 .map_err(store)?;
             let rows = statement
@@ -464,9 +466,20 @@ mod tests {
     }
 
     #[test]
+    fn pending_limits_each_connector_separately() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let a = with_connectors(change("a", None, State::Firing, 5), &["a", "a", "a"]);
+        let b = with_connectors(change("b", None, State::Firing, 6), &["b"]);
+        block_on(store.record(vec![a, b])).unwrap();
+        let rows = pending(&store, 2);
+        let connectors: Vec<&str> = rows.iter().map(|n| n.connector.as_str()).collect();
+        assert_eq!(connectors, ["a", "a", "b"]);
+    }
+
+    #[test]
     fn pending_respects_the_limit() {
         let store = SqliteAlertStore::open(&temp_file()).unwrap();
-        let firing = with_connectors(change("a", None, State::Firing, 5), &["a", "b", "c"]);
+        let firing = with_connectors(change("a", None, State::Firing, 5), &["a", "a", "a"]);
         block_on(store.record(vec![firing])).unwrap();
         assert_eq!(pending(&store, 2).len(), 2);
     }
