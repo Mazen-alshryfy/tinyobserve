@@ -599,3 +599,48 @@ fn a_query_changed_on_sighup_forgets_the_firing_alert() {
         0
     );
 }
+
+#[test]
+fn a_notification_failing_for_24_hours_is_marked_failed() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_gave_up");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ntfy = FakeNtfy::start(500);
+    let server = Server::start(&dir, ntfy.addr, false);
+    hot(&server, "a");
+    let retrying = server.wait_for(Duration::from_secs(15), |line| {
+        line.starts_with("notification 1 to phone failed, retrying")
+            .then_some(())
+    });
+    assert!(retrying.is_some(), "the failed send was never logged");
+    drop(server);
+
+    // Age the notification and its alert together so the join on created = since still matches.
+    let db = dir.join("data").join("alerting.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let aged = (25 * 3600 * SEC) as i64;
+    let notifications = conn
+        .execute(
+            "UPDATE notifications SET created = created - ?1, next_at = 0",
+            [aged],
+        )
+        .unwrap();
+    assert_eq!(notifications, 1);
+    let alerts = conn
+        .execute("UPDATE alerts SET since = since - ?1", [aged])
+        .unwrap();
+    assert_eq!(alerts, 1);
+    drop(conn);
+
+    let server = Server::start(&dir, ntfy.addr, false);
+    let body = eventually(|| {
+        let (_, body) = server.alerts(&[("authorization", "Bearer reader")]);
+        (body["monitors"][0]["alerts"][0]["notification_failed"] == true).then_some(body)
+    });
+    assert_eq!(body["monitors"][0]["alerts"][0]["state"], "firing");
+    drop(server);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM notifications WHERE failed = 1"),
+        1
+    );
+}
