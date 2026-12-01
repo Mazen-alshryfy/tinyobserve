@@ -158,7 +158,7 @@ impl Condition {
 }
 
 /// An ntfy topic that receives notifications.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connector {
     /// Unique name that monitors refer to.
@@ -170,6 +170,23 @@ pub struct Connector {
     /// Name of the environment variable that holds an access token, if one is needed.
     #[serde(default)]
     pub token_env: Option<String>,
+}
+
+impl std::fmt::Debug for Connector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            name,
+            server,
+            topic,
+            token_env,
+        } = self;
+        f.debug_struct("Connector")
+            .field("name", name)
+            .field("server", server)
+            .field("topic", topic)
+            .field("token_env", &token_env.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// A config setting that failed validation, naming the setting and the problem.
@@ -620,5 +637,44 @@ threshold = 1.5
             }
         );
         assert_eq!(metric.steps().unwrap(), 34);
+    }
+
+    fn connector(token_env: Option<&str>) -> Connector {
+        Connector {
+            name: "phone".into(),
+            server: "https://ntfy.example".into(),
+            topic: "alerts".into(),
+            token_env: token_env.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn connector_debug_hides_token_env() {
+        let connector = connector(Some("NTFY_SECRET_ENV_91"));
+        for shown in [format!("{connector:?}"), format!("{connector:#?}")] {
+            assert!(!shown.contains("NTFY_SECRET_ENV_91"));
+            assert!(shown.contains("[redacted]"));
+            assert!(shown.contains("phone"));
+            assert!(shown.contains("https://ntfy.example"));
+            assert!(shown.contains("alerts"));
+        }
+    }
+
+    #[test]
+    fn connector_debug_keeps_a_missing_token_env_visible() {
+        let connector = connector(None);
+        for shown in [format!("{connector:?}"), format!("{connector:#?}")] {
+            assert!(shown.contains("None"));
+            assert!(!shown.contains("[redacted]"));
+        }
+    }
+
+    #[test]
+    fn config_debug_hides_connector_token_env() {
+        let config = full();
+        for shown in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!shown.contains("NTFY_TOKEN"));
+            assert!(shown.contains("[redacted]"));
+        }
     }
 }
