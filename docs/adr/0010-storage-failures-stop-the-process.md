@@ -13,7 +13,7 @@ Consequences:
 - Delivery is at least once. If the process exits after a commit but before the 200 reaches the collector, the retry stores the Batch again.
 - A Batch that spans several UTC days commits one day file at a time. A failure after the first commit makes a retry store the earlier days twice.
 - A writer that hangs without dying is not detected.
-- After startup, errors on `alerting.sqlite` are logged and retried at the next interval, and do not stop the process. Failing to open it at startup does.
+- After startup, errors on `alerting.sqlite` do not stop the process. The evaluator and the Notification outbox log them and retry at the next interval. A failed read for `/api/alerts` is logged and answered with a 500. Failing to open the file at startup stops the process.
 
 ## Considered Options
 
