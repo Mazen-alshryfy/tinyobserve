@@ -448,17 +448,40 @@ jobs:
           docker compose --project-directory compose logs || true
 
   publish:
-    needs: [build, package, smoke-deb]
+    needs: [build, package, smoke-deb, image]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      packages: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: tinyobserve-*
           path: dist
           merge-multiple: true
+      # Runs before the release so a failed push leaves no release behind.
+      - name: Publish the image
+        run: |
+          install -D -m0755 dist/tinyobserve-x86_64-unknown-linux-musl prebuilt/amd64/tinyobserve
+          install -D -m0755 dist/tinyobserve-aarch64-unknown-linux-musl prebuilt/arm64/tinyobserve
+          IMAGE="ghcr.io/${REPO,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker buildx create --name multi --driver docker-container --use
+          docker buildx build --platform linux/amd64,linux/arm64 --build-arg BINARY=prebuilt \
+            --tag "$IMAGE:${TAG#v}" --tag "$IMAGE:latest" --push .
+          manifest="$(docker buildx imagetools inspect "$IMAGE:${TAG#v}")"
+          echo "$manifest"
+          echo "$manifest" | grep -F linux/amd64
+          echo "$manifest" | grep -F linux/arm64
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
       - name: Checksums
         run: cd dist && sha256sum tinyobserve* > SHA256SUMS
       - name: Create the release
