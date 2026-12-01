@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     connector TEXT NOT NULL,
     monitor TEXT NOT NULL,
+    group_labels TEXT NOT NULL,
     labels TEXT NOT NULL,
     to_state TEXT NOT NULL,
     created INTEGER NOT NULL,
@@ -64,20 +65,28 @@ impl SqliteAlertStore {
     }
 }
 
-type Row = (String, String, String, i64);
+type Row = (String, String, String, i64, bool);
 
 impl AlertStore for SqliteAlertStore {
     async fn alerts(&self) -> Result<Vec<Alert>, Error> {
         self.run(|conn| {
             let mut statement = conn
-                .prepare("SELECT monitor, group_labels, state, since FROM alerts")
+                .prepare(
+                    "SELECT monitor, group_labels, state, since, EXISTS ( \
+                         SELECT 1 FROM notifications n \
+                         WHERE n.monitor = a.monitor AND n.group_labels = a.group_labels \
+                         AND n.created = a.since AND n.failed = 1) \
+                     FROM alerts a",
+                )
                 .map_err(store)?;
             let rows = statement
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
                 .map_err(store)?;
             let mut alerts = Vec::new();
             for row in rows {
-                let (monitor, group, state, since): Row = row.map_err(store)?;
+                let (monitor, group, state, since, failed): Row = row.map_err(store)?;
                 let state = State::parse(&state)
                     .ok_or_else(|| Error::Store(format!("unknown alert state {state:?}")))?;
                 alerts.push(Alert {
@@ -85,6 +94,7 @@ impl AlertStore for SqliteAlertStore {
                     group,
                     state,
                     since_unix_nano: since as u64,
+                    notification_failed: failed,
                 });
             }
             Ok(alerts)
@@ -127,9 +137,16 @@ impl AlertStore for SqliteAlertStore {
                     for connector in &c.connectors {
                         tx.execute(
                             "INSERT INTO notifications \
-                             (connector, monitor, labels, to_state, created, next_at) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                            params![connector, c.monitor, c.labels, c.to.as_str(), at],
+                             (connector, monitor, group_labels, labels, to_state, created, next_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                            params![
+                                connector,
+                                c.monitor,
+                                c.group,
+                                c.labels,
+                                c.to.as_str(),
+                                at
+                            ],
                         )
                         .map_err(store)?;
                     }
@@ -339,6 +356,7 @@ mod tests {
                 group: "a".into(),
                 state: State::Ok,
                 since_unix_nano: 9,
+                notification_failed: false,
             }]
         );
     }
@@ -463,6 +481,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(failed, 1);
+    }
+
+    fn failed_flags(store: &SqliteAlertStore) -> Vec<(String, bool)> {
+        let mut flags: Vec<_> = block_on(store.alerts())
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.group, a.notification_failed))
+            .collect();
+        flags.sort();
+        flags
+    }
+
+    #[test]
+    fn an_alert_is_flagged_only_when_its_latest_notification_failed() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let fire =
+            |group: &str, at| with_connectors(change(group, None, State::Firing, at), &["a"]);
+        block_on(store.record(vec![fire("a", 5), fire("b", 6), fire("c", 7)])).unwrap();
+        assert_eq!(
+            failed_flags(&store),
+            [
+                ("a".into(), false),
+                ("b".into(), false),
+                ("c".into(), false)
+            ]
+        );
+
+        let ids: Vec<i64> = pending(&store, 10).iter().map(|n| n.id).collect();
+        block_on(store.failed(ids[0], 50)).unwrap();
+        block_on(store.delivered(ids[1])).unwrap();
+        assert_eq!(
+            failed_flags(&store),
+            [("a".into(), true), ("b".into(), false), ("c".into(), false)]
+        );
+
+        let back = with_connectors(change("a", Some(State::Firing), State::Ok, 60), &["a"]);
+        block_on(store.record(vec![back])).unwrap();
+        assert_eq!(
+            failed_flags(&store),
+            [
+                ("a".into(), false),
+                ("b".into(), false),
+                ("c".into(), false)
+            ]
+        );
     }
 
     #[test]

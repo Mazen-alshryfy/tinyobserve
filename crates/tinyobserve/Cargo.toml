@@ -28,6 +28,7 @@ fault-injection = ["tinyobserve-telemetry-sqlite/fault-injection"]
 [dependencies]
 anyhow = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 tinyobserve-alerting = { workspace = true }
 tinyobserve-alerting-ntfy = { workspace = true }
 tinyobserve-alerting-sqlite = { workspace = true }
@@ -43,4 +44,3 @@ toml = { workspace = true, features = ["parse", "serde", "std"] }
 flate2 = { workspace = true }
 prost = { workspace = true }
 rusqlite = { workspace = true }
-serde_json = { workspace = true }

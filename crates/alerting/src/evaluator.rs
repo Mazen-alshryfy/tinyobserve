@@ -535,6 +535,7 @@ mod tests {
             group: key("a"),
             state: State::Firing,
             since_unix_nano: 1,
+            notification_failed: false,
         });
         let (mut ev, metrics, alerts) = start(alerts);
         let cfg = config(vec![monitor(1)]);
@@ -680,6 +681,7 @@ mod tests {
             group: key("a"),
             state: State::Firing,
             since_unix_nano: 1,
+            notification_failed: false,
         });
         let (mut ev, metrics, alerts) = start(stored);
         *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
