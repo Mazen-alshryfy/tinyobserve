@@ -530,7 +530,7 @@ A Monitor is evaluated every `interval_secs`. Each evaluation reads one Step: th
 - A group whose value matches the condition counts one evaluation. `for` counts distinct Steps, so several evaluations inside the same Step count once.
 - An Alert goes from `ok` to `firing` after `for` matching Steps in a row. It goes back to `ok` at the first Step that does not match.
 - A group has no data when the query succeeds and the group is missing from the Step or has no value in it. With `no_data = true`, one such Step moves the Alert to `no_data`, and `for` does not apply. When data comes back, the Alert goes to `ok`, or to `firing` if `for` is met. With `no_data = false`, the Alert keeps its state and is never forgotten.
-- Only Steps that start after the first evaluation of the running process are judged for no data, so a restart or a new Monitor is not judged on a Step that began before it. A Monitor without `query.by` whose metric never reports goes to `no_data` at its first judged Step.
+- Only Steps that start after the Monitor was first tracked are judged for no data (the first evaluation after a start, a reload that adds the Monitor, or an edit of its query), so a restart or a new Monitor is not judged on a Step that began before it. A Monitor without `query.by` whose metric never reports goes to `no_data` at its first judged Step.
 - A grouped Alert that stays in `no_data` for 7 days is forgotten without notice, and its change history is kept. If the group returns, it is a new Alert. An Alert of a Monitor without `query.by` is never forgotten.
 - A failed query never means no data.
 - Points that arrive late can cause a false `no_data` followed by a recovery. Keep `step_secs` above the interval at which your sources export.
