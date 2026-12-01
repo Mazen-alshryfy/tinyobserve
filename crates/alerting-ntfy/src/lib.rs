@@ -161,7 +161,7 @@ impl Notifier for NtfyNotifier {
     async fn send(&self, connector: &Connector, notification: &Notification) -> Result<(), Error> {
         match tokio::time::timeout(self.timeout, self.exchange(connector, notification)).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(text)) => Err(Error::Send(text)),
+            Ok(Err(text)) => Err(Error::Send(text.into())),
             Err(_) => Err(Error::Send("timed out".into())),
         }
     }
@@ -385,7 +385,7 @@ mod tests {
         let c = connector(&format!("https://{addr}"), "alerts", None);
         let notifier = NtfyNotifier::new(env).with_timeout(Duration::from_secs(5));
         let error = block_on(notifier.send(&c, &notification(State::Firing))).unwrap_err();
-        assert!(matches!(&error, Error::Send(t) if t.contains("UnknownIssuer")));
+        assert!(matches!(&error, Error::Send(_)) && error.to_string().contains("UnknownIssuer"));
         assert!(!error.to_string().contains("timed out"));
         assert!(thread.join().unwrap().is_empty());
     }
@@ -397,7 +397,9 @@ mod tests {
         let c = connector(&format!("https://{addr}"), "alerts", None);
         let error = block_on(trusting(&cert).send(&c, &notification(State::Firing))).unwrap_err();
         thread.join().unwrap();
-        assert!(matches!(&error, Error::Send(t) if t.contains("not valid for name")));
+        assert!(
+            matches!(&error, Error::Send(_)) && error.to_string().contains("not valid for name")
+        );
     }
 
     #[test]

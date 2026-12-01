@@ -39,7 +39,7 @@ CREATE INDEX IF NOT EXISTS notifications_failed_id ON notifications (failed, id)
 pub struct SqliteAlertStore(Arc<Mutex<Connection>>);
 
 fn store(error: impl Display) -> Error {
-    Error::Store(error.to_string())
+    Error::Store(error.to_string().into())
 }
 
 impl SqliteAlertStore {
@@ -88,7 +88,7 @@ impl AlertStore for SqliteAlertStore {
             for row in rows {
                 let (monitor, group, state, since, failed): Row = row.map_err(store)?;
                 let state = State::parse(&state)
-                    .ok_or_else(|| Error::Store(format!("unknown alert state {state:?}")))?;
+                    .ok_or_else(|| Error::Store(format!("unknown alert state {state:?}").into()))?;
                 alerts.push(Alert {
                     monitor,
                     group,
@@ -210,8 +210,9 @@ impl Outbox for SqliteAlertStore {
             let mut pending = Vec::new();
             for row in rows {
                 let (id, connector, monitor, labels, to, created, next) = row.map_err(store)?;
-                let to = State::parse(&to)
-                    .ok_or_else(|| Error::Store(format!("unknown notification state {to:?}")))?;
+                let to = State::parse(&to).ok_or_else(|| {
+                    Error::Store(format!("unknown notification state {to:?}").into())
+                })?;
                 pending.push(Notification {
                     id,
                     connector,
