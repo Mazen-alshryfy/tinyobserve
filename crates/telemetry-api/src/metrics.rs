@@ -3,7 +3,7 @@ use serde_json::{Map, Number, Value};
 
 use tinyobserve_telemetry::{Aggregation, MetricNames, MetricQuery, MetricResult};
 
-use crate::{any_json, attribute, nanos};
+use crate::{BadRequest, any_json, attribute, nanos};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,8 +26,8 @@ struct NamesRequest {
     end_unix_nano: Value,
 }
 
-pub(crate) fn parse_metrics_request(body: &[u8]) -> Result<MetricQuery, String> {
-    let request: MetricsRequest = serde_json::from_slice(body).map_err(|err| err.to_string())?;
+pub(crate) fn parse_metrics_request(body: &[u8]) -> Result<MetricQuery, BadRequest> {
+    let request: MetricsRequest = serde_json::from_slice(body)?;
     let attributes = request
         .attributes
         .into_iter()
@@ -44,8 +44,8 @@ pub(crate) fn parse_metrics_request(body: &[u8]) -> Result<MetricQuery, String> 
     })
 }
 
-pub(crate) fn parse_names_request(body: &[u8]) -> Result<(u64, u64), String> {
-    let request: NamesRequest = serde_json::from_slice(body).map_err(|err| err.to_string())?;
+pub(crate) fn parse_names_request(body: &[u8]) -> Result<(u64, u64), BadRequest> {
+    let request: NamesRequest = serde_json::from_slice(body)?;
     Ok((
         nanos(&request.start_unix_nano, "start_unix_nano")?,
         nanos(&request.end_unix_nano, "end_unix_nano")?,
@@ -101,7 +101,7 @@ mod tests {
 
     const RANGE: &str = r#""name":"m","start_unix_nano":1,"end_unix_nano":2,"step_nanos":1"#;
 
-    fn parse(extra: &str) -> Result<MetricQuery, String> {
+    fn parse(extra: &str) -> Result<MetricQuery, BadRequest> {
         parse_metrics_request(format!("{{{RANGE},{extra}}}").as_bytes())
     }
 
@@ -178,7 +178,7 @@ mod tests {
                 r#"{{"name":"m","start_unix_nano":1,"end_unix_nano":2,"step_nanos":{step},"aggregation":"sum"}}"#
             );
             let err = parse_metrics_request(body.as_bytes()).unwrap_err();
-            assert!(err.contains("step_nanos"), "{step}: {err}");
+            assert!(err.to_string().contains("step_nanos"), "{step}: {err}");
         }
     }
 

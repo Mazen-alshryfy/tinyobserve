@@ -1,4 +1,3 @@
-use std::fmt::Display;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -38,8 +37,8 @@ CREATE INDEX IF NOT EXISTS notifications_failed_id ON notifications (failed, id)
 #[derive(Clone)]
 pub struct SqliteAlertStore(Arc<Mutex<Connection>>);
 
-fn store(error: impl Display) -> Error {
-    Error::Store(error.to_string())
+fn store(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+    Error::Store(error.into())
 }
 
 impl SqliteAlertStore {
@@ -88,7 +87,7 @@ impl AlertStore for SqliteAlertStore {
             for row in rows {
                 let (monitor, group, state, since, failed): Row = row.map_err(store)?;
                 let state = State::parse(&state)
-                    .ok_or_else(|| Error::Store(format!("unknown alert state {state:?}")))?;
+                    .ok_or_else(|| Error::Store(format!("unknown alert state {state:?}").into()))?;
                 alerts.push(Alert {
                     monitor,
                     group,
@@ -210,8 +209,9 @@ impl Outbox for SqliteAlertStore {
             let mut pending = Vec::new();
             for row in rows {
                 let (id, connector, monitor, labels, to, created, next) = row.map_err(store)?;
-                let to = State::parse(&to)
-                    .ok_or_else(|| Error::Store(format!("unknown notification state {to:?}")))?;
+                let to = State::parse(&to).ok_or_else(|| {
+                    Error::Store(format!("unknown notification state {to:?}").into())
+                })?;
                 pending.push(Notification {
                     id,
                     connector,
@@ -326,6 +326,36 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    fn assert_sqlite_source(error: Error) {
+        assert!(matches!(error, Error::Store(_)));
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(source.downcast_ref::<rusqlite::Error>().is_some());
+    }
+
+    #[test]
+    fn a_store_failure_keeps_the_sqlite_error() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE alerts")
+            .unwrap();
+        assert_sqlite_source(block_on(store.alerts()).unwrap_err());
+    }
+
+    #[test]
+    fn an_outbox_failure_keeps_the_sqlite_error() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE notifications")
+            .unwrap();
+        assert_sqlite_source(block_on(store.pending(10)).unwrap_err());
     }
 
     #[test]

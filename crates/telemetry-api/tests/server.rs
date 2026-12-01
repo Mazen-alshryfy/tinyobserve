@@ -607,6 +607,20 @@ fn malformed_requests_get_400() {
         assert_eq!(response.status, 400, "{body}");
         assert!(!response.error().is_empty());
     }
+    for (body, message) in [
+        (
+            r#"{"start_unix_nano":"abc","end_unix_nano":1000}"#,
+            "start_unix_nano must be an integer or a decimal string",
+        ),
+        (
+            r#"{"start_unix_nano":1,"end_unix_nano":1000,"cursor":"x"}"#,
+            "cursor is malformed",
+        ),
+    ] {
+        let response = search(addr, body);
+        assert_eq!(response.status, 400, "{body}");
+        assert_eq!(response.error(), message);
+    }
 }
 
 #[test]

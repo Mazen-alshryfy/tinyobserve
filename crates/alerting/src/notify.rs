@@ -99,7 +99,9 @@ pub async fn dispatch(
         }
         let sent = match config.connectors.iter().find(|c| c.name == row.connector) {
             Some(connector) => notifier.send(connector, &row).await,
-            None => Err(Error::Send(format!("unknown connector {}", row.connector))),
+            None => Err(Error::Send(
+                format!("unknown connector {}", row.connector).into(),
+            )),
         };
         match sent {
             Ok(()) => {

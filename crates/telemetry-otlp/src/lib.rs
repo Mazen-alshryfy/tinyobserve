@@ -390,7 +390,11 @@ pub enum DecodeError {
     #[error("payload too large")]
     TooLarge,
     #[error("malformed payload: {0}")]
-    Malformed(String),
+    Inflate(#[from] std::io::Error),
+    #[error("malformed payload: {0}")]
+    Protobuf(#[from] prost::DecodeError),
+    #[error("malformed payload: {0}")]
+    Malformed(&'static str),
 }
 
 pub fn decode(body: &[u8], gzip: bool) -> Result<ExportLogsServiceRequest, DecodeError> {
@@ -416,8 +420,7 @@ fn decode_with<T: Message + Default>(
         let mut buf = Vec::new();
         GzDecoder::new(body)
             .take(MAX_DECODED_BYTES as u64 + 1)
-            .read_to_end(&mut buf)
-            .map_err(|err| DecodeError::Malformed(err.to_string()))?;
+            .read_to_end(&mut buf)?;
         inflated = buf;
         &inflated[..]
     } else {
@@ -427,7 +430,7 @@ fn decode_with<T: Message + Default>(
         return Err(DecodeError::TooLarge);
     }
     count_items(raw, root, 0, &mut Counts::new(max_records))?;
-    T::decode(raw).map_err(|err| DecodeError::Malformed(err.to_string()))
+    Ok(T::decode(raw)?)
 }
 
 #[derive(Clone, Copy)]
@@ -493,7 +496,7 @@ fn child(parent: Kind, field: u64) -> Option<Kind> {
 }
 
 fn varint(buf: &mut &[u8]) -> Result<u64, DecodeError> {
-    prost::encoding::decode_varint(buf).map_err(|err| DecodeError::Malformed(err.to_string()))
+    Ok(prost::encoding::decode_varint(buf)?)
 }
 
 struct Counts {
@@ -519,7 +522,7 @@ fn count_items(
     depth: usize,
     counts: &mut Counts,
 ) -> Result<(), DecodeError> {
-    let malformed = |reason: &str| DecodeError::Malformed(reason.to_owned());
+    let malformed = |reason: &'static str| DecodeError::Malformed(reason);
     if depth > MAX_DEPTH {
         return Err(malformed("nesting too deep"));
     }
@@ -963,13 +966,19 @@ mod tests {
     #[test]
     fn garbage_is_malformed() {
         let err = decode(&[0xFF, 0xFF, 0xFF], false).unwrap_err();
-        assert!(matches!(err, DecodeError::Malformed(_)));
+        assert!(matches!(err, DecodeError::Protobuf(_)));
+        assert!(err.to_string().starts_with("malformed payload: "));
+        let source = std::error::Error::source(&err).unwrap();
+        assert!(source.is::<prost::DecodeError>());
     }
 
     #[test]
     fn invalid_gzip_is_malformed() {
         let err = decode(b"not gzip", true).unwrap_err();
-        assert!(matches!(err, DecodeError::Malformed(_)));
+        assert!(matches!(err, DecodeError::Inflate(_)));
+        assert!(err.to_string().starts_with("malformed payload: "));
+        let source = std::error::Error::source(&err).unwrap();
+        assert!(source.is::<std::io::Error>());
     }
 
     #[test]
@@ -1053,6 +1062,7 @@ mod tests {
     fn truncated_input_is_malformed() {
         let err = decode(&[0x0A, 0x05, 0x01], false).unwrap_err();
         assert!(matches!(err, DecodeError::Malformed(_)));
+        assert!(err.to_string().starts_with("malformed payload: "));
     }
 
     fn log(time: u64, observed: u64) -> LogRecord {

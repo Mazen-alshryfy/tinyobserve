@@ -527,7 +527,7 @@ fn garbage_body_is_bad_request() {
     assert_eq!(response.status, 400);
     let status = response.status_message();
     assert_eq!(status.code, 3);
-    assert!(!status.message.is_empty());
+    assert!(status.message.starts_with("malformed payload: "));
     server.expect_ok();
 }
 

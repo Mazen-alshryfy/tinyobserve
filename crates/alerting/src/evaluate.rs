@@ -96,9 +96,9 @@ pub enum Error {
     #[error("query failed: {0}")]
     Query(#[from] QueryError),
     #[error("alert store failed: {0}")]
-    Store(String),
+    Store(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("notification failed: {0}")]
-    Send(String),
+    Send(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 pub trait AlertStore: Send + Sync {

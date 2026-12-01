@@ -158,7 +158,7 @@ pub enum Error {
     #[error("storage is not available")]
     StorageUnavailable,
     #[error("write failed: {0}")]
-    WriteFailed(String),
+    WriteFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("disk is above its cap")]
     DiskFull,
 }
