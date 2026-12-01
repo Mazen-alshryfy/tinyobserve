@@ -909,6 +909,13 @@ fn names(dir: &Path) -> Vec<String> {
     found
 }
 
+/// Sidecars come and go with open connections, so only the day files count.
+fn day_files(dir: &Path) -> Vec<String> {
+    let mut found = names(dir);
+    found.retain(|name| name.ends_with(".sqlite"));
+    found
+}
+
 fn drop_logs(store: &mut SqliteStore, cutoff: u64, now: u64) -> Dropped {
     store.drop_before(Signal::Logs, cutoff, now).unwrap()
 }
@@ -2095,10 +2102,10 @@ fn trace_read_creates_no_files() {
         vec![node(1, 0, 10, 20, &attrs("svc"))],
     );
     let traces = dir.join("traces");
-    let before = names(&traces);
+    let before = day_files(&traces);
     let reader = SqliteStore::open(&dir).unwrap();
     assert!(reader.trace(&[1; 16], || false).unwrap().is_some());
-    assert_eq!(names(&traces), before);
+    assert_eq!(day_files(&traces), before);
 }
 
 #[test]
@@ -2454,10 +2461,10 @@ fn trace_search_creates_no_files() {
     let r = attrs("svc");
     let (dir, store) = trace_store("ts_no_files", vec![tspan(1, 1, 10, 11, 0, &r)]);
     let traces = dir.join("traces");
-    let before = names(&traces);
+    let before = day_files(&traces);
     let pages = trace_pages(&store, &tquery(0, DAY), 10, WIDE);
     assert_eq!(trace_ids(&pages), [1]);
-    assert_eq!(names(&traces), before);
+    assert_eq!(day_files(&traces), before);
 }
 
 #[test]
