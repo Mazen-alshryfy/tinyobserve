@@ -10,3 +10,6 @@ repository.workspace = true
 serde = { workspace = true, features = ["derive"] }
 subtle = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

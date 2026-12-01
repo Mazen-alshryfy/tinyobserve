@@ -15,3 +15,6 @@ tinyobserve-telemetry = { workspace = true }
 
 [dev-dependencies]
 toml = { workspace = true, features = ["parse", "serde", "std"] }
+
+[lints]
+workspace = true

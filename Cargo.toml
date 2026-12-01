@@ -37,6 +37,42 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 toml = { version = "1.2", default-features = false }
 webpki-roots = "1"
 
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+enum_glob_use = "allow"
+format_collect = "allow"
+match_same_arms = "allow"
+missing_errors_doc = "allow"
+needless_pass_by_value = "allow"
+single_match_else = "allow"
+too_many_lines = "allow"
+unnecessary_wraps = "allow"
+unreadable_literal = "allow"
+# Temporary: removed as the following commits fix each lint.
+must_use_candidate = "allow"
+ignored_unit_patterns = "allow"
+duration_suboptimal_units = "allow"
+doc_markdown = "allow"
+semicolon_if_nothing_returned = "allow"
+unnested_or_patterns = "allow"
+stable_sort_primitive = "allow"
+redundant_closure_for_method_calls = "allow"
+manual_assert = "allow"
+format_push_string = "allow"
+items_after_statements = "allow"
+unused_self = "allow"
+trivially_copy_pass_by_ref = "allow"
+option_option = "allow"
+float_cmp = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+
+
 [profile.release]
 lto = true
 codegen-units = 1

@@ -44,3 +44,6 @@ toml = { workspace = true, features = ["parse", "serde", "std"] }
 flate2 = { workspace = true }
 prost = { workspace = true }
 rusqlite = { workspace = true }
+
+[lints]
+workspace = true

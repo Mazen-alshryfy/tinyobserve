@@ -679,6 +679,7 @@ fn parse_fake_usage(text: &str) -> Result<telemetry::DiskUsage, telemetry::Error
 }
 
 #[allow(clippy::useless_conversion)] // statvfs field widths differ between platforms
+#[allow(unsafe_code)] // libc::statvfs has no safe wrapper
 fn statvfs_usage(path: &Path) -> Result<telemetry::DiskUsage, telemetry::Error> {
     use std::os::unix::ffi::OsStrExt;
 

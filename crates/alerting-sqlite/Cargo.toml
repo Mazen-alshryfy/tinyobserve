@@ -10,3 +10,6 @@ repository.workspace = true
 rusqlite = { workspace = true }
 tinyobserve-alerting = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true
