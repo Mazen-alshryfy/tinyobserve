@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
-use tinyobserve_alerting::Evaluator;
+use tinyobserve_alerting::{Dispatched, Evaluator, dispatch};
+use tinyobserve_alerting_ntfy::NtfyNotifier;
 use tinyobserve_alerting_sqlite::SqliteAlertStore;
 use tinyobserve_telemetry::{DiskCap, DiskSpace, Ingest, PartitionStore, Retention, Search};
 use tinyobserve_telemetry_sqlite::SqliteLogStore;
@@ -100,7 +101,7 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
         )
     })?;
     let mut evaluator = runtime
-        .block_on(Evaluator::start(store.clone(), alert_store))
+        .block_on(Evaluator::start(store.clone(), alert_store.clone()))
         .map_err(|err| anyhow::anyhow!("cannot start the alert evaluator: {err}"))?;
     let alert_config = live_alerting.clone();
     runtime.spawn(async move {
@@ -121,6 +122,20 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             }
             for (name, err) in ticked.failures {
                 eprintln!("monitor {name} evaluation failed: {err}");
+            }
+        }
+    });
+    let notify_config = live_alerting.clone();
+    runtime.spawn(async move {
+        let notifier = NtfyNotifier::new(|key| std::env::var(key).ok());
+        let mut ticks = tokio::time::interval(EVALUATION_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let config = Arc::clone(&notify_config.borrow());
+            match dispatch(&alert_store, &notifier, &config, now_nanos()).await {
+                Ok(dispatched) => dispatched.iter().for_each(log_dispatched),
+                Err(err) => eprintln!("notification dispatch failed: {err}"),
             }
         }
     });
@@ -158,6 +173,25 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
         }
     })?;
     Ok(())
+}
+
+fn log_dispatched(dispatched: &Dispatched) {
+    match dispatched {
+        Dispatched::Delivered(n) => eprintln!(
+            "notification {} to {} delivered: {}",
+            n.id,
+            n.connector,
+            n.title()
+        ),
+        Dispatched::Retrying(n, err) => eprintln!(
+            "notification {} to {} failed, retrying: {err}",
+            n.id, n.connector
+        ),
+        Dispatched::Failed(n, err) => eprintln!(
+            "notification {} to {} failed for 24 hours, giving up: {err}",
+            n.id, n.connector
+        ),
+    }
 }
 
 fn counts(alerting: &tinyobserve_alerting::Config) -> String {

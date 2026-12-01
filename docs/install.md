@@ -473,7 +473,7 @@ Then run `sudo systemctl restart tinyobserve`.
 
 ### Monitors and Connectors
 
-The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts, but it sends no notification yet. A config without `[alerting]` is valid.
+The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid.
 
 ```toml
 [[alerting.connectors]]
@@ -535,6 +535,23 @@ A Monitor is evaluated every `interval_secs`. Each evaluation reads one Step: th
 - Evaluations queue behind searches, and a metric query that runs longer than 10 seconds is stopped.
 
 Each state change is logged. The line is `alert {monitor} {group} {from} -> {to}`, for example `alert hot {"host":{"s":"a"}} ok -> firing`. The group is an encoded form of the label values and is stable but not meant for display. A failed evaluation logs `monitor {name} evaluation failed: {error}`.
+
+#### How Notifications are sent
+
+Each Alert change writes one Notification per Connector of the Monitor. The Notifications go in `alerting.sqlite`, in the same transaction as the Alert change, so a crash never loses one. A Monitor with no `connectors` sends nothing.
+
+- A Notification is sent as an HTTP POST to the Connector `server` and `topic`. A firing Alert has `Priority: high` and a title such as `hot firing: host=a`. A recovery has the default priority and a title such as `hot recovered: host=a`.
+- A failed send is retried. The wait starts at 10 seconds, grows with the age of the Notification and stops growing at 1 hour. Notifications of one Connector are sent in order, so a Connector that is down delays its later Notifications.
+- A Notification that still fails 24 hours after it was created is dropped and logged.
+- Delivery is at least once. If tinyobserve stops after ntfy accepted a Notification and before it recorded that, the Notification is sent again after the restart.
+- `https` Connectors are not supported yet. Point the Connector at a plain `http` endpoint or at a local TLS proxy.
+
+Each outcome is logged:
+
+- `notification {id} to {connector} delivered: {title}`
+- `notification {id} to {connector} failed, retrying: {error}`
+- `notification {id} to {connector} failed for 24 hours, giving up: {error}`
+- `notification dispatch failed: {error}` when the outbox cannot be read or updated.
 
 #### Set a Connector token
 

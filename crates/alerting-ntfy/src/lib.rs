@@ -35,7 +35,8 @@ impl NtfyNotifier {
     async fn exchange(&self, connector: &Connector, n: &Notification) -> Result<(), String> {
         let server: Uri = connector.server.parse().map_err(fail)?;
         if server.scheme_str() == Some("https") {
-            return Err("https is not supported yet".into());
+            return Err("https is not supported yet, point the Connector at a plain http endpoint or a local TLS proxy"
+                .into());
         }
         let authority = server.authority().ok_or("server has no host")?;
         let port = authority.port_u16().unwrap_or(80);
