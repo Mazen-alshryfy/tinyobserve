@@ -7,19 +7,30 @@ use serde::Deserialize;
 use crate::query::has;
 use crate::{AnyValue, Histogram, KeyValue, Number, PointValue, QueryError, Temporality};
 
+/// Most steps one metric query may span; larger queries are rejected.
 pub const MAX_STEPS: u64 = 1000;
 
+/// How the points of one step are combined into a single value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Aggregation {
+    /// Sum of the points in the step.
     Sum,
+    /// Mean of the points in the step.
     Avg,
+    /// Smallest point in the step.
     Min,
+    /// Largest point in the step.
     Max,
+    /// Latest point in the step.
     Last,
+    /// Increase per second over the step, for sum metrics only.
     Rate,
+    /// 50th percentile estimated from histogram buckets, histograms only.
     P50,
+    /// 95th percentile estimated from histogram buckets, histograms only.
     P95,
+    /// 99th percentile estimated from histogram buckets, histograms only.
     P99,
 }
 
@@ -34,32 +45,46 @@ impl Aggregation {
     }
 }
 
+/// Kind of a metric series, with the settings that matter when aggregating it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricKind {
+    /// Instantaneous value.
     Gauge,
+    /// Value that accumulates over time, like a counter.
     Sum {
+        /// Whether the sum only ever increases.
         monotonic: bool,
+        /// Whether points are changes or running totals.
         temporality: Temporality,
     },
+    /// Distribution of recorded values.
     Histogram {
+        /// Whether the buckets cover a change or a running total.
         temporality: Temporality,
     },
 }
 
+/// Aggregation of one metric over a time range, in fixed steps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricQuery {
+    /// Metric name to select.
     pub name: String,
     /// Inclusive.
     pub start_unix_nano: u64,
     /// Exclusive.
     pub end_unix_nano: u64,
+    /// Width of one step in nanoseconds, at least 1.
     pub step_nanos: u64,
+    /// Filters; each pair must equal a point attribute or a resource attribute.
     pub attributes: Vec<(String, AnyValue)>,
+    /// Attribute keys that split the result into groups.
     pub by: Vec<String>,
+    /// How the points of one step are combined.
     pub aggregation: Aggregation,
 }
 
 impl MetricQuery {
+    /// Number of steps covering the range, the last one possibly shorter. Errors when `step_nanos` is 0 or the range is empty.
     pub fn steps(&self) -> Result<u64, QueryError> {
         if self.step_nanos == 0 {
             return Err(QueryError::InvalidQuery("step must be at least 1"));
@@ -85,6 +110,7 @@ impl MetricQuery {
         start..end
     }
 
+    /// Whether the attributes satisfy every filter, looking at point attributes first, then at resource attributes.
     #[must_use]
     pub fn matches(&self, resource_attributes: &[KeyValue], attributes: &[KeyValue]) -> bool {
         self.attributes
@@ -93,28 +119,39 @@ impl MetricQuery {
     }
 }
 
+/// Caps that keep one aggregation bounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetricLimits {
+    /// Most series one query may match.
     pub series: usize,
+    /// Most groups the result may have.
     pub groups: usize,
+    /// Estimated memory in bytes one query may use.
     pub bytes: usize,
 }
 
+/// Default caps for one aggregation.
 pub const DEFAULT_METRIC_LIMITS: MetricLimits = MetricLimits {
     series: 10_000,
     groups: 100,
     bytes: 16 << 20,
 };
 
+/// One result series, identified by the values of the `by` keys.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricGroup {
+    /// Value of each `by` key, `None` when the series lacks that attribute.
     pub labels: Vec<(String, Option<AnyValue>)>,
+    /// One value per step, `None` where the step has no data.
     pub values: Vec<Option<f64>>,
 }
 
+/// Aggregated metric data with one value per step for each group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricResult {
+    /// Start of each step in Unix nanoseconds.
     pub timestamps_unix_nano: Vec<u64>,
+    /// Groups with at least one value.
     pub groups: Vec<MetricGroup>,
 }
 
@@ -277,6 +314,7 @@ struct GroupState {
     histograms: Vec<Option<HistCell>>,
 }
 
+/// Streaming aggregation of the series and points of one `MetricQuery`, within `MetricLimits`.
 pub struct Aggregator {
     query: MetricQuery,
     limits: MetricLimits,
@@ -324,6 +362,7 @@ fn first_value<'a>(key: &str, lists: [&'a [KeyValue]; 2]) -> Option<&'a AnyValue
 }
 
 impl Aggregator {
+    /// Errors when the query is invalid or spans more than `MAX_STEPS` steps.
     pub fn new(query: &MetricQuery, limits: MetricLimits) -> Result<Self, QueryError> {
         let steps = query.steps()?;
         if steps > MAX_STEPS {
@@ -467,6 +506,7 @@ impl Aggregator {
             .is_some_and(|s| s.previous.is_some() || s.previous_histogram.is_some())
     }
 
+    /// Whether `series` accepted this series id.
     #[must_use]
     pub fn tracks(&self, id: u64) -> bool {
         self.series.contains_key(&id)
@@ -494,6 +534,7 @@ impl Aggregator {
         ids
     }
 
+    /// Feeds one point of a series accepted by `series`. Out-of-order, non-finite, flagged or out-of-range points are skipped; points before the range only seed baselines.
     pub fn point(
         &mut self,
         id: u64,
@@ -698,6 +739,7 @@ impl Aggregator {
         Ok(())
     }
 
+    /// Ends the aggregation: one value per step for each group, dropping groups with no value.
     #[must_use]
     pub fn finish(mut self) -> MetricResult {
         for state in self.series.values() {
