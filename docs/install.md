@@ -140,6 +140,8 @@ The output is `active`. Reboot the VM once and run `systemctl is-active tinyobse
 
 tinyobserve also exits with status 1 when its storage writer stops (after a crash or after 6 failed writes in a row) or when its storage reader stops. The same policy restarts it after 5 seconds. The log shows `storage writer stopped` or `storage reader stopped`.
 
+A Batch gets 200 only after its data is committed. When a write fails or the writer queue is full, the collector gets 503 with `Retry-After: 1` and retries.
+
 ## 4. Configure the collector
 
 Create the queue directory and make it writable by the collector user. The user name depends on how you installed the collector. `otelcol-contrib` is the name used by the distribution packages.
