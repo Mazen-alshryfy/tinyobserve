@@ -291,7 +291,8 @@ fn alert_states_are_listed_for_a_read_token_or_cookie() {
         assert_eq!(body["monitors"][0]["name"], "hot");
         let alert = &body["monitors"][0]["alerts"][0];
         assert_eq!(alert["state"], "firing");
-        assert!(alert["since_unix_nano"].as_u64().unwrap() > 0);
+        let since: u64 = alert["since_unix_nano"].as_str().unwrap().parse().unwrap();
+        assert!(since > 0);
         assert_eq!(alert["notification_failed"], false);
     }
 }

@@ -35,8 +35,14 @@ pub struct Alert {
     pub monitor: String,
     pub group: String,
     pub state: State,
+    #[serde(serialize_with = "decimal")]
     pub since_unix_nano: u64,
     pub notification_failed: bool,
+}
+
+// Epoch nanoseconds exceed JS safe integers, so the API sends them as decimal strings.
+fn decimal<S: serde::Serializer>(nanos: &u64, out: S) -> Result<S::Ok, S::Error> {
+    out.collect_str(nanos)
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -186,7 +192,7 @@ threshold = 1.5
             serde_json::json!({"monitors": [{"name": "cpu", "alerts": [{
                 "group": "host=a",
                 "state": "firing",
-                "since_unix_nano": 7,
+                "since_unix_nano": "7",
                 "notification_failed": true,
             }]}]})
         );

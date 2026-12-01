@@ -199,6 +199,14 @@ impl Alerts for FakeAlerts {
     }
 }
 
+struct PendingAlerts;
+
+impl Alerts for PendingAlerts {
+    fn list(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
+        std::future::pending()
+    }
+}
+
 const NO_ALERTS: &[u8] = br#"{"monitors":[]}"#;
 
 fn start(read_timeout_secs: u64, search_timeout_secs: u64) -> SocketAddr {
@@ -214,7 +222,7 @@ fn start_with(
     read_timeout_secs: u64,
     search_timeout_secs: u64,
     assets: Option<Assets>,
-    alerts: FakeAlerts,
+    alerts: impl Alerts,
 ) -> SocketAddr {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -1202,4 +1210,13 @@ fn alerts_failure_is_500() {
     let response = post_to(ALERTS, addr, &[AUTH, JSON], "");
     assert_eq!(response.status, 500);
     assert_eq!(response.error(), "alerts failed");
+}
+
+#[test]
+fn alerts_that_never_answer_time_out() {
+    let addr = start_with(LONG_TIMEOUT_SECS, 1, None, PendingAlerts);
+    let response = post_to(ALERTS, addr, &[AUTH, JSON], "");
+    assert_eq!(response.status, 503);
+    assert_eq!(response.error(), "alerts timed out");
+    assert_eq!(response.header("retry-after"), Some("1"));
 }

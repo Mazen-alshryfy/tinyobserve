@@ -555,7 +555,7 @@ curl -s -X POST http://127.0.0.1:8080/api/alerts \
         {
           "group": "{\"host\":{\"s\":\"a\"}}",
           "state": "firing",
-          "since_unix_nano": 1760000000000000000,
+          "since_unix_nano": "1760000000000000000",
           "notification_failed": false
         }
       ]
@@ -567,7 +567,7 @@ curl -s -X POST http://127.0.0.1:8080/api/alerts \
 
 Monitors appear in config order, and the Alerts of a Monitor are sorted by `group`. A Monitor that has no Alert yet has an empty list. The Alerts of a Monitor that is no longer in the config are hidden. After a reload the list follows the new config at once, and the evaluator catches up at its next tick.
 
-`since_unix_nano` is the time of the last state change, or the time the Alert was created when it started as `ok`. `notification_failed` is always `false` until notifications are sent. The ingest token and a missing token both get a 401 response.
+`since_unix_nano` is a decimal string, like the timestamps of the other endpoints. It is the time of the last state change, or the time the Alert was created when it started as `ok`. `notification_failed` is always `false` until notifications are sent. The ingest token and a missing token both get a 401 response.
 
 #### Set a Connector token
 
