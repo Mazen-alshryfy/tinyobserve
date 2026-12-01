@@ -502,22 +502,22 @@ state = "user"
 
 A Connector has these keys:
 
-- `name`: unique name that Monitors refer to.
-- `server`: must start with `http://` or `https://`.
-- `topic`: must not be empty.
+- `name`: required. Unique name that Monitors refer to.
+- `server`: required. Must start with `http://` or `https://`.
+- `topic`: required. Must not be empty.
 - `token_env`: optional. The name of an environment variable that holds the token. The token itself never goes in the file, and a `token` key is refused.
 
 A Monitor has these keys:
 
-- `name`: unique name.
-- `interval_secs`: how often to evaluate, at least 1.
+- `name`: required. Unique name.
+- `interval_secs`: required. How often to evaluate, at least 1.
 - `for`: how many consecutive evaluations must match before it fires. At least 1, 1 by default.
 - `no_data`: `true` by default. When `true`, a group with no data in a Step goes to `no_data` and sends a Notification. Set it to `false` to keep the previous state instead.
 - `connectors`: names of Connectors to notify. The list may be empty, and it is empty by default.
-- `condition`: a `comparison` (`>`, `>=`, `<` or `<=`) and a finite number `threshold`.
-- `query.metric`: the metric name.
-- `query.aggregation`: `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`.
-- `query.step_secs`: the width of one step, at least 1.
+- `condition`: required. A `comparison` (`>`, `>=`, `<` or `<=`) and a finite number `threshold`, both required.
+- `query.metric`: required. The metric name.
+- `query.aggregation`: required. One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`.
+- `query.step_secs`: required. The width of one step, at least 1.
 - `query.by`: optional labels to group by. A label must not repeat.
 - `query.attributes`: optional table of attributes that a point must have. Values are strings, booleans or numbers.
 
