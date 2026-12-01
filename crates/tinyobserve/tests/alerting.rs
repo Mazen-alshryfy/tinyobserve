@@ -624,7 +624,7 @@ fn a_notification_failing_for_24_hours_is_marked_failed() {
     // Age the notification and its alert together so the join on created = since still matches.
     let db = dir.join("data").join("alerting.sqlite");
     let conn = rusqlite::Connection::open(&db).unwrap();
-    let aged = (25 * 3600 * SEC) as i64;
+    let aged = (25 * 3600 * SEC).cast_signed();
     let notifications = conn
         .execute(
             "UPDATE notifications SET created = created - ?1, next_at = 0",
@@ -654,7 +654,7 @@ fn a_notification_failing_for_24_hours_is_marked_failed() {
 #[cfg(feature = "fault-injection")]
 #[test]
 fn the_periodic_cleanup_drops_month_old_history() {
-    const DAY: i64 = 86_400 * SEC as i64;
+    const DAY: i64 = 86_400 * SEC.cast_signed();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_prune");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -667,7 +667,10 @@ fn the_periodic_cleanup_drops_month_old_history() {
     );
     let db = server.dir.join("data").join("alerting.sqlite");
     let conn = rusqlite::Connection::open(&db).unwrap();
-    let (old, young) = (now_nanos() as i64 - 31 * DAY, now_nanos() as i64 - 29 * DAY);
+    let (old, young) = (
+        now_nanos().cast_signed() - 31 * DAY,
+        now_nanos().cast_signed() - 29 * DAY,
+    );
     let change = "INSERT INTO changes (monitor, group_labels, from_state, to_state, time) \
                   VALUES (?1, '{}', 'ok', 'firing', ?2)";
     let failed = "INSERT INTO notifications \

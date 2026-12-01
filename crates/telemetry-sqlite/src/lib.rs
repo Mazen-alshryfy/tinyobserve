@@ -1159,7 +1159,9 @@ impl SqliteStore {
         let start = i64::try_from(range.start).unwrap_or(i64::MAX);
         let last = i64::try_from(range.end - 1).unwrap_or(i64::MAX);
         let mut out = Vec::new();
-        for day_index in range.start / NANOS_PER_DAY..=last as u64 / NANOS_PER_DAY {
+        for day_index in
+            range.start / NANOS_PER_DAY..=telemetry::nanos_from_sql(last)? / NANOS_PER_DAY
+        {
             let path = self.path(Signal::Metrics, &day_name(day_index));
             if !path.exists() {
                 continue;
@@ -1233,7 +1235,7 @@ impl SqliteStore {
                 if cancelled() {
                     return empty();
                 }
-                let id = row.get::<_, i64>(0)? as u64;
+                let id = row.get::<_, i64>(0)?.cast_unsigned();
                 if aggregator.tracks(id) {
                     ids.push(id);
                     continue;
@@ -1274,7 +1276,7 @@ impl SqliteStore {
                     if cancelled() {
                         return empty();
                     }
-                    let mut rows = select.query(params![*id as i64, start])?;
+                    let mut rows = select.query(params![id.cast_signed(), start])?;
                     while let Some(row) = rows.next()? {
                         if cancelled() {
                             return empty();
@@ -1305,7 +1307,11 @@ impl SqliteStore {
                 if cancelled() {
                     return empty();
                 }
-                let mut rows = select.query(params![id as i64, start, last as i64])?;
+                let mut rows = select.query(params![
+                    id.cast_signed(),
+                    start,
+                    telemetry::nanos_to_sql(last)?
+                ])?;
                 while let Some(row) = rows.next()? {
                     if cancelled() {
                         return empty();
@@ -1816,6 +1822,7 @@ fn series_parts(value: &PointValue) -> (i64, bool, i64) {
 }
 
 /// FNV-1a 64 over length-prefixed fields. Changing it orphans every stored Series, so a test pins it.
+#[allow(clippy::cast_sign_loss)] // the discriminants are small and non-negative
 fn series_id(point: &Point, resource: &[u8], attributes: &[u8]) -> i64 {
     let (kind, monotonic, temporality) = series_parts(&point.value);
     let labels = [kind as u8, u8::from(monotonic), temporality as u8];
@@ -1832,7 +1839,7 @@ fn series_id(point: &Point, resource: &[u8], attributes: &[u8]) -> i64 {
             hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
         }
     }
-    hash as i64
+    hash.cast_signed()
 }
 
 fn number_to_sql(number: Number) -> rusqlite::types::Value {
@@ -2206,7 +2213,7 @@ fn day(time_unix_nano: u64) -> String {
 }
 
 fn day_name(days_since_epoch: u64) -> String {
-    let (year, month, day) = civil_from_days(days_since_epoch as i64);
+    let (year, month, day) = civil_from_days(days_since_epoch.cast_signed());
     format!("{year:04}-{month:02}-{day:02}")
 }
 
@@ -4846,7 +4853,7 @@ mod tests {
         let (start, step) = (100 * SEC, 10 * SEC);
         let mut points = vec![point(start - 5 * SEC, 1)];
         for k in (0..10u64).filter(|k| *k != 3) {
-            for (offset, value) in [(2, 10 + k as i64), (7, 40 + 3 * k as i64)] {
+            for (offset, value) in [(2, 10 + k.cast_signed()), (7, 40 + 3 * k.cast_signed())] {
                 points.push(point(start + k * step + offset * SEC, value));
             }
         }
@@ -4898,7 +4905,7 @@ mod tests {
             "one_step_p95",
             telemetry::Aggregation::P95,
             |time, value| {
-                let value = value as u64;
+                let value = value.cast_unsigned();
                 metric(
                     "m",
                     time,
@@ -4922,7 +4929,7 @@ mod tests {
     #[test]
     fn counter_rate_is_continuous_across_midnight() {
         let points = (0..6)
-            .map(|i| counter_point(DAY - 25 * SEC + i * 10 * SEC, i as i64 * 100))
+            .map(|i| counter_point(DAY - 25 * SEC + i * 10 * SEC, i.cast_signed() * 100))
             .collect();
         let dir = stored("agg_midnight", points);
         let query = metric_query(

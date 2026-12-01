@@ -55,9 +55,6 @@ unnecessary_wraps = "allow"
 unreadable_literal = "allow"
 use_self = "warn"
 derive_partial_eq_without_eq = "warn"
-# Temporary: removed as the following commits fix each lint.
-cast_possible_wrap = "allow"
-cast_sign_loss = "allow"
 
 [profile.release]
 lto = true
