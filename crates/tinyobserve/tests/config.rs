@@ -1,11 +1,12 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod common;
 
 struct Outcome {
     code: Option<i32>,
@@ -26,7 +27,7 @@ fn run(config: &Path) -> Outcome {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + common::TIMEOUT;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
             child.kill().unwrap();
@@ -151,15 +152,10 @@ fn example_config_is_refused_as_shipped() {
 }
 
 fn next_line_containing(lines: &mpsc::Receiver<String>, needle: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match lines.recv_timeout(left) {
-            Ok(line) if line.contains(needle) => return line,
-            Ok(_) => {}
-            Err(err) => panic!("no stderr line containing {needle:?}: {err}"),
-        }
-    }
+    common::wait_for(lines, common::TIMEOUT, |line| {
+        line.contains(needle).then(|| line.to_string())
+    })
+    .unwrap_or_else(|| panic!("no stderr line containing {needle:?}"))
 }
 
 #[test]
@@ -183,23 +179,14 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     let write = |alerting: String| fs::write(&config, format!("{base}{alerting}")).unwrap();
     write(connector("") + &monitor("m", "c"));
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
+    command
         .arg("--config")
         .arg(&config)
         .env("TINYOBSERVE_TEST_TOKEN", "t")
-        .env_remove("TINYOBSERVE_TEST_UNSET")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (sender, lines) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
-                break;
-            }
-        }
-    });
+        .env_remove("TINYOBSERVE_TEST_UNSET");
+    let (child, lines) = common::spawn(command);
+    let mut child = common::KillOnDrop(child);
     next_line_containing(&lines, "listening on");
     let pid = child.id().to_string();
     let hangup = || {
@@ -239,7 +226,5 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     );
 
     let alive = child.try_wait().unwrap().is_none();
-    child.kill().unwrap();
-    child.wait().unwrap();
     assert!(alive, "the process died on SIGHUP");
 }
