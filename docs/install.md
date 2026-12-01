@@ -448,7 +448,7 @@ A trace ID with no stored span gets a 404 response with `{"error": "trace not fo
 
 ### Check tinyobserve's own metrics
 
-tinyobserve counts the batches it refuses and the records it sets aside, and stores the counts as metrics under the service `tinyobserve`. They are queried like any other metric. This example shows the total of each reason over the last hour, in one-minute steps:
+tinyobserve counts the batches it refuses and the records it sets aside, and also records its disk use and the size of its stored data. It stores them as metrics under the service `tinyobserve`. They are queried like any other metric. This example shows the total of each reason over the last hour, in one-minute steps:
 
 ```sh
 NOW="$(date +%s)"
@@ -474,8 +474,26 @@ Use `"aggregation": "rate"` for a per-second value. Replace the name with `tinyo
 
 Every reason is written from the first flush and reads 0 until something happens.
 
+| Metric | Unit | Kind | Labels | Meaning |
+| --- | --- | --- | --- | --- |
+| `tinyobserve.disk.used` | `%` | `gauge` | none | Share of the filesystem in use, from 0 to 100. |
+| `tinyobserve.storage.size` | `By` | `gauge` | `signal`: `logs`, `metrics`, `traces` | Size of the stored day files of that signal. |
+
+This example shows the stored size of each signal over the last hour. Reuse the variables above:
+
+```sh
+curl -s -X POST http://127.0.0.1:8080/api/metrics/query \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\": \"tinyobserve.storage.size\", \"start_unix_nano\": \"$(( START * 1000000000 ))\", \"end_unix_nano\": \"$(( END * 1000000000 ))\", \"step_nanos\": \"$(( STEP * 1000000000 ))\", \"aggregation\": \"last\", \"attributes\": {\"service.name\": \"tinyobserve\"}, \"by\": [\"signal\"]}"
+```
+
+- `tinyobserve.disk.used` is the value that `disk_cap_percent` is compared with. It is sampled every 10 seconds and written every minute.
+- A gap means the measurement failed or the disk was above its cap. Nothing is written while the disk is above its cap.
+- The size includes the `-wal`, `-shm` and `-journal` files and excludes `alerting.sqlite`. It is the file length, which is close to the disk use of SQLite files.
+
 - A total counts since the process started and starts again from 0 after a restart. `rate` handles the reset, as described above.
-- The first values appear about 1 minute after the start, then one set every minute. Up to 1 minute of counts is lost when the process crashes or is killed.
+- The first values of every metric above appear about 1 minute after the start, then one set every minute. Up to 1 minute of counts is lost when the process crashes or is killed.
 - Nothing is written while the disk is above its cap. The totals catch up at the first write after space is freed.
 - Every refused attempt counts, including a batch that the collector sends again. A set-aside record counts only when its batch is not refused.
 - Batches refused before ingest are not counted: bad or missing token, wrong path or method, wrong content type, body too large or not decodable, read timeout, and too many requests in flight.

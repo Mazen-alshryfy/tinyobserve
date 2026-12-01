@@ -1,7 +1,7 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::{Error, PartitionStore};
+use crate::{Error, PartitionStore, QueryError};
 
 /// Usage of the disk that holds the data, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,12 @@ impl DiskUsage {
         let total = u128::from(self.used_bytes) + u128::from(self.available_bytes);
         total == 0 || u128::from(self.used_bytes) * 100 > u128::from(cap_percent) * total
     }
+
+    /// The fraction `above` compares, as a percent. `None` when the total is empty.
+    fn used_percent(&self) -> Option<f64> {
+        let total = u128::from(self.used_bytes) + u128::from(self.available_bytes);
+        (total != 0).then(|| (u128::from(self.used_bytes) * 100) as f64 / total as f64)
+    }
 }
 
 /// Measures the disk that holds the stored telemetry.
@@ -26,13 +32,31 @@ pub trait DiskSpace: Send + Sync {
     fn usage(&self) -> impl Future<Output = Result<DiskUsage, Error>> + Send;
 }
 
+/// Bytes of stored telemetry per signal, in `Signal::ALL` order, sidecar files included.
+pub trait StoredSize: Send + Sync {
+    /// Current sizes; errors when they cannot be measured.
+    fn stored_bytes(&self) -> impl Future<Output = Result<[u64; 3], QueryError>> + Send;
+}
+
 /// Tells ingest whether the disk is full. Starts closed until a measurement is under the cap.
 #[derive(Clone, Debug)]
-pub struct DiskGate(Arc<AtomicBool>);
+pub struct DiskGate(Arc<Gate>);
+
+/// `used_percent` holds `f64::to_bits`, or `NO_PERCENT` before a successful measurement.
+#[derive(Debug)]
+struct Gate {
+    full: AtomicBool,
+    used_percent: AtomicU64,
+}
+
+const NO_PERCENT: u64 = u64::MAX;
 
 impl Default for DiskGate {
     fn default() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+        Self(Arc::new(Gate {
+            full: AtomicBool::new(true),
+            used_percent: AtomicU64::new(NO_PERCENT),
+        }))
     }
 }
 
@@ -41,17 +65,32 @@ impl DiskGate {
     #[cfg(test)]
     #[must_use]
     pub fn open() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self(Arc::new(Gate {
+            full: AtomicBool::new(false),
+            used_percent: AtomicU64::new(NO_PERCENT),
+        }))
     }
 
     /// Whether ingest must refuse writes. `true` until a measurement is under the cap.
     #[must_use]
     pub fn is_full(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.full.load(Ordering::SeqCst)
     }
 
     pub(crate) fn set_full(&self, full: bool) {
-        self.0.store(full, Ordering::SeqCst);
+        self.0.full.store(full, Ordering::SeqCst);
+    }
+
+    /// Used percent of the last successful measurement; `None` before one or after a failure.
+    #[must_use]
+    pub fn used_percent(&self) -> Option<f64> {
+        let bits = self.0.used_percent.load(Ordering::SeqCst);
+        (bits != NO_PERCENT).then(|| f64::from_bits(bits))
+    }
+
+    pub(crate) fn set_used_percent(&self, percent: Option<f64>) {
+        let bits = percent.map_or(NO_PERCENT, f64::to_bits);
+        self.0.used_percent.store(bits, Ordering::SeqCst);
     }
 }
 
@@ -79,16 +118,23 @@ impl<S: PartitionStore, D: DiskSpace> DiskCap<S, D> {
         self.gate.clone()
     }
 
+    async fn measure(&self) -> Result<DiskUsage, Error> {
+        let usage = self.space.usage().await;
+        self.gate
+            .set_used_percent(usage.as_ref().ok().and_then(DiskUsage::used_percent));
+        usage
+    }
+
     /// Deletes the oldest days until usage is at or under the cap. The gate closes before the
     /// first deletion and opens only after a measurement at or under the cap.
     pub async fn enforce(&self, now_unix_nano: u64) -> Result<(), Error> {
-        if !self.space.usage().await?.above(self.cap_percent) {
+        if !self.measure().await?.above(self.cap_percent) {
             self.gate.set_full(false);
             return Ok(());
         }
         self.gate.set_full(true);
         while self.store.drop_oldest_day(now_unix_nano).await? {
-            if !self.space.usage().await?.above(self.cap_percent) {
+            if !self.measure().await?.above(self.cap_percent) {
                 self.gate.set_full(false);
                 return Ok(());
             }
@@ -315,6 +361,60 @@ mod tests {
         let cap = cap(vec![usage(0, 0)], vec![Ok(false)]);
         enforce(&cap).unwrap();
         assert!(cap.gate().is_full());
+    }
+
+    #[test]
+    fn used_percent_is_the_fraction_above_compares() {
+        let percent = |used, available| {
+            DiskUsage {
+                used_bytes: used,
+                available_bytes: available,
+            }
+            .used_percent()
+        };
+        assert_eq!(percent(80, 20), Some(80.0));
+        assert_eq!(percent(0, 0), None);
+        assert!(percent(81, 19).unwrap() > 80.0 && above(81, 19, 80));
+    }
+
+    #[test]
+    fn used_percent_is_none_before_a_measurement() {
+        assert_eq!(cap(vec![], vec![]).gate().used_percent(), None);
+        assert_eq!(DiskGate::open().used_percent(), None);
+    }
+
+    #[test]
+    fn used_percent_follows_every_measurement_in_a_pass() {
+        let cap = cap(
+            vec![usage(90, 10), usage(85, 15), usage(50, 50)],
+            vec![Ok(true), Ok(true)],
+        );
+        enforce(&cap).unwrap();
+        assert_eq!(cap.gate().used_percent(), Some(50.0));
+    }
+
+    #[test]
+    fn failed_measurement_after_a_deletion_leaves_no_percent() {
+        let cap = cap(
+            vec![usage(OVER.0, OVER.1), Err(Error::StorageUnavailable)],
+            vec![Ok(true)],
+        );
+        assert!(enforce(&cap).is_err());
+        assert_eq!(cap.gate().used_percent(), None);
+        assert!(cap.gate().is_full());
+    }
+
+    #[test]
+    fn failed_measurement_clears_the_percent_but_not_the_gate() {
+        let cap = cap(
+            vec![usage(UNDER.0, UNDER.1), Err(Error::StorageUnavailable)],
+            vec![],
+        );
+        enforce(&cap).unwrap();
+        assert_eq!(cap.gate().used_percent(), Some(50.0));
+        assert!(enforce(&cap).is_err());
+        assert_eq!(cap.gate().used_percent(), None);
+        assert!(!cap.gate().is_full());
     }
 
     #[test]

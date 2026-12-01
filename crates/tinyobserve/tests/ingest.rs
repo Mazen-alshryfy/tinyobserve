@@ -1751,7 +1751,10 @@ fn self_metric_maxima(
     points: &[telemetry::Point],
 ) -> std::collections::BTreeMap<(String, String), i64> {
     let mut maxima = std::collections::BTreeMap::new();
-    for point in points {
+    for point in points
+        .iter()
+        .filter(|p| p.name.starts_with("tinyobserve.ingest."))
+    {
         let telemetry::PointValue::Sum {
             value: telemetry::Number::Int(value),
             monotonic: true,
@@ -1803,7 +1806,11 @@ fn self_metrics_exist_at_zero_when_nothing_happened() {
     // Two full flushes written, so any self-counting would already show.
     let points = eventually(|| {
         let points = live_points(&server);
-        (points.len() >= 2 * SELF_METRIC_PAIRS.len()).then_some(points)
+        let ingest = points
+            .iter()
+            .filter(|p| p.name.starts_with("tinyobserve.ingest."))
+            .count();
+        (ingest >= 2 * SELF_METRIC_PAIRS.len()).then_some(points)
     });
     let maxima = self_metric_maxima(&points);
     assert_eq!(maxima.len(), SELF_METRIC_PAIRS.len());
@@ -1858,6 +1865,59 @@ fn set_aside_and_refused_batches_are_counted_under_tinyobserve() {
                 maxima.get(&((*name).to_owned(), (*reason).to_owned())) == Some(value)
             })
             .then_some(())
+    });
+}
+
+/// On-disk integration test: the harness has no query API, so it reads the sqlite files.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn disk_use_and_stored_size_are_recorded_under_tinyobserve() {
+    const TEST: &str = "self_metrics_disk_size";
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
+    let _ = fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join(tinyobserve_telemetry_sqlite::FAKE_DISK_USAGE),
+        "30 70",
+    )
+    .unwrap();
+    let server = Server::launch_with_env(TEST, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
+    assert_eq!(
+        server.post_valid(&timonier_batch(&[&unique_id()])).status,
+        200
+    );
+
+    eventually(|| {
+        let points = live_points(&server);
+        let size_of = |signal: &str| {
+            points
+                .iter()
+                .filter(|p| &*p.name == "tinyobserve.storage.size")
+                .filter(|p| {
+                    p.attributes[0].value == Some(telemetry::AnyValue::String(signal.into()))
+                })
+                .filter_map(|p| match p.value {
+                    telemetry::PointValue::Gauge(telemetry::Number::Int(v)) => Some(v),
+                    _ => None,
+                })
+                .max()
+        };
+        let disk = points
+            .iter()
+            .find(|p| &*p.name == "tinyobserve.disk.used")?;
+        assert_eq!(
+            disk.value,
+            telemetry::PointValue::Gauge(telemetry::Number::Double(30.0))
+        );
+        assert_eq!(&*disk.unit, "%");
+        assert_eq!(disk.start_time_unix_nano, 0);
+        assert_eq!(
+            service_of(disk),
+            &telemetry::AnyValue::String("tinyobserve".into())
+        );
+        size_of("traces")?;
+        (size_of("logs")? > 0 && size_of("metrics")? > 0).then_some(())
     });
 }
 

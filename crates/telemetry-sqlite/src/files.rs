@@ -11,7 +11,7 @@ use crate::FAKE_DISK_USAGE;
 use crate::days::{day_index, day_name};
 use crate::schema::{METRICS_SCHEMA, SCHEMA, TRACES_SCHEMA};
 use crate::{
-    Dropped, DroppedOldest, Error, Job, NANOS_PER_DAY, STATEMENT_DEADLINE, SqliteLogStore,
+    Dropped, DroppedOldest, Error, Job, NANOS_PER_DAY, Read, STATEMENT_DEADLINE, SqliteLogStore,
     SqliteStore,
 };
 use tinyobserve_telemetry::{self as telemetry, Signal};
@@ -52,6 +52,21 @@ impl telemetry::PartitionStore for SqliteLogStore {
     }
 }
 
+impl telemetry::StoredSize for SqliteLogStore {
+    async fn stored_bytes(&self) -> Result<[u64; 3], telemetry::QueryError> {
+        self.ask(Read::StoredBytes).await?
+    }
+}
+
+/// Day index and extension of a file this store owns, `None` for anything else.
+fn owned_file(name: &str) -> Option<(u64, &'static str)> {
+    let (stem, ext) = name.split_once('.')?;
+    let ext = std::iter::once(MAIN_EXT)
+        .chain(SIDECAR_EXTS)
+        .find(|known| *known == ext)?;
+    Some((day_index(stem)?, ext))
+}
+
 /// Owned days up to `today`, mapped to the extensions of their owned files.
 pub(crate) fn owned_days(
     dir: &Path,
@@ -71,16 +86,7 @@ pub(crate) fn owned_days(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let Some((stem, ext)) = name.split_once('.') else {
-            continue;
-        };
-        let Some(ext) = std::iter::once(MAIN_EXT)
-            .chain(SIDECAR_EXTS)
-            .find(|known| *known == ext)
-        else {
-            continue;
-        };
-        let Some(index) = day_index(stem) else {
+        let Some((index, ext)) = owned_file(&name) else {
             continue;
         };
         if index <= today {
@@ -207,6 +213,37 @@ impl SqliteStore {
         self.root
             .join(signal.as_str())
             .join(format!("{day}.{MAIN_EXT}"))
+    }
+
+    /// Bytes of owned day files per signal, in `Signal::ALL` order. Future-dated days count.
+    pub(crate) fn stored_bytes(&self) -> Result<[u64; 3], Error> {
+        let _guard = lock(&self.files);
+        let mut bytes = [0; 3];
+        for (total, signal) in bytes.iter_mut().zip(Signal::ALL) {
+            let entries = match fs::read_dir(self.root.join(signal.as_str())) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let owned = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| owned_file(name).is_some());
+                if !owned || !entry.file_type()?.is_file() {
+                    continue;
+                }
+                match entry.metadata() {
+                    Ok(meta) => *total += meta.len(),
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(err.into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(bytes)
     }
 
     /// Deletes whole days of `signal` older than the cutoff. Compares day indices only, and

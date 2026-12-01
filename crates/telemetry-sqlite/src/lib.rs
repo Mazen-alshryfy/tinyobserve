@@ -161,6 +161,7 @@ enum Read {
         oneshot::Sender<Result<TracePage, QueryError>>,
     ),
     Trace(Vec<u8>, oneshot::Sender<Result<Option<Trace>, QueryError>>),
+    StoredBytes(oneshot::Sender<Result<[u64; 3], QueryError>>),
 }
 
 fn query_error(err: Error) -> QueryError {
@@ -234,6 +235,9 @@ impl SqliteLogStore {
                                 .trace(&trace_id, || reply.is_closed())
                                 .map_err(query_error);
                             let _ = reply.send(result);
+                        }
+                        Read::StoredBytes(reply) => {
+                            let _ = reply.send(reader.stored_bytes().map_err(query_error));
                         }
                     }
                 }

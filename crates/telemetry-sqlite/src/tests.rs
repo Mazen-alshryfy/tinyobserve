@@ -3129,3 +3129,102 @@ fn many_non_matching_series_do_not_hit_the_series_limit() {
         .unwrap();
     assert_eq!(first_values(&result), vec![Some(3.0)]);
 }
+
+fn put_bytes(dir: &Path, file: &str, len: usize) {
+    fs::write(dir.join(file), vec![b'x'; len]).unwrap();
+}
+
+#[test]
+fn stored_bytes_counts_owned_files_only() {
+    let store = SqliteStore::open(&temp_dir("stored_bytes_owned")).unwrap();
+    let logs = logs_dir(&store);
+    put_bytes(&logs, "2026-01-01.sqlite", 10);
+    put_bytes(&logs, "2026-01-01.sqlite-wal", 5);
+    put_bytes(&logs, "2026-01-01.sqlite-shm", 3);
+    put_bytes(&logs, "notes.txt", 100);
+    fs::create_dir(logs.join("2026-01-02.sqlite")).unwrap();
+    put_bytes(&store.root.join("traces"), "2026-01-01.sqlite", 7);
+    assert_eq!(store.stored_bytes().unwrap(), [18, 0, 7]);
+}
+
+#[cfg(unix)]
+#[test]
+fn stored_bytes_ignores_symlinks_named_like_day_files() {
+    let dir = temp_dir("stored_bytes_symlink");
+    let store = SqliteStore::open(&dir).unwrap();
+    let logs = logs_dir(&store);
+    fs::create_dir_all(&dir).unwrap();
+    put_bytes(&dir, "external", 1000);
+    for name in ["2026-01-01.sqlite", "2026-01-01.sqlite-wal"] {
+        std::os::unix::fs::symlink(dir.join("external"), logs.join(name)).unwrap();
+    }
+    assert_eq!(store.stored_bytes().unwrap(), [0, 0, 0]);
+}
+
+#[test]
+fn stored_bytes_includes_future_days() {
+    let store = SqliteStore::open(&temp_dir("stored_bytes_future")).unwrap();
+    put_bytes(
+        &logs_dir(&store),
+        &format!("{}.sqlite", day_name(100_000)),
+        9,
+    );
+    assert_eq!(store.stored_bytes().unwrap(), [9, 0, 0]);
+}
+
+#[test]
+fn stored_bytes_follows_a_dropped_day() {
+    let mut store = SqliteStore::open(&temp_dir("stored_bytes_drop")).unwrap();
+    let dir = logs_dir(&store);
+    put_bytes(&dir, &format!("{}.sqlite", day_name(1)), 10);
+    put_bytes(&dir, &format!("{}.sqlite-wal", day_name(1)), 4);
+    put_bytes(&dir, &format!("{}.sqlite", day_name(2)), 20);
+    assert_eq!(store.stored_bytes().unwrap(), [34, 0, 0]);
+    assert_eq!(drop_logs(&mut store, 2 * DAY, 10 * DAY), Dropped::Days(1));
+    assert_eq!(store.stored_bytes().unwrap(), [20, 0, 0]);
+}
+
+#[test]
+fn stored_bytes_through_the_port_follow_appends_and_retention() {
+    let dir = temp_dir("stored_bytes_port");
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let logs_bytes = || block_on(telemetry::StoredSize::stored_bytes(&store)).unwrap()[0];
+    let resource = attrs("svc");
+    let records = vec![record(10 * DAY + 1, &resource)];
+    block_on(telemetry::LogStore::append(&store, records)).unwrap();
+    let before = logs_bytes();
+    assert!(before > 0);
+
+    put_bytes(&dir.join("logs"), &format!("{}.sqlite", day_name(1)), 123);
+    assert_eq!(logs_bytes(), before + 123);
+
+    // Dropping closes connections, which checkpoints the WAL, so compare with the disk.
+    drop_through_port(&store, 5 * DAY, 10 * DAY + 2).unwrap();
+    let on_disk: u64 = fs::read_dir(dir.join("logs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    assert_eq!(logs_bytes(), on_disk);
+    assert!(
+        !dir.join("logs")
+            .join(format!("{}.sqlite", day_name(1)))
+            .exists()
+    );
+}
+
+#[test]
+fn full_reader_queue_rejects_a_stored_size_read() {
+    let (jobs, _) = mpsc::channel(1);
+    let (reads, _queue) = mpsc::channel(1);
+    let (reply, _) = oneshot::channel();
+    reads.try_send(Read::StoredBytes(reply)).unwrap();
+    let store = SqliteLogStore {
+        jobs,
+        reads,
+        data_dir: Arc::from(Path::new(".")),
+    };
+    assert!(matches!(
+        block_on(telemetry::StoredSize::stored_bytes(&store)),
+        Err(QueryError::StorageUnavailable)
+    ));
+}
