@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
+use tinyobserve_alerting::Evaluator;
+use tinyobserve_alerting_sqlite::SqliteAlertStore;
 use tinyobserve_telemetry::{DiskCap, DiskSpace, Ingest, PartitionStore, Retention, Search};
 use tinyobserve_telemetry_sqlite::SqliteLogStore;
 use tokio::signal::unix::{SignalKind, signal};
@@ -13,6 +15,7 @@ use tokio::sync::watch;
 
 const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
 const DISK_CAP_INTERVAL: Duration = Duration::from_secs(10);
+const EVALUATION_INTERVAL: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -87,6 +90,38 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
         loop {
             ticks.tick().await;
             enforce_cap(&cap, &mut was_full).await;
+        }
+    });
+    let alert_path = data_dir.join("alerting.sqlite");
+    let alert_store = SqliteAlertStore::open(&alert_path).map_err(|err| {
+        anyhow::anyhow!(
+            "cannot open the alert store {}: {err}",
+            alert_path.display()
+        )
+    })?;
+    let mut evaluator = runtime
+        .block_on(Evaluator::start(store.clone(), alert_store))
+        .map_err(|err| anyhow::anyhow!("cannot start the alert evaluator: {err}"))?;
+    let alert_config = live_alerting.clone();
+    runtime.spawn(async move {
+        let mut ticks = tokio::time::interval(EVALUATION_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let config = Arc::clone(&alert_config.borrow());
+            let ticked = evaluator.tick(&config, now_nanos()).await;
+            for change in ticked.changes {
+                let from = change.from.map_or("ok", |state| state.as_str());
+                eprintln!(
+                    "alert {} {} {from} -> {}",
+                    change.monitor,
+                    change.group,
+                    change.to.as_str()
+                );
+            }
+            for (name, err) in ticked.failures {
+                eprintln!("monitor {name} evaluation failed: {err}");
+            }
         }
     });
     eprintln!("alerting loaded ({})", counts(&live_alerting.borrow()));

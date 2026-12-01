@@ -1,0 +1,639 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde_json::{Value, json};
+use tinyobserve_telemetry::{AnyValue, MetricStore, Search};
+
+use crate::{Alert, AlertStore, Change, Config, Error, Monitor, State};
+
+const NANOS: u64 = 1_000_000_000;
+
+#[derive(Clone, Copy)]
+struct Group {
+    state: State,
+    streak: u32,
+}
+
+struct Tracked {
+    monitor: Monitor,
+    last_eval: Option<u64>,
+    last_step_end: Option<u64>,
+}
+
+struct Evaluation {
+    step_end: u64,
+    groups: Vec<(String, Group)>,
+    changes: Vec<Change>,
+}
+
+#[derive(Debug, Default)]
+pub struct Ticked {
+    pub changes: Vec<Change>,
+    pub failures: Vec<(String, Error)>,
+}
+
+pub struct Evaluator<M, A> {
+    search: Search<M>,
+    alerts: A,
+    tracked: HashMap<String, Tracked>,
+    groups: HashMap<String, HashMap<String, Group>>,
+}
+
+impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
+    pub async fn start(metrics: M, alerts: A) -> Result<Self, Error> {
+        let mut groups: HashMap<String, HashMap<String, Group>> = HashMap::new();
+        for Alert {
+            monitor,
+            group,
+            state,
+            ..
+        } in alerts.alerts().await?
+        {
+            groups
+                .entry(monitor)
+                .or_default()
+                .insert(group, Group { state, streak: 0 });
+        }
+        Ok(Self {
+            search: Search::new(metrics),
+            alerts,
+            tracked: HashMap::new(),
+            groups,
+        })
+    }
+
+    pub async fn tick(&mut self, config: &Config, now_unix_nano: u64) -> Ticked {
+        let mut out = Ticked::default();
+        let wanted: HashSet<&str> = config.monitors.iter().map(|m| m.name.as_str()).collect();
+        let gone: HashSet<String> = self
+            .tracked
+            .keys()
+            .chain(self.groups.keys())
+            .filter(|name| !wanted.contains(name.as_str()))
+            .cloned()
+            .collect();
+        for name in gone {
+            match self.alerts.forget(name.clone()).await {
+                Ok(()) => {
+                    self.tracked.remove(&name);
+                    self.groups.remove(&name);
+                }
+                Err(e) => out.failures.push((name, e)),
+            }
+        }
+        for monitor in &config.monitors {
+            let result = match self.apply_definition(monitor).await {
+                Ok(()) => {
+                    self.evaluate_if_due(monitor, now_unix_nano, &mut out.changes)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                out.failures.push((monitor.name.clone(), e));
+            }
+        }
+        out
+    }
+
+    async fn apply_definition(&mut self, monitor: &Monitor) -> Result<(), Error> {
+        match self.tracked.get(&monitor.name) {
+            Some(t) if t.monitor == *monitor => return Ok(()),
+            Some(t) if t.monitor.query != monitor.query => {
+                self.alerts.forget(monitor.name.clone()).await?;
+                self.groups.remove(&monitor.name);
+            }
+            _ => {
+                for group in self
+                    .groups
+                    .entry(monitor.name.clone())
+                    .or_default()
+                    .values_mut()
+                {
+                    group.streak = 0;
+                }
+            }
+        }
+        self.tracked.insert(
+            monitor.name.clone(),
+            Tracked {
+                monitor: monitor.clone(),
+                last_eval: None,
+                last_step_end: None,
+            },
+        );
+        Ok(())
+    }
+
+    async fn evaluate_if_due(
+        &mut self,
+        monitor: &Monitor,
+        now: u64,
+        changes: &mut Vec<Change>,
+    ) -> Result<(), Error> {
+        let Some(tracked) = self.tracked.get_mut(&monitor.name) else {
+            return Ok(());
+        };
+        let interval = monitor.interval_secs.saturating_mul(NANOS);
+        if !tracked
+            .last_eval
+            .is_none_or(|last| now < last || now - last >= interval)
+        {
+            return Ok(());
+        }
+        tracked.last_eval = Some(now);
+        let last_step_end = tracked.last_step_end;
+        let Some(done) = self.evaluate(monitor, now, last_step_end).await? else {
+            return Ok(());
+        };
+        if !done.changes.is_empty() {
+            self.alerts.record(done.changes.clone()).await?;
+        }
+        let groups = self.groups.entry(monitor.name.clone()).or_default();
+        for group in groups.values_mut() {
+            group.streak = 0;
+        }
+        groups.extend(done.groups);
+        if let Some(tracked) = self.tracked.get_mut(&monitor.name) {
+            tracked.last_step_end = Some(done.step_end);
+        }
+        changes.extend(done.changes);
+        Ok(())
+    }
+
+    /// Reads the last complete Step; `None` when it was already evaluated.
+    async fn evaluate(
+        &self,
+        monitor: &Monitor,
+        now: u64,
+        last_step_end: Option<u64>,
+    ) -> Result<Option<Evaluation>, Error> {
+        let step = monitor.query.step_secs.saturating_mul(NANOS);
+        let Some(end) = now.checked_div(step).map(|n| n * step) else {
+            return Ok(None);
+        };
+        let Some(start) = end.checked_sub(step) else {
+            return Ok(None);
+        };
+        if last_step_end == Some(end) {
+            return Ok(None);
+        }
+        let result = self
+            .search
+            .metrics(monitor.query.to_metric_query(start, end))
+            .await?;
+        let known = self.groups.get(&monitor.name);
+        let mut done = Evaluation {
+            step_end: end,
+            groups: Vec::new(),
+            changes: Vec::new(),
+        };
+        for group in result.groups {
+            let Some(value) = group.values.first().copied().flatten() else {
+                continue;
+            };
+            let key = group_key(&group.labels);
+            let prev = known.and_then(|k| k.get(&key)).copied();
+            let (state, streak) = prev.map_or((State::Ok, 0), |p| (p.state, p.streak));
+            let (next, streak) = if monitor.condition.holds(value) {
+                let streak = streak.saturating_add(1);
+                let fires = state == State::Firing || streak >= monitor.for_evaluations;
+                (if fires { State::Firing } else { State::Ok }, streak)
+            } else {
+                (State::Ok, 0)
+            };
+            if prev.is_none() || next != state {
+                done.changes.push(Change {
+                    monitor: monitor.name.clone(),
+                    group: key.clone(),
+                    from: prev.map(|p| p.state),
+                    to: next,
+                    at_unix_nano: now,
+                });
+            }
+            done.groups.push((
+                key,
+                Group {
+                    state: next,
+                    streak,
+                },
+            ));
+        }
+        Ok(Some(done))
+    }
+}
+
+/// Type-tagged canonical JSON of the `by` labels, a storage identity and not a display format.
+fn group_key(labels: &[(String, Option<AnyValue>)]) -> String {
+    let map: BTreeMap<&str, Value> = labels
+        .iter()
+        .map(|(key, value)| (key.as_str(), tag(value.as_ref())))
+        .collect();
+    json!(map).to_string()
+}
+
+fn tag(value: Option<&AnyValue>) -> Value {
+    match value {
+        None => Value::Null,
+        Some(AnyValue::Empty) => json!({"empty": null}),
+        Some(AnyValue::String(s)) => json!({"s": s}),
+        Some(AnyValue::Bytes(b)) => {
+            json!({"b": b.iter().map(|byte| format!("{byte:02x}")).collect::<String>()})
+        }
+        Some(AnyValue::Int(i)) => json!({"i": i}),
+        Some(AnyValue::Double(d)) => json!({"d": format!("{:x}", d.to_bits())}),
+        Some(AnyValue::Bool(b)) => json!({"bool": b}),
+        Some(AnyValue::Array(items)) => {
+            json!({"a": items.iter().map(|v| tag(Some(v))).collect::<Vec<_>>()})
+        }
+        Some(AnyValue::KeyValueList(pairs)) => {
+            json!({"kv": pairs.iter().map(|kv| json!([kv.key, tag(kv.value.as_ref())])).collect::<Vec<_>>()})
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    use tinyobserve_telemetry::{
+        Aggregation, MetricGroup, MetricName, MetricQuery, MetricResult, Point, QueryError,
+    };
+
+    use super::*;
+    use crate::{Comparison, Condition, MonitorQuery};
+
+    const S: u64 = NANOS;
+
+    #[derive(Clone, Default)]
+    struct Metrics {
+        queries: Arc<Mutex<Vec<MetricQuery>>>,
+        groups: Arc<Mutex<Vec<MetricGroup>>>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl MetricStore for Metrics {
+        fn append(
+            &self,
+            _: Vec<Point>,
+        ) -> impl Future<Output = Result<(), tinyobserve_telemetry::Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn aggregate(
+            &self,
+            query: MetricQuery,
+        ) -> impl Future<Output = Result<MetricResult, QueryError>> + Send {
+            self.queries.lock().unwrap().push(query);
+            std::future::ready(if self.fail.load(Ordering::SeqCst) {
+                Err(QueryError::StorageUnavailable)
+            } else {
+                Ok(MetricResult {
+                    timestamps_unix_nano: Vec::new(),
+                    groups: self.groups.lock().unwrap().clone(),
+                })
+            })
+        }
+
+        fn names(
+            &self,
+            _: u64,
+            _: u64,
+            _: usize,
+        ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send {
+            std::future::ready(Ok(Vec::new()))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Alerts {
+        stored: Arc<Mutex<Vec<Alert>>>,
+        recorded: Arc<Mutex<Vec<Change>>>,
+        forgotten: Arc<Mutex<Vec<String>>>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl AlertStore for Alerts {
+        fn alerts(&self) -> impl Future<Output = Result<Vec<Alert>, Error>> + Send {
+            std::future::ready(Ok(self.stored.lock().unwrap().clone()))
+        }
+
+        fn record(&self, changes: Vec<Change>) -> impl Future<Output = Result<(), Error>> + Send {
+            std::future::ready(if self.fail.load(Ordering::SeqCst) {
+                Err(Error::Store("down".into()))
+            } else {
+                self.recorded.lock().unwrap().extend(changes);
+                Ok(())
+            })
+        }
+
+        fn forget(&self, monitor: String) -> impl Future<Output = Result<(), Error>> + Send {
+            self.forgotten.lock().unwrap().push(monitor);
+            std::future::ready(Ok(()))
+        }
+    }
+
+    type Ev = Evaluator<Metrics, Alerts>;
+
+    fn poll_ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let Poll::Ready(result) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("future did not finish in one poll");
+        };
+        result
+    }
+
+    fn monitor(for_evaluations: u32) -> Monitor {
+        Monitor {
+            name: "hot".into(),
+            query: MonitorQuery {
+                metric: "temp".into(),
+                attributes: Vec::new(),
+                by: vec!["host".into()],
+                aggregation: Aggregation::Max,
+                step_secs: 60,
+            },
+            condition: Condition {
+                comparison: Comparison::Gt,
+                threshold: 50.0,
+            },
+            interval_secs: 10,
+            for_evaluations,
+            no_data: true,
+            connectors: Vec::new(),
+        }
+    }
+
+    fn config(monitors: Vec<Monitor>) -> Config {
+        Config {
+            monitors,
+            connectors: Vec::new(),
+        }
+    }
+
+    fn labels(host: &str) -> Vec<(String, Option<AnyValue>)> {
+        vec![("host".into(), Some(AnyValue::String(host.into())))]
+    }
+
+    fn key(host: &str) -> String {
+        group_key(&labels(host))
+    }
+
+    fn group(host: &str, value: f64) -> MetricGroup {
+        MetricGroup {
+            labels: labels(host),
+            values: vec![Some(value)],
+        }
+    }
+
+    fn start(alerts: Alerts) -> (Ev, Metrics, Alerts) {
+        let metrics = Metrics::default();
+        let ev = poll_ready(Evaluator::start(metrics.clone(), alerts.clone())).unwrap();
+        (ev, metrics, alerts)
+    }
+
+    fn tick(ev: &mut Ev, config: &Config, now: u64) -> Ticked {
+        poll_ready(ev.tick(config, now))
+    }
+
+    fn change(host: &str, from: Option<State>, to: State, at: u64) -> Change {
+        Change {
+            monitor: "hot".into(),
+            group: key(host),
+            from,
+            to,
+            at_unix_nano: at,
+        }
+    }
+
+    #[test]
+    fn queries_the_last_complete_step() {
+        let (mut ev, metrics, _) = start(Alerts::default());
+        let m = monitor(1);
+        tick(&mut ev, &config(vec![m.clone()]), 125 * S);
+        assert_eq!(
+            *metrics.queries.lock().unwrap(),
+            [m.query.to_metric_query(60 * S, 120 * S)]
+        );
+    }
+
+    #[test]
+    fn only_the_matching_group_fires() {
+        let (mut ev, metrics, alerts) = start(Alerts::default());
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0), group("b", 10.0)];
+        let ticked = tick(&mut ev, &config(vec![monitor(1)]), 125 * S);
+        let expected = vec![
+            change("a", None, State::Firing, 125 * S),
+            change("b", None, State::Ok, 125 * S),
+        ];
+        assert_eq!(ticked.changes, expected);
+        assert_eq!(*alerts.recorded.lock().unwrap(), expected);
+        assert!(ticked.failures.is_empty());
+    }
+
+    #[test]
+    fn for_counts_distinct_steps_and_a_false_step_resets() {
+        let (mut ev, metrics, alerts) = start(Alerts::default());
+        let cfg = config(vec![monitor(3)]);
+        for now in [125, 135, 145, 185, 245, 305, 365, 425] {
+            *metrics.groups.lock().unwrap() =
+                vec![group("a", if now == 245 { 10.0 } else { 90.0 })];
+            tick(&mut ev, &cfg, now * S);
+        }
+        assert_eq!(metrics.queries.lock().unwrap().len(), 6);
+        let firing: Vec<_> = alerts
+            .recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.to == State::Firing)
+            .cloned()
+            .collect();
+        assert_eq!(
+            firing,
+            [change("a", Some(State::Ok), State::Firing, 425 * S)]
+        );
+    }
+
+    #[test]
+    fn a_firing_alert_recovers_once_on_the_first_false_step() {
+        let alerts = Alerts::default();
+        alerts.stored.lock().unwrap().push(Alert {
+            monitor: "hot".into(),
+            group: key("a"),
+            state: State::Firing,
+            since_unix_nano: 1,
+        });
+        let (mut ev, metrics, alerts) = start(alerts);
+        let cfg = config(vec![monitor(1)]);
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        tick(&mut ev, &cfg, 125 * S);
+        assert!(alerts.recorded.lock().unwrap().is_empty());
+        *metrics.groups.lock().unwrap() = vec![group("a", 10.0)];
+        tick(&mut ev, &cfg, 185 * S);
+        tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            *alerts.recorded.lock().unwrap(),
+            [change("a", Some(State::Firing), State::Ok, 185 * S)]
+        );
+    }
+
+    #[test]
+    fn schedules_by_interval_and_by_step() {
+        let (mut ev, metrics, _) = start(Alerts::default());
+        let cfg = config(vec![monitor(1)]);
+        let queries = || metrics.queries.lock().unwrap().len();
+        tick(&mut ev, &cfg, 125 * S);
+        tick(&mut ev, &cfg, 130 * S);
+        tick(&mut ev, &cfg, 135 * S);
+        assert_eq!(queries(), 1);
+        tick(&mut ev, &cfg, 185 * S);
+        assert_eq!(queries(), 2);
+        tick(&mut ev, &cfg, 65 * S);
+        assert_eq!(queries(), 3);
+    }
+
+    #[test]
+    fn a_removed_monitor_is_forgotten_once() {
+        let (mut ev, _, alerts) = start(Alerts::default());
+        tick(&mut ev, &config(vec![monitor(1)]), 125 * S);
+        tick(&mut ev, &config(Vec::new()), 135 * S);
+        tick(&mut ev, &config(Vec::new()), 145 * S);
+        assert_eq!(*alerts.forgotten.lock().unwrap(), ["hot"]);
+    }
+
+    #[test]
+    fn a_failed_record_leaves_memory_untouched_and_is_retried() {
+        let (mut ev, metrics, alerts) = start(Alerts::default());
+        let cfg = config(vec![monitor(1)]);
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        alerts.fail.store(true, Ordering::SeqCst);
+        let ticked = tick(&mut ev, &cfg, 125 * S);
+        assert!(ticked.changes.is_empty());
+        assert!(matches!(ticked.failures[..], [(_, Error::Store(_))]));
+        alerts.fail.store(false, Ordering::SeqCst);
+        let ticked = tick(&mut ev, &cfg, 135 * S);
+        assert_eq!(ticked.changes, [change("a", None, State::Firing, 135 * S)]);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_query_is_retried_on_the_same_step() {
+        let (mut ev, metrics, alerts) = start(Alerts::default());
+        let cfg = config(vec![monitor(1)]);
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        metrics.fail.store(true, Ordering::SeqCst);
+        let ticked = tick(&mut ev, &cfg, 125 * S);
+        assert!(matches!(ticked.failures[..], [(_, Error::Query(_))]));
+        metrics.fail.store(false, Ordering::SeqCst);
+        tick(&mut ev, &cfg, 135 * S);
+        assert_eq!(metrics.queries.lock().unwrap().len(), 2);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_absent_group_keeps_its_state() {
+        let (mut ev, metrics, alerts) = start(Alerts::default());
+        let cfg = config(vec![monitor(1)]);
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        tick(&mut ev, &cfg, 125 * S);
+        *metrics.groups.lock().unwrap() = Vec::new();
+        tick(&mut ev, &cfg, 185 * S);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
+        *metrics.groups.lock().unwrap() = vec![group("a", 10.0)];
+        tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            alerts.recorded.lock().unwrap()[1],
+            change("a", Some(State::Firing), State::Ok, 245 * S)
+        );
+    }
+
+    #[test]
+    fn group_keys_keep_value_types_apart() {
+        let key_of = |v: Option<AnyValue>| group_key(&[("k".into(), v)]);
+        let keys: HashSet<String> = [
+            None,
+            Some(AnyValue::Empty),
+            Some(AnyValue::String("1".into())),
+            Some(AnyValue::Int(1)),
+            Some(AnyValue::Double(1.0)),
+            Some(AnyValue::Double(f64::NAN)),
+            Some(AnyValue::Bool(true)),
+            Some(AnyValue::Bytes(vec![1])),
+        ]
+        .into_iter()
+        .map(key_of)
+        .collect();
+        assert_eq!(keys.len(), 8);
+        let a = ("a".to_string(), Some(AnyValue::Int(1)));
+        let b = ("b".to_string(), None);
+        assert_eq!(group_key(&[b.clone(), a.clone()]), group_key(&[a, b]));
+        assert_eq!(group_key(&[]), "{}");
+        assert_eq!(key("a"), r#"{"host":{"s":"a"}}"#);
+    }
+
+    #[test]
+    fn a_query_change_forgets_alerts_but_a_condition_change_keeps_them() {
+        let (mut ev, metrics, alerts) = start(Alerts::default());
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        let mut m = monitor(2);
+        tick(&mut ev, &config(vec![m.clone()]), 125 * S);
+        m.condition.threshold = 60.0;
+        tick(&mut ev, &config(vec![m.clone()]), 185 * S);
+        assert!(alerts.forgotten.lock().unwrap().is_empty());
+        assert!(
+            alerts
+                .recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.to == State::Ok)
+        );
+        tick(&mut ev, &config(vec![m.clone()]), 245 * S);
+        assert_eq!(
+            alerts.recorded.lock().unwrap().last().unwrap().to,
+            State::Firing
+        );
+
+        m.query.by = vec!["host".into(), "zone".into()];
+        tick(&mut ev, &config(vec![m]), 305 * S);
+        assert_eq!(*alerts.forgotten.lock().unwrap(), ["hot"]);
+    }
+
+    #[test]
+    fn a_firing_alert_survives_a_condition_change_and_a_query_change_forgets_it() {
+        let stored = Alerts::default();
+        stored.stored.lock().unwrap().push(Alert {
+            monitor: "hot".into(),
+            group: key("a"),
+            state: State::Firing,
+            since_unix_nano: 1,
+        });
+        let (mut ev, metrics, alerts) = start(stored);
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        let mut m = monitor(1);
+        m.condition.threshold = 80.0;
+        tick(&mut ev, &config(vec![m.clone()]), 125 * S);
+        m.condition.threshold = 60.0;
+        tick(&mut ev, &config(vec![m.clone()]), 185 * S);
+        assert!(alerts.recorded.lock().unwrap().is_empty());
+        assert!(alerts.forgotten.lock().unwrap().is_empty());
+
+        m.query.by = vec!["host".into(), "zone".into()];
+        tick(&mut ev, &config(vec![m]), 245 * S);
+        assert_eq!(*alerts.forgotten.lock().unwrap(), ["hot"]);
+        assert!(
+            alerts
+                .recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.from.is_none())
+        );
+    }
+}

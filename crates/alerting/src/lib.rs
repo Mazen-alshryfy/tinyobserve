@@ -3,6 +3,12 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Deserializer};
 use tinyobserve_telemetry::{Aggregation, AnyValue, MetricQuery};
 
+mod evaluate;
+mod evaluator;
+
+pub use evaluate::*;
+pub use evaluator::*;
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -102,6 +108,17 @@ pub enum Comparison {
 pub struct Condition {
     pub comparison: Comparison,
     pub threshold: f64,
+}
+
+impl Condition {
+    pub fn holds(&self, value: f64) -> bool {
+        match self.comparison {
+            Comparison::Gt => value > self.threshold,
+            Comparison::Ge => value >= self.threshold,
+            Comparison::Lt => value < self.threshold,
+            Comparison::Le => value <= self.threshold,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -224,6 +241,29 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_condition_holds_by_its_comparison_and_never_for_nan() {
+        let holds = |comparison, value| {
+            Condition {
+                comparison,
+                threshold: 5.0,
+            }
+            .holds(value)
+        };
+        assert!(holds(Comparison::Gt, 6.0) && !holds(Comparison::Gt, 5.0));
+        assert!(holds(Comparison::Ge, 5.0) && !holds(Comparison::Ge, 4.0));
+        assert!(holds(Comparison::Lt, 4.0) && !holds(Comparison::Lt, 5.0));
+        assert!(holds(Comparison::Le, 5.0) && !holds(Comparison::Le, 6.0));
+        for c in [
+            Comparison::Gt,
+            Comparison::Ge,
+            Comparison::Lt,
+            Comparison::Le,
+        ] {
+            assert!(!holds(c, f64::NAN));
+        }
+    }
 
     const FULL: &str = r#"
 [[connectors]]

@@ -478,9 +478,11 @@ dependencies = [
  "anyhow",
  "flate2",
  "prost",
+ "rusqlite",
  "serde",
  "serde_json",
  "tinyobserve-alerting",
+ "tinyobserve-alerting-sqlite",
  "tinyobserve-telemetry",
  "tinyobserve-telemetry-api",
  "tinyobserve-telemetry-otlp",
@@ -496,9 +498,19 @@ version = "0.3.0"
 dependencies = [
  "http",
  "serde",
+ "serde_json",
  "thiserror",
  "tinyobserve-telemetry",
  "toml",
+]
+
+[[package]]
+name = "tinyobserve-alerting-sqlite"
+version = "0.3.0"
+dependencies = [
+ "rusqlite",
+ "tinyobserve-alerting",
+ "tokio",
 ]
 
 [[package]]
