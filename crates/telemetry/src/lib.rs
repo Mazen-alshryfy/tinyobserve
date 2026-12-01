@@ -369,7 +369,7 @@ impl<S> Ingest<S> {
         }
     }
 
-    /// Handle on the counters of refused batches, shared with [`SelfMetrics`].
+    /// Handle on the counters of refused batches and set-aside records, shared with [`SelfMetrics`].
     pub fn counts(&self) -> Arc<IngestCounts> {
         Arc::clone(&self.counts)
     }
