@@ -35,6 +35,9 @@ pub struct Cursor {
 pub struct Page {
     /// Records of this page, newest first.
     pub records: Vec<LogRecord>,
+    /// Position of each record in `records`, same order and length. A search resumes strictly
+    /// after a cursor.
+    pub cursors: Vec<Cursor>,
     /// Where to resume the search.
     pub next: Option<Cursor>,
 }

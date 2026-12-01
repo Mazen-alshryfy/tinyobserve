@@ -22,7 +22,9 @@ use tinyobserve_telemetry::{LogStore, MetricStore, QueryError, Search, TraceStor
 use crate::config::Config;
 use crate::metrics::{encode_metrics, encode_names, parse_metrics_request, parse_names_request};
 use crate::traces::{encode_trace, encode_trace_page, parse_trace_request, parse_traces_request};
-use crate::{Alerts, Assets, MAX_BODY_BYTES, encode_page, parse_request, session};
+use crate::{
+    Alerts, Assets, MAX_BODY_BYTES, MAX_RESPONSE_BYTES, encode_page, parse_request, session,
+};
 
 const MAX_IN_FLIGHT: usize = 4;
 const JSON: &str = "application/json";
@@ -281,7 +283,7 @@ async fn search<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
         state.config.search_timeout_secs,
         "search timed out",
         state.search.logs(query, limit, after),
-        encode_page,
+        |page| encode_page(page, MAX_RESPONSE_BYTES),
     )
     .await
 }
