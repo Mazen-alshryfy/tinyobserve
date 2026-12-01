@@ -74,8 +74,8 @@ pub const MAX_METRIC_ROWS: usize = 2_000_000;
 /// Day files before the first day of a query that are searched for a baseline point.
 const BASELINE_DAYS: u64 = 1;
 
-/// Limits per `search` call, counted in stored bytes. JSON output can be larger than
-/// stored bytes (hex doubles `Bytes`, escaping up to 6x), so responses stay within that factor.
+/// Limits per `search` call, counted in stored bytes. They bound reading, not the response:
+/// the API caps the encoded log search response itself.
 #[derive(Debug, Clone, Copy)]
 pub struct Budget {
     pub rows: usize,
