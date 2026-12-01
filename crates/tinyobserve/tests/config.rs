@@ -150,6 +150,17 @@ fn example_config_is_refused_as_shipped() {
     assert!(out.stderr.contains("ingest.tokens[0]"), "{}", out.stderr);
 }
 
+#[test]
+fn container_config_is_refused_as_shipped() {
+    let container = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/config.container.toml"
+    );
+    let out = run(Path::new(container));
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("ingest.tokens[0]"), "{}", out.stderr);
+}
+
 fn next_line_containing(lines: &mpsc::Receiver<String>, needle: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
