@@ -216,7 +216,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, false);
     let start = now_nanos() - 3 * SEC;
-    let points: Vec<(u64, &str, i64)> = (0..330u64)
+    let points: Vec<(u64, &str, i64)> = (0..630u64)
         .flat_map(|n| {
             let time = start + n * SEC / 10;
             [(time, "a", 90), (time, "b", 10)]
@@ -240,11 +240,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     drop(server);
 
     let server = Server::start(&dir, ntfy.addr, false);
-    let start = now_nanos() - SEC;
-    let hot_b = (0..60u64)
-        .map(|n| temperature(start + n * SEC / 10, "b", 90))
-        .collect();
-    server.ingest_metrics(vec![gauge(hot_b)]);
+    feed(&server, "b", 90, now_nanos() - SEC, 60);
     // b firing proves the evaluator ran after the restart, so a stayed quiet on purpose.
     let mut a_again = false;
     let b_fired = server.wait_for(common::TIMEOUT, |line| {
@@ -324,13 +320,35 @@ impl FakeNtfy {
     }
 }
 
-fn hot(server: &Server, host: &str) {
-    let start = now_nanos() - 3 * SEC;
-    // Points reach into the future so a late flush still leaves data in the evaluated Step.
-    let points = (0..100u64)
-        .map(|n| temperature(start + n * SEC / 10, host, 90))
+/// Ingests one point every 0.1 s over `[from, from + secs)`.
+fn feed(server: &Server, host: &str, value: i64, from: u64, secs: u64) {
+    let points: Vec<_> = (0..secs * 10)
+        .map(|n| temperature(from + n * SEC / 10, host, value))
         .collect();
-    server.ingest_metrics(vec![gauge(points)]);
+    for batch in points.chunks(200) {
+        server.ingest_metrics(vec![gauge(batch.to_vec())]);
+    }
+}
+
+/// Feeds again every 2 s until `pick` accepts a log line.
+fn until_seen<T>(server: &Server, feed: impl Fn(), mut pick: impl FnMut(&str) -> Option<T>) -> T {
+    let end = Instant::now() + common::TIMEOUT;
+    while Instant::now() < end {
+        feed();
+        if let Some(found) = server.wait_for(Duration::from_secs(2), &mut pick) {
+            return found;
+        }
+    }
+    panic!("the expected log line never showed up");
+}
+
+fn group_created(line: &str) -> Option<()> {
+    (line.starts_with("alert hot ") && line.ends_with("ok -> ok")).then_some(())
+}
+
+// Points reach into the future so a late flush still leaves data in the evaluated Step.
+fn hot(server: &Server, host: &str) {
+    feed(server, host, 90, now_nanos() - 3 * SEC, 60);
 }
 
 fn cold(server: &Server, host: &str) {
@@ -406,11 +424,7 @@ fn start_firing(name: &str) -> Server {
     fs::create_dir_all(&dir).unwrap();
     let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
     // The evaluator reads only the last complete second, so the points reach into the future.
-    let start = now_nanos();
-    let hot = (0..200u64)
-        .map(|n| temperature(start + n * SEC / 10, "a", 90))
-        .collect();
-    server.ingest_metrics(vec![gauge(hot)]);
+    feed(&server, "a", 90, now_nanos(), 60);
     let fired = server.wait_for(common::TIMEOUT, fired("a"));
     assert!(fired.is_some(), "host a never fired");
     server
@@ -447,14 +461,14 @@ fn a_silent_host_goes_no_data_and_recovers() {
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, true);
 
-    cold(&server, "a");
+    until_seen(&server, || cold(&server, "a"), group_created);
     let no_data = server.wait_for(common::TIMEOUT, delivered_title("hot no data: host=a"));
     assert!(no_data.is_some(), "the silent host never went no data");
     let (status, body) = server.alerts(&[("authorization", "Bearer reader")]);
     assert_eq!(status, 200);
     assert_eq!(body["monitors"][0]["alerts"][0]["state"], "no_data");
 
-    cold(&server, "a");
+    feed(&server, "a", 10, now_nanos(), 60);
     let recovered = server.wait_for(common::TIMEOUT, delivered_title("hot recovered: host=a"));
     assert!(recovered.is_some(), "the host never recovered");
     let paged = ntfy.accepted("hot no data: host=a");
@@ -473,15 +487,10 @@ fn with_no_data_off_a_silent_host_sends_nothing() {
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, false);
 
-    cold(&server, "a");
-    let created = server.wait_for(common::TIMEOUT, |line| {
-        (line.starts_with("alert hot ") && line.ends_with("ok -> ok")).then_some(())
-    });
-    assert!(created.is_some(), "host a never appeared");
-    // Long enough for a silent Step to be judged if no_data were on.
-    thread::sleep(Duration::from_secs(4));
+    until_seen(&server, || cold(&server, "a"), group_created);
 
-    hot(&server, "b");
+    // b starts after a's last point, so b firing proves a silent Step was judged.
+    feed(&server, "b", 90, now_nanos() + 4 * SEC, 60);
     let mut saw_no_data = false;
     let b_fired = server.wait_for(common::TIMEOUT, |line| {
         saw_no_data |= line.ends_with("-> no_data");
