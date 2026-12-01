@@ -15,13 +15,29 @@ const REFUSED_REASONS: [&str; 4] = [
     "timestamp_out_of_range",
 ];
 
-/// Counts of what ingest refused since the process started, shared with [`SelfMetrics`].
+const SET_ASIDE_NAME: &str = "tinyobserve.ingest.set_aside";
+const SET_ASIDE_UNIT: &str = "{record}";
+const SET_ASIDE_REASONS: [&str; 2] = ["unsupported_point_kind", "invalid_span_id"];
+
+/// Why a record was set aside; the discriminant indexes `SET_ASIDE_REASONS`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SetAside {
+    UnsupportedPointKind,
+    InvalidSpanId,
+}
+
+/// Counts of what ingest refused or set aside since the process started, shared with [`SelfMetrics`].
 #[derive(Debug, Default)]
 pub struct IngestCounts {
     refused: [AtomicU64; REFUSED_REASONS.len()],
+    set_aside: [AtomicU64; SET_ASIDE_REASONS.len()],
 }
 
 impl IngestCounts {
+    pub(crate) fn set_aside(&self, reason: SetAside, records: u64) {
+        self.set_aside[reason as usize].fetch_add(records, Ordering::Relaxed);
+    }
+
     pub(crate) fn refused(&self, err: &Error) {
         let reason = match err {
             Error::DiskFull => 0,
@@ -33,14 +49,23 @@ impl IngestCounts {
     }
 
     pub(crate) fn points(&self, start_unix_nano: u64, now_unix_nano: u64) -> Vec<Point> {
-        sum_points(
+        let mut points = sum_points(
             REFUSED_NAME,
             REFUSED_UNIT,
             &REFUSED_REASONS,
             &self.refused,
             start_unix_nano,
             now_unix_nano,
-        )
+        );
+        points.extend(sum_points(
+            SET_ASIDE_NAME,
+            SET_ASIDE_UNIT,
+            &SET_ASIDE_REASONS,
+            &self.set_aside,
+            start_unix_nano,
+            now_unix_nano,
+        ));
+        points
     }
 }
 
@@ -200,8 +225,13 @@ mod tests {
     }
 
     fn assert_all_zero(points: &[Point]) {
-        for reason in REFUSED_REASONS {
-            assert_eq!(count_of(points, REFUSED_NAME, reason), Some(0), "{reason}");
+        for (name, reasons) in [
+            (REFUSED_NAME, &REFUSED_REASONS[..]),
+            (SET_ASIDE_NAME, &SET_ASIDE_REASONS[..]),
+        ] {
+            for reason in reasons {
+                assert_eq!(count_of(points, name, reason), Some(0), "{reason}");
+            }
         }
     }
 
@@ -211,10 +241,18 @@ mod tests {
         let metrics = SelfMetrics::new(Recorder::default(), counts, DiskGate::open(), 10);
         poll_ready(metrics.flush(20)).unwrap();
         let points = metrics.store.0.lock().unwrap();
-        assert_eq!(points.len(), REFUSED_REASONS.len());
+        assert_eq!(
+            points.len(),
+            REFUSED_REASONS.len() + SET_ASIDE_REASONS.len()
+        );
         assert_all_zero(&points);
         for point in points.iter() {
-            assert_eq!(&*point.unit, REFUSED_UNIT);
+            let unit = if &*point.name == REFUSED_NAME {
+                REFUSED_UNIT
+            } else {
+                SET_ASIDE_UNIT
+            };
+            assert_eq!(&*point.unit, unit);
             assert_eq!(point.start_time_unix_nano, 10);
             assert_eq!(point.time_unix_nano, 20);
             assert_eq!(

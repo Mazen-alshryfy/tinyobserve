@@ -158,12 +158,14 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
     };
     match batch {
         Batch::Logs(records) => ingest_reply(state.ingest.logs(records, received).await),
-        Batch::Metrics(points, set_aside) => {
-            metrics_reply(state.ingest.metrics(points, received).await, set_aside)
-        }
-        Batch::Traces(spans, set_aside) => {
-            traces_reply(state.ingest.traces(spans, received).await, set_aside)
-        }
+        Batch::Metrics(points, set_aside) => metrics_reply(
+            state.ingest.metrics(points, set_aside, received).await,
+            set_aside,
+        ),
+        Batch::Traces(spans, set_aside) => traces_reply(
+            state.ingest.traces(spans, set_aside, received).await,
+            set_aside,
+        ),
     }
 }
 
