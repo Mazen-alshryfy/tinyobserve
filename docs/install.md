@@ -548,10 +548,10 @@ Each state change is logged. The line is `alert {monitor} {group} {from} -> {to}
 Each Alert change writes one Notification per Connector of the Monitor. The Notifications go in `alerting.sqlite`, in the same transaction as the Alert change, so a crash never loses one. A Monitor with no `connectors` sends nothing.
 
 - A Notification is sent as an HTTP POST to the Connector `server` and `topic`. A firing Alert has `Priority: high` and a title such as `hot firing: host=a`. An Alert that goes to `no_data` has `Priority: high` and a title such as `hot no data: host=a`. A recovery has the default priority and a title such as `hot recovered: host=a`. An Alert that leaves `no_data` sends a recovery, or a firing Notification if it goes straight to `firing`.
-- A failed send is retried. The wait starts at 10 seconds, grows with the age of the Notification and stops growing at 1 hour. Notifications of one Connector are sent in order, so a Connector that is down delays its later Notifications.
-- A Notification that still fails 24 hours after it was created is dropped and logged.
+- Every failed send is retried, including a refused request such as a bad token. The wait starts at 10 seconds, grows with the age of the Notification and stops growing at 1 hour. Notifications of one Connector are sent in order, so a Connector that is down delays its later Notifications.
+- A Notification is given up at the first failed attempt at or after 24 hours from its creation. The 24 hours is a threshold, not a deadline. The give-up is logged. The Notification is kept and marked as failed, and the Alert list shows `notification_failed`. A given-up Notification is never sent again.
 - Delivery is at least once. If tinyobserve stops after ntfy accepted a Notification and before it recorded that, the Notification is sent again after the restart.
-- Alert changes and failed Notifications are kept for 30 days, then deleted.
+- Alert changes are kept for 30 days, then deleted. Failed Notifications are kept for 30 days from the give-up, then deleted.
 - An `https` server certificate is checked against the Mozilla root certificates built into tinyobserve. The system store (for example `/etc/ssl/certs`) is not read, so self-signed certificates and private CAs are not supported. A failed check is retried like any other failure, and the log names the error, for example `invalid peer certificate: UnknownIssuer`. The default `https` port is 443.
 
 Each outcome is logged:
@@ -592,7 +592,7 @@ curl -s -X POST http://127.0.0.1:8080/api/alerts \
 
 `state` is `ok`, `firing` or `no_data`. Monitors appear in config order, and the Alerts of a Monitor are sorted by `group`. A Monitor that has no Alert yet has an empty list. The Alerts of a Monitor that is no longer in the config are hidden. After a reload the list follows the new config at once, and the evaluator catches up at its next tick.
 
-`since_unix_nano` is a decimal string, like the timestamps of the other endpoints. It is the time of the last state change, or the time the Alert was created when it started as `ok`. `notification_failed` is `true` when the latest change of the Alert has a Notification that failed for good after 24 hours. The ingest token and a missing token both get a 401 response.
+`since_unix_nano` is a decimal string, like the timestamps of the other endpoints. It is the time of the last state change, or the time the Alert was created when it started as `ok`. `notification_failed` is `true` when the latest change of the Alert has a Notification that was given up, as described in "How Notifications are sent". The ingest token and a missing token both get a 401 response.
 
 #### Set a Connector token
 
