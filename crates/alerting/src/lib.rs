@@ -210,7 +210,7 @@ pub struct NtfyConnector {
 }
 
 /// An HTTP endpoint that receives each state change as a JSON POST.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookConnector {
     /// Unique name that monitors refer to.
@@ -220,6 +220,17 @@ pub struct WebhookConnector {
     /// Name of the environment variable that holds a Bearer token, if one is needed.
     #[serde(default)]
     pub token_env: Option<String>,
+}
+
+// The url can hold a secret, so Debug never prints it.
+impl std::fmt::Debug for WebhookConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookConnector")
+            .field("name", &self.name)
+            .field("url", &"<redacted>")
+            .field("token_env", &self.token_env)
+            .finish()
+    }
 }
 
 /// A config setting that failed validation, naming the setting and the problem.
@@ -551,6 +562,18 @@ token_env = "HOOK_TOKEN"
                 .unwrap_err()
                 .to_string()
                 .starts_with("alerting.connectors[0].token_env ")
+        );
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_webhook_url() {
+        let text = WEBHOOK.replace("hook?x=1", "hook/s3cret");
+        let config: Config = toml::from_str(&text).unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(
+            debug.contains("hook") && debug.contains("<redacted>"),
+            "{debug}"
         );
     }
 

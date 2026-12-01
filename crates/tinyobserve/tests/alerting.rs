@@ -592,8 +592,12 @@ fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
     );
 }
 
-fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(40);
+fn eventually<T>(attempt: impl FnMut() -> Option<T>) -> T {
+    eventually_within(Duration::from_secs(15), attempt)
+}
+
+fn eventually_within<T>(timeout: Duration, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + timeout;
     loop {
         if let Some(found) = attempt() {
             return found;
@@ -774,7 +778,7 @@ fn a_webhook_receives_a_firing_and_a_recovery_with_the_documented_body() {
     server.ingest_metrics(vec![gauge(hot)]);
     server.ingest_metrics(vec![gauge(cold)]);
 
-    let posts = eventually(|| {
+    let posts = eventually_within(Duration::from_secs(40), || {
         let posts = hook.raw(200);
         (posts.len() >= 2).then_some(posts)
     });
