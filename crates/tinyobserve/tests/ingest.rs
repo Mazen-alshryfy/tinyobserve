@@ -1736,3 +1736,127 @@ fn ingest_resumes_when_disk_space_is_freed() {
     eventually(|| (server.post_valid(&timonier_batch(&[&id])).status == 200).then_some(()));
     assert_eq!(correlation_ids(&server.stored()), [id]);
 }
+
+/// Points read from the day files while the server keeps running.
+#[cfg(feature = "fault-injection")]
+fn live_points(server: &Server) -> Vec<telemetry::Point> {
+    SqliteStore::open(&server.data_dir)
+        .and_then(|store| store.scan_metrics(0..i64::MAX as u64 + 1))
+        .unwrap_or_default()
+}
+
+/// The highest stored value of each own metric, keyed by name and `reason` label.
+#[cfg(feature = "fault-injection")]
+fn self_metric_maxima(
+    points: &[telemetry::Point],
+) -> std::collections::BTreeMap<(String, String), i64> {
+    let mut maxima = std::collections::BTreeMap::new();
+    for point in points {
+        let telemetry::PointValue::Sum {
+            value: telemetry::Number::Int(value),
+            monotonic: true,
+            temporality: telemetry::Temporality::Cumulative,
+        } = point.value
+        else {
+            panic!("unexpected self-metric value {:?}", point.value);
+        };
+        assert_eq!(
+            service_of(point),
+            &telemetry::AnyValue::String("tinyobserve".into())
+        );
+        let Some(telemetry::AnyValue::String(reason)) = point.attributes[0].value.clone() else {
+            panic!("missing reason label");
+        };
+        let slot = maxima
+            .entry((point.name.to_string(), reason))
+            .or_insert(value);
+        *slot = (*slot).max(value);
+    }
+    maxima
+}
+
+#[cfg(feature = "fault-injection")]
+fn launch_fast(test: &str) -> Server {
+    let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
+    Server::launch_with_env(
+        test,
+        LONG_TIMEOUT_SECS,
+        TEST_DISK_CAP_PERCENT,
+        &[FAST_TICKS],
+    )
+}
+
+#[cfg(feature = "fault-injection")]
+const SELF_METRIC_PAIRS: [(&str, &str); 6] = [
+    ("tinyobserve.ingest.refused", "disk_full"),
+    ("tinyobserve.ingest.refused", "storage_unavailable"),
+    ("tinyobserve.ingest.refused", "write_failed"),
+    ("tinyobserve.ingest.refused", "timestamp_out_of_range"),
+    ("tinyobserve.ingest.set_aside", "unsupported_point_kind"),
+    ("tinyobserve.ingest.set_aside", "invalid_span_id"),
+];
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn self_metrics_exist_at_zero_when_nothing_happened() {
+    let server = launch_fast("self_metrics_zero");
+    // Two full flushes written, so any self-counting would already show.
+    let points = eventually(|| {
+        let points = live_points(&server);
+        (points.len() >= 2 * SELF_METRIC_PAIRS.len()).then_some(points)
+    });
+    let maxima = self_metric_maxima(&points);
+    assert_eq!(maxima.len(), SELF_METRIC_PAIRS.len());
+    for (name, reason) in SELF_METRIC_PAIRS {
+        assert_eq!(maxima[&(name.to_owned(), reason.to_owned())], 0, "{reason}");
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn set_aside_and_refused_batches_are_counted_under_tinyobserve() {
+    let server = launch_fast("self_metrics_counts");
+    let now = now_nanos();
+
+    let metrics = export_metrics(vec![resource_metrics("timonier", set_aside_metrics(2, 3))]);
+    assert_eq!(partial_success(&server.post_metrics(&metrics)).0, 5);
+
+    let no_trace = Span {
+        trace_id: Vec::new(),
+        ..span(1, 2, 0, now)
+    };
+    let zero_span = Span {
+        span_id: vec![0; 8],
+        ..span(1, 3, 0, now)
+    };
+    let traces = export_traces(vec![resource_spans(
+        "timonier",
+        vec![span(1, 1, 0, now), no_trace, zero_span],
+    )]);
+    assert_eq!(trace_partial_success(&server.post_traces(&traces)).0, 2);
+
+    for _ in 0..2 {
+        let body = fault_batch(tinyobserve_telemetry_sqlite::FAIL_WRITE);
+        assert_eq!(server.post_valid(&body).status, 503);
+    }
+    let out_of_range = export(vec![timonier_record(0, &unique_id(), u64::MAX, 0)]);
+    assert_eq!(server.post_valid(&out_of_range).status, 400);
+
+    let wanted = [
+        ("tinyobserve.ingest.set_aside", "unsupported_point_kind", 5),
+        ("tinyobserve.ingest.set_aside", "invalid_span_id", 2),
+        ("tinyobserve.ingest.refused", "write_failed", 2),
+        ("tinyobserve.ingest.refused", "timestamp_out_of_range", 1),
+        ("tinyobserve.ingest.refused", "disk_full", 0),
+        ("tinyobserve.ingest.refused", "storage_unavailable", 0),
+    ];
+    eventually(|| {
+        let maxima = self_metric_maxima(&live_points(&server));
+        wanted
+            .iter()
+            .all(|(name, reason, value)| {
+                maxima.get(&((*name).to_owned(), (*reason).to_owned())) == Some(value)
+            })
+            .then_some(())
+    });
+}

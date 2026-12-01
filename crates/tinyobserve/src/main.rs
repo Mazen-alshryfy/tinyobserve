@@ -9,7 +9,9 @@ use crate::config::Config;
 use tinyobserve_alerting::{AlertStore, Dispatched, Evaluator, KEEP, Outbox, dispatch};
 use tinyobserve_alerting_ntfy::NtfyNotifier;
 use tinyobserve_alerting_sqlite::SqliteAlertStore;
-use tinyobserve_telemetry::{DiskCap, DiskSpace, Ingest, PartitionStore, Retention, Search};
+use tinyobserve_telemetry::{
+    DiskCap, DiskSpace, Ingest, PartitionStore, Retention, Search, SelfMetrics,
+};
 use tinyobserve_telemetry_sqlite::SqliteLogStore;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -18,6 +20,7 @@ const RETENTION_INTERVAL: Duration = Duration::from_hours(1);
 const DISK_CAP_INTERVAL: Duration = Duration::from_secs(10);
 const EVALUATION_INTERVAL: Duration = Duration::from_secs(1);
 const PRUNE_INTERVAL: Duration = Duration::from_hours(1);
+const SELF_METRICS_INTERVAL: Duration = Duration::from_mins(1);
 
 // Test-only tick override.
 #[cfg(all(feature = "fault-injection", debug_assertions))]
@@ -181,7 +184,18 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     });
     eprintln!("alerting loaded ({})", counts(&live_alerting.borrow()));
     let ingest_addr = config.ingest.listen;
-    let ingest_service = Ingest::new(store.clone(), gate);
+    let ingest_service = Ingest::new(store.clone(), gate.clone());
+    let self_metrics = SelfMetrics::new(store.clone(), ingest_service.counts(), gate, now_nanos());
+    runtime.spawn(async move {
+        let period = interval(SELF_METRICS_INTERVAL);
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        loop {
+            ticks.tick().await;
+            if let Err(err) = self_metrics.flush(now_nanos()).await {
+                eprintln!("self-metrics flush failed: {err}");
+            }
+        }
+    });
     let ingest = async move {
         tinyobserve_telemetry_otlp::serve(config.ingest, ingest_service)
             .await
