@@ -14,7 +14,6 @@ Consequences:
 
 - A change to an environment variable needs a restart, because a reload only rereads the config file.
 - A manual install must refresh the unit file and run `systemctl daemon-reload`, or `reload` does not copy the config.
-- The unit never serves TLS or non-loopback traffic by itself.
 
 ## Considered Options
 
