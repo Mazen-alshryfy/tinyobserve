@@ -10,7 +10,10 @@ use tokio::sync::oneshot;
 use crate::FAKE_DISK_USAGE;
 use crate::days::{day_index, day_name};
 use crate::schema::{METRICS_SCHEMA, SCHEMA, TRACES_SCHEMA};
-use crate::{Dropped, Error, Job, NANOS_PER_DAY, STATEMENT_DEADLINE, SqliteLogStore, SqliteStore};
+use crate::{
+    Dropped, DroppedOldest, Error, Job, NANOS_PER_DAY, STATEMENT_DEADLINE, SqliteLogStore,
+    SqliteStore,
+};
 use tinyobserve_telemetry::{self as telemetry, Signal};
 
 pub(crate) const MAIN_EXT: &str = "sqlite";
@@ -237,9 +240,9 @@ impl SqliteStore {
         Ok(Dropped::Days(expired.len()))
     }
 
-    /// Deletes the oldest day found across all signals, from every signal that has it.
-    /// Never deletes today or later days. Returns the deleted day index, or `None`.
-    pub fn drop_oldest(&mut self, now_unix_nano: u64) -> Result<Option<u64>, Error> {
+    /// Deletes the oldest day before today across all signals, from every signal that has it.
+    /// Refuses when that day is the newest stored day, which points at a wrong clock.
+    pub fn drop_oldest(&mut self, now_unix_nano: u64) -> Result<DroppedOldest, Error> {
         let files = Arc::clone(&self.files);
         let _guard = lock(&files);
         let today = now_unix_nano / NANOS_PER_DAY;
@@ -255,8 +258,17 @@ impl SqliteStore {
             .filter(|index| *index < today)
             .min()
         else {
-            return Ok(None);
+            return Ok(DroppedOldest::Nothing);
         };
+        let newest = inventories
+            .iter()
+            .flat_map(|(_, days)| days.iter())
+            .filter(|(_, owned)| owned.contains(&MAIN_EXT))
+            .map(|(index, _)| *index)
+            .max();
+        if newest == Some(oldest) {
+            return Ok(DroppedOldest::Refused(oldest));
+        }
 
         self.connections.clear();
         for (dir, days) in &inventories {
@@ -264,7 +276,7 @@ impl SqliteStore {
                 remove_day(dir, oldest, owned)?;
             }
         }
-        Ok(Some(oldest))
+        Ok(DroppedOldest::Day(oldest))
     }
 
     // Sidecars left by a deleted day would be replayed into a fresh file of the same name.

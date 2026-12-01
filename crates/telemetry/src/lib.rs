@@ -342,8 +342,8 @@ pub trait PartitionStore: Send + Sync {
         now_unix_nano: u64,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
-    /// Drops every signal's files of the oldest day before today. Returns false when no such
-    /// day is left. Never drops today.
+    /// Drops every signal's files of the oldest day before today. Returns false when no such day
+    /// is left or when it is the newest stored day. Never drops today.
     fn drop_oldest_day(
         &self,
         now_unix_nano: u64,
