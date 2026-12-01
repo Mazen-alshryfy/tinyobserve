@@ -421,7 +421,7 @@ The summary covers the whole trace, not only the spans that match:
 - `start_unix_nano` is the earliest span start. `duration_nanos` is the latest span end minus that start, and 0 when the result would be negative.
 - `error` is `true` when any span has status code 2.
 - `root` is the span with no parent, or with a parent ID of only zero bytes. When there are several, the earliest wins. `root.service` is `null` when the root has no string `service.name`. `root` is `null` when no such span is stored.
-- `incomplete` is `true` when `root` is `null`, or when a span has a parent that is not stored. Retention deletes whole days, so a trace that crosses midnight can lose its older part. A get response is also `incomplete` when it is `truncated`.
+- `incomplete` is `true` when `root` is `null`, or when a span has a parent that is not stored. Retention deletes whole days, so a trace whose spans start on different UTC days can lose its older part. A get response is also `incomplete` when it is `truncated`.
 
 #### How search works
 
@@ -454,7 +454,7 @@ Edit `/etc/tinyobserve/config.toml`, then restart:
 sudo systemctl restart tinyobserve
 ```
 
-The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal. Traces follow `traces_retention_days`. A day file holds the spans that started that day, so a trace that crosses midnight lives in two day files, and the older one can be deleted first.
+The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal. Traces follow `traces_retention_days`. A day file holds the spans that started that day, so a trace whose spans start on different UTC days is split across day files, and the older one can be deleted first. A single span that crosses midnight stays in one file.
 
 `disk_cap_percent` (80 by default, 1 to 99) is the share of the filesystem holding `storage.data_dir` that may be used. It is measured like `df`, so it is not a limit on the bytes tinyobserve itself writes. tinyobserve checks it at startup and every 10 seconds. Above the cap, it deletes the oldest UTC day of any signal first, with that day's files for all signals, until use is back under the cap. It never deletes today's data, even for a signal whose other days are gone. If only today's data is left and the disk is still above the cap, collectors get 503 with `Retry-After: 10` and nothing is written. The collector exporter retries from its sending queue, and ingest resumes by itself once space is freed. Ingest is also refused until the first measurement succeeds. Use can pass the cap by up to 10 seconds of ingest, so leave margin.
 

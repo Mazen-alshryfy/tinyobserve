@@ -81,7 +81,7 @@ _Avoid_: facet, series (for the result)
 ### Traces
 
 **Trace**:
-All Spans sharing one trace ID. A Trace that crosses midnight is stored in two day files.
+All Spans sharing one trace ID. A Trace whose Spans start on different UTC days is split across day files.
 _Avoid_: transaction, request
 
 **Span**:
