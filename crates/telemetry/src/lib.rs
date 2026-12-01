@@ -11,6 +11,8 @@ mod disk;
 pub use disk::*;
 mod retention;
 pub use retention::*;
+mod self_metrics;
+pub use self_metrics::*;
 mod tokens;
 pub use tokens::*;
 mod traces;
@@ -354,18 +356,36 @@ pub trait PartitionStore: Send + Sync {
 pub struct Ingest<S> {
     store: S,
     gate: DiskGate,
+    counts: Arc<IngestCounts>,
 }
 
 impl<S> Ingest<S> {
     /// Wraps `store`; every write is refused while `gate` is full.
     pub fn new(store: S, gate: DiskGate) -> Self {
-        Self { store, gate }
+        Self {
+            store,
+            gate,
+            counts: Arc::default(),
+        }
+    }
+
+    /// Handle on the counters of refused batches, shared with [`SelfMetrics`].
+    pub fn counts(&self) -> Arc<IngestCounts> {
+        Arc::clone(&self.counts)
     }
 }
 
 impl<S: MetricStore> Ingest<S> {
     /// Fills a zero point time with `received_unix_nano`, rejects timestamps above `i64::MAX`, then appends. Empty input is a no-op.
-    pub async fn metrics(
+    pub async fn metrics(&self, points: Vec<Point>, received_unix_nano: u64) -> Result<(), Error> {
+        let result = self.append_metrics(points, received_unix_nano).await;
+        if let Err(err) = &result {
+            self.counts.refused(err);
+        }
+        result
+    }
+
+    async fn append_metrics(
         &self,
         mut points: Vec<Point>,
         received_unix_nano: u64,
@@ -392,7 +412,19 @@ impl<S: MetricStore> Ingest<S> {
 
 impl<S: TraceStore> Ingest<S> {
     /// Fills a zero start time from the end time, then `received_unix_nano`, rejects timestamps above `i64::MAX`, then appends. Empty input is a no-op.
-    pub async fn traces(&self, mut spans: Vec<Span>, received_unix_nano: u64) -> Result<(), Error> {
+    pub async fn traces(&self, spans: Vec<Span>, received_unix_nano: u64) -> Result<(), Error> {
+        let result = self.append_traces(spans, received_unix_nano).await;
+        if let Err(err) = &result {
+            self.counts.refused(err);
+        }
+        result
+    }
+
+    async fn append_traces(
+        &self,
+        mut spans: Vec<Span>,
+        received_unix_nano: u64,
+    ) -> Result<(), Error> {
         if spans.is_empty() {
             return Ok(());
         }
@@ -420,6 +452,18 @@ impl<S: TraceStore> Ingest<S> {
 impl<S: LogStore> Ingest<S> {
     /// Fills a zero time from the observed time, then `received_unix_nano`, rejects times above `i64::MAX`, then appends. Empty input is a no-op.
     pub async fn logs(
+        &self,
+        records: Vec<LogRecord>,
+        received_unix_nano: u64,
+    ) -> Result<(), Error> {
+        let result = self.append_logs(records, received_unix_nano).await;
+        if let Err(err) = &result {
+            self.counts.refused(err);
+        }
+        result
+    }
+
+    async fn append_logs(
         &self,
         mut records: Vec<LogRecord>,
         received_unix_nano: u64,
@@ -1238,5 +1282,99 @@ mod tests {
         let spans = vec![span(1, i64::MAX as u64 + 1)];
         let (result, _) = ingest_spans(DiskGate::default(), spans, 9);
         assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+    }
+
+    struct FailingMetrics(fn() -> Error);
+
+    impl MetricStore for FailingMetrics {
+        fn append(&self, _: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send {
+            std::future::ready(Err((self.0)()))
+        }
+
+        fn aggregate(
+            &self,
+            _: MetricQuery,
+        ) -> impl Future<Output = Result<MetricResult, QueryError>> + Send {
+            std::future::ready(Err(QueryError::StorageUnavailable))
+        }
+
+        fn names(
+            &self,
+            _: u64,
+            _: u64,
+            _: usize,
+        ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send {
+            std::future::ready(Err(QueryError::StorageUnavailable))
+        }
+    }
+
+    /// Refused counts, one per reason, in the order of `REFUSED_REASONS`.
+    fn refused_counts(counts: &IngestCounts) -> [i64; 4] {
+        let points = counts.points(0, 0);
+        [
+            "disk_full",
+            "storage_unavailable",
+            "write_failed",
+            "timestamp_out_of_range",
+        ]
+        .map(|reason| {
+            crate::self_metrics::count_of(&points, "tinyobserve.ingest.refused", reason).unwrap()
+        })
+    }
+
+    #[test]
+    fn refused_batches_are_counted_per_reason() {
+        let closed = Ingest::new(MetricFake::default(), DiskGate::default());
+        let _ = poll_ready(closed.metrics(vec![point(1, 0)], 9));
+        assert_eq!(refused_counts(&closed.counts()), [1, 0, 0, 0]);
+
+        let bad_time = Ingest::new(MetricFake::default(), DiskGate::open());
+        let _ = poll_ready(bad_time.metrics(vec![point(i64::MAX as u64 + 1, 0)], 9));
+        assert_eq!(refused_counts(&bad_time.counts()), [0, 0, 0, 1]);
+
+        let unavailable = Ingest::new(
+            FailingMetrics(|| Error::StorageUnavailable),
+            DiskGate::open(),
+        );
+        let _ = poll_ready(unavailable.metrics(vec![point(1, 0)], 9));
+        assert_eq!(refused_counts(&unavailable.counts()), [0, 1, 0, 0]);
+
+        let failed = Ingest::new(
+            FailingMetrics(|| Error::WriteFailed("boom".into())),
+            DiskGate::open(),
+        );
+        let _ = poll_ready(failed.metrics(vec![point(1, 0)], 9));
+        let _ = poll_ready(failed.metrics(vec![point(1, 0)], 9));
+        assert_eq!(refused_counts(&failed.counts()), [0, 0, 2, 0]);
+    }
+
+    #[test]
+    fn logs_and_traces_refusals_are_counted() {
+        let logs = Ingest::new(Fake::default(), DiskGate::default());
+        let _ = poll_ready(logs.logs(vec![log(1, 0)], 9));
+        assert_eq!(refused_counts(&logs.counts()), [1, 0, 0, 0]);
+
+        let traces = Ingest::new(TraceFake::default(), DiskGate::open());
+        let _ = poll_ready(traces.traces(vec![span(1, i64::MAX as u64 + 1)], 9));
+        assert_eq!(refused_counts(&traces.counts()), [0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn accepted_and_empty_batches_count_nothing() {
+        let metrics = Ingest::new(MetricFake::default(), DiskGate::open());
+        poll_ready(metrics.metrics(vec![point(1, 0)], 9)).unwrap();
+        poll_ready(metrics.metrics(Vec::new(), 9)).unwrap();
+        assert_eq!(refused_counts(&metrics.counts()), [0; 4]);
+
+        let closed = Ingest::new(MetricFake::default(), DiskGate::default());
+        poll_ready(closed.metrics(Vec::new(), 9)).unwrap();
+        assert_eq!(refused_counts(&closed.counts()), [0; 4]);
+
+        let logs = Ingest::new(Fake::default(), DiskGate::open());
+        poll_ready(logs.logs(vec![log(1, 0)], 9)).unwrap();
+        let traces = Ingest::new(TraceFake::default(), DiskGate::open());
+        poll_ready(traces.traces(vec![span(1, 2)], 9)).unwrap();
+        assert_eq!(refused_counts(&logs.counts()), [0; 4]);
+        assert_eq!(refused_counts(&traces.counts()), [0; 4]);
     }
 }
