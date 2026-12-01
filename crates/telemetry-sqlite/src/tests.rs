@@ -3129,3 +3129,43 @@ fn many_non_matching_series_do_not_hit_the_series_limit() {
         .unwrap();
     assert_eq!(first_values(&result), vec![Some(3.0)]);
 }
+
+fn put_bytes(dir: &Path, file: &str, len: usize) {
+    fs::write(dir.join(file), vec![b'x'; len]).unwrap();
+}
+
+#[test]
+fn stored_bytes_counts_owned_files_only() {
+    let store = SqliteStore::open(&temp_dir("stored_bytes_owned")).unwrap();
+    let logs = logs_dir(&store);
+    put_bytes(&logs, "2026-01-01.sqlite", 10);
+    put_bytes(&logs, "2026-01-01.sqlite-wal", 5);
+    put_bytes(&logs, "2026-01-01.sqlite-shm", 3);
+    put_bytes(&logs, "notes.txt", 100);
+    fs::create_dir(logs.join("2026-01-02.sqlite")).unwrap();
+    put_bytes(&store.root.join("traces"), "2026-01-01.sqlite", 7);
+    assert_eq!(store.stored_bytes().unwrap(), [18, 0, 7]);
+}
+
+#[test]
+fn stored_bytes_includes_future_days() {
+    let store = SqliteStore::open(&temp_dir("stored_bytes_future")).unwrap();
+    put_bytes(
+        &logs_dir(&store),
+        &format!("{}.sqlite", day_name(100_000)),
+        9,
+    );
+    assert_eq!(store.stored_bytes().unwrap(), [9, 0, 0]);
+}
+
+#[test]
+fn stored_bytes_follows_a_dropped_day() {
+    let mut store = SqliteStore::open(&temp_dir("stored_bytes_drop")).unwrap();
+    let dir = logs_dir(&store);
+    put_bytes(&dir, &format!("{}.sqlite", day_name(1)), 10);
+    put_bytes(&dir, &format!("{}.sqlite-wal", day_name(1)), 4);
+    put_bytes(&dir, &format!("{}.sqlite", day_name(2)), 20);
+    assert_eq!(store.stored_bytes().unwrap(), [34, 0, 0]);
+    assert_eq!(drop_logs(&mut store, 2 * DAY, 10 * DAY), Dropped::Days(1));
+    assert_eq!(store.stored_bytes().unwrap(), [20, 0, 0]);
+}
