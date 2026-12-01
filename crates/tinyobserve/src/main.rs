@@ -150,9 +150,10 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
         let mut ticks = tokio::time::interval(EVALUATION_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_prune: Option<tokio::time::Instant> = None;
+        let prune_every = interval(PRUNE_INTERVAL);
         loop {
             ticks.tick().await;
-            if last_prune.is_none_or(|at| at.elapsed() >= PRUNE_INTERVAL) {
+            if last_prune.is_none_or(|at| at.elapsed() >= prune_every) {
                 last_prune = Some(tokio::time::Instant::now());
                 let before = now_nanos().saturating_sub(KEEP.as_nanos() as u64);
                 if let Err(err) = alert_store.prune(before).await {

@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -21,6 +21,7 @@ const SEC: u64 = 1_000_000_000;
 
 struct Server {
     child: Child,
+    dir: PathBuf,
     ingest: SocketAddr,
     api: SocketAddr,
     lines: Receiver<String>,
@@ -28,6 +29,10 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path, ntfy: SocketAddr, no_data: bool) -> Server {
+        Server::start_with_env(dir, ntfy, no_data, &[])
+    }
+
+    fn start_with_env(dir: &Path, ntfy: SocketAddr, no_data: bool, env: &[(&str, &str)]) -> Server {
         let no_data = if no_data { "" } else { "no_data = false\n" };
         let config = dir.join("config.toml");
         fs::write(
@@ -43,6 +48,7 @@ impl Server {
             .arg("--config")
             .arg(&config)
             .env("NTFY_TOKEN", "secret")
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -58,6 +64,7 @@ impl Server {
         });
         let mut server = Server {
             child,
+            dir: dir.to_path_buf(),
             ingest: "127.0.0.1:0".parse().unwrap(),
             api: "127.0.0.1:0".parse().unwrap(),
             lines,
@@ -91,6 +98,25 @@ impl Server {
                 Err(RecvTimeoutError::Disconnected) => panic!("server exited"),
             }
         }
+    }
+
+    /// Rewrites the config, sends SIGHUP and returns the "config reloaded" log line.
+    fn reload(&self, edit: impl FnOnce(&str) -> String) -> String {
+        let path = self.dir.join("config.toml");
+        let before = fs::read_to_string(&path).unwrap();
+        let after = edit(&before);
+        assert_ne!(before, after, "the edit changed nothing");
+        fs::write(&path, after).unwrap();
+        let pid = self.child.id().to_string();
+        let status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+        assert!(status.success());
+        let line = self
+            .wait_for(Duration::from_secs(10), |line| {
+                line.starts_with("config reload").then(|| line.to_string())
+            })
+            .expect("no config reload line");
+        assert!(line.starts_with("config reloaded ("), "{line}");
+        line
     }
 
     fn ingest_metrics(&self, metrics: Vec<Metric>) {
@@ -508,4 +534,173 @@ fn with_no_data_off_a_silent_host_sends_nothing() {
     assert!(b_fired.is_some(), "host b was never notified");
     assert!(!saw_no_data, "host a went no data");
     assert!(ntfy.accepted("hot no data: host=a").is_empty());
+}
+
+#[test]
+fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_added_monitor");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ntfy = FakeNtfy::start(200);
+    let server = Server::start(&dir, ntfy.addr, false);
+
+    let sent = Instant::now();
+    let line = server.reload(|config| {
+        format!(
+            "{config}\n[[alerting.monitors]]\nname = \"quiet\"\ninterval_secs = 1\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"silent\", aggregation = \"max\", step_secs = 5 }}\n"
+        )
+    });
+    assert_eq!(line, "config reloaded (monitors: 2, connectors: 1)");
+
+    let judged = server.wait_for(Duration::from_secs(20), |line| {
+        line.starts_with("alert quiet ").then(|| line.to_string())
+    });
+    assert_eq!(
+        judged.as_deref(),
+        Some("alert quiet {} ok -> no_data"),
+        "the added monitor was never evaluated"
+    );
+    assert!(
+        sent.elapsed() >= Duration::from_secs(5),
+        "judged before a full Step"
+    );
+}
+
+fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(found) = attempt() {
+            return found;
+        }
+        assert!(Instant::now() < end, "condition never became true");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn count(db: &Path, sql: &str) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_query_changed_on_sighup_forgets_the_firing_alert() {
+    let server = start_firing("alerting_query_change");
+    let reader = [("authorization", "Bearer reader")];
+    let (_, body) = server.alerts(&reader);
+    assert_eq!(body["monitors"][0]["alerts"][0]["state"], "firing");
+
+    let line = server.reload(|c| c.replace("metric = \"temp\"", "metric = \"temp2\""));
+    assert_eq!(line, "config reloaded (monitors: 1, connectors: 1)");
+
+    eventually(|| {
+        let (status, body) = server.alerts(&reader);
+        (status == 200 && body["monitors"][0]["alerts"] == serde_json::json!([])).then_some(())
+    });
+    let db = server.dir.join("data").join("alerting.sqlite");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM alerts WHERE monitor = 'hot'"),
+        0
+    );
+}
+
+#[test]
+fn a_notification_failing_for_24_hours_is_marked_failed() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_gave_up");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ntfy = FakeNtfy::start(500);
+    let server = Server::start(&dir, ntfy.addr, false);
+    hot(&server, "a");
+    let retrying = server.wait_for(Duration::from_secs(15), |line| {
+        line.starts_with("notification 1 to phone failed, retrying")
+            .then_some(())
+    });
+    assert!(retrying.is_some(), "the failed send was never logged");
+    drop(server);
+
+    // Age the notification and its alert together so the join on created = since still matches.
+    let db = dir.join("data").join("alerting.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let aged = (25 * 3600 * SEC) as i64;
+    let notifications = conn
+        .execute(
+            "UPDATE notifications SET created = created - ?1, next_at = 0",
+            [aged],
+        )
+        .unwrap();
+    assert_eq!(notifications, 1);
+    let alerts = conn
+        .execute("UPDATE alerts SET since = since - ?1", [aged])
+        .unwrap();
+    assert_eq!(alerts, 1);
+    drop(conn);
+
+    let server = Server::start(&dir, ntfy.addr, false);
+    let body = eventually(|| {
+        let (_, body) = server.alerts(&[("authorization", "Bearer reader")]);
+        (body["monitors"][0]["alerts"][0]["notification_failed"] == true).then_some(body)
+    });
+    assert_eq!(body["monitors"][0]["alerts"][0]["state"], "firing");
+    drop(server);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM notifications WHERE failed = 1"),
+        1
+    );
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn the_periodic_cleanup_drops_month_old_history() {
+    const DAY: i64 = 86_400 * SEC as i64;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_prune");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ntfy = FakeNtfy::start(200);
+    let server = Server::start_with_env(
+        &dir,
+        ntfy.addr,
+        false,
+        &[("TINYOBSERVE_FAULT_TICK_MS", "100")],
+    );
+    let db = server.dir.join("data").join("alerting.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (old, young) = (now_nanos() as i64 - 31 * DAY, now_nanos() as i64 - 29 * DAY);
+    let change = "INSERT INTO changes (monitor, group_labels, from_state, to_state, time) \
+                  VALUES (?1, '{}', 'ok', 'firing', ?2)";
+    let failed = "INSERT INTO notifications \
+                  (connector, monitor, group_labels, labels, to_state, created, next_at, failed) \
+                  VALUES ('phone', ?1, '{}', '{}', 'firing', ?2, ?3, 1)";
+
+    // The first prune can race with startup, so wait for one that ran after it.
+    conn.execute(change, ("marker", old)).unwrap();
+    eventually(|| {
+        let left = count(&db, "SELECT COUNT(*) FROM changes WHERE monitor = 'marker'");
+        (left == 0).then_some(())
+    });
+
+    conn.execute(change, ("old", old)).unwrap();
+    conn.execute(change, ("young", young)).unwrap();
+    conn.execute(failed, ("old", old - DAY, old)).unwrap();
+    conn.execute(failed, ("young", young - DAY, young)).unwrap();
+    eventually(|| {
+        let left = count(
+            &db,
+            "SELECT (SELECT COUNT(*) FROM changes WHERE monitor = 'old') \
+             + (SELECT COUNT(*) FROM notifications WHERE monitor = 'old')",
+        );
+        (left == 0).then_some(())
+    });
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM changes WHERE monitor = 'young'"),
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM notifications WHERE monitor = 'young' AND failed = 1"
+        ),
+        1
+    );
 }
