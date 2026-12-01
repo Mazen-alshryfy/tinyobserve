@@ -283,10 +283,7 @@ impl SqliteLogStore {
                                 eprintln!("disk cap deleted {}", day_name(day));
                                 Ok(true)
                             }
-                            Ok(DroppedOldest::Nothing) => {
-                                cap_refused = false;
-                                Ok(false)
-                            }
+                            Ok(DroppedOldest::Nothing) => Ok(false),
                             Ok(DroppedOldest::Refused(day)) => {
                                 if !cap_refused {
                                     eprintln!(
