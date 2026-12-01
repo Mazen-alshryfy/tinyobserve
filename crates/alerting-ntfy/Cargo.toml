@@ -1,0 +1,15 @@
+[package]
+name = "tinyobserve-alerting-ntfy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "client"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tinyobserve-alerting = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "time"] }

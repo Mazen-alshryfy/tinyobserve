@@ -29,7 +29,7 @@ disk_cap_percent = 80
 # The token is never written in this file.
 #[[alerting.connectors]]
 #name = "phone"
-#server = "https://ntfy.sh"
+#server = "http://ntfy.lan:2586"
 #topic = "replace-with-your-topic"
 #token_env = "NTFY_TOKEN"
 #

@@ -5,9 +5,11 @@ use tinyobserve_telemetry::{Aggregation, AnyValue, MetricQuery};
 
 mod evaluate;
 mod evaluator;
+mod notify;
 
 pub use evaluate::*;
 pub use evaluator::*;
+pub use notify::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]

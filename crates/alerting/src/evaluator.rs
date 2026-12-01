@@ -208,6 +208,8 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
                     from: prev.map(|p| p.state),
                     to: next,
                     at_unix_nano: now,
+                    connectors: unique_connectors(monitor),
+                    labels: display_labels(&group.labels),
                 });
             }
             done.groups.push((
@@ -220,6 +222,42 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
         }
         Ok(Some(done))
     }
+}
+
+fn unique_connectors(monitor: &Monitor) -> Vec<String> {
+    let mut seen = HashSet::new();
+    monitor
+        .connectors
+        .iter()
+        .filter(|name| seen.insert(name.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// `host=a, zone=eu` sorted by key. Control characters are stripped because it goes in an HTTP header.
+fn display_labels(labels: &[(String, Option<AnyValue>)]) -> String {
+    let sorted: BTreeMap<&str, String> = labels
+        .iter()
+        .map(|(key, value)| {
+            let text = match value {
+                None => "(none)".to_string(),
+                Some(AnyValue::String(s)) => s.clone(),
+                Some(AnyValue::Int(i)) => i.to_string(),
+                Some(AnyValue::Double(d)) => d.to_string(),
+                Some(AnyValue::Bool(b)) => b.to_string(),
+                Some(other) => format!("{other:?}"),
+            };
+            (key.as_str(), text)
+        })
+        .collect();
+    sorted
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 /// Type-tagged canonical JSON of the `by` labels, a storage identity and not a display format.
@@ -408,7 +446,36 @@ mod tests {
             from,
             to,
             at_unix_nano: at,
+            connectors: Vec::new(),
+            labels: format!("host={host}"),
         }
+    }
+
+    #[test]
+    fn labels_are_sorted_and_printable() {
+        let s = |v: &str| Some(AnyValue::String(v.into()));
+        assert_eq!(display_labels(&[]), "");
+        let labels = vec![
+            ("zone".to_string(), s("eu")),
+            ("host".to_string(), s("a\r\nb")),
+            ("gone".to_string(), None),
+            ("n".to_string(), Some(AnyValue::Int(3))),
+            ("d".to_string(), Some(AnyValue::Double(1.5))),
+        ];
+        assert_eq!(
+            display_labels(&labels),
+            "d=1.5, gone=(none), host=ab, n=3, zone=eu"
+        );
+    }
+
+    #[test]
+    fn repeated_connector_names_yield_one_entry() {
+        let (mut ev, metrics, _) = start(Alerts::default());
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        let mut m = monitor(1);
+        m.connectors = vec!["x".into(), "y".into(), "x".into()];
+        let ticked = tick(&mut ev, &config(vec![m]), 125 * S);
+        assert_eq!(ticked.changes[0].connectors, ["x", "y"]);
     }
 
     #[test]

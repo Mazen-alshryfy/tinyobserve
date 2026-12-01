@@ -1,9 +1,11 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,12 +27,12 @@ struct Server {
 }
 
 impl Server {
-    fn start(dir: &Path) -> Server {
+    fn start(dir: &Path, ntfy: SocketAddr) -> Server {
         let config = dir.join("config.toml");
         fs::write(
             &config,
             format!(
-                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = 99\n\n[[alerting.monitors]]\nname = \"hot\"\ninterval_secs = 1\nconnectors = []\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"temp\", by = [\"host\"], aggregation = \"max\", step_secs = 1 }}\n",
+                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = 99\n\n[[alerting.connectors]]\nname = \"phone\"\nserver = \"http://{ntfy}\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"\n\n[[alerting.monitors]]\nname = \"hot\"\ninterval_secs = 1\nconnectors = [\"phone\"]\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"temp\", by = [\"host\"], aggregation = \"max\", step_secs = 1 }}\n",
                 dir.join("data").display().to_string()
             ),
         )
@@ -39,6 +41,7 @@ impl Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
             .arg("--config")
             .arg(&config)
+            .env("NTFY_TOKEN", "secret")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -213,7 +216,8 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
-    let server = Server::start(&dir);
+    let ntfy = FakeNtfy::start(200);
+    let server = Server::start(&dir, ntfy.addr);
     let start = now_nanos() - 3 * SEC;
     let points: Vec<(u64, &str, i64)> = (0..330u64)
         .flat_map(|n| {
@@ -238,7 +242,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     assert!(!b_fired, "host b fired");
     drop(server);
 
-    let server = Server::start(&dir);
+    let server = Server::start(&dir, ntfy.addr);
     let start = now_nanos() - SEC;
     let hot_b = (0..60u64)
         .map(|n| temperature(start + n * SEC / 10, "b", 90))
@@ -265,11 +269,139 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     assert_eq!(changes, 1);
 }
 
+/// Records each POST (lowercased head and body) with the status it was answered with.
+struct FakeNtfy {
+    addr: SocketAddr,
+    status: Arc<AtomicU16>,
+    posts: Arc<Mutex<Vec<(String, u16)>>>,
+}
+
+impl FakeNtfy {
+    fn start(status: u16) -> FakeNtfy {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fake = FakeNtfy {
+            addr: listener.local_addr().unwrap(),
+            status: Arc::new(AtomicU16::new(status)),
+            posts: Arc::default(),
+        };
+        let (status, posts) = (Arc::clone(&fake.status), Arc::clone(&fake.posts));
+        thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    seen.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&seen).to_lowercase();
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .map_or(0, |v| v.trim().parse::<usize>().unwrap_or(0));
+                        body.len() >= len
+                    });
+                    if n == 0 || complete {
+                        break;
+                    }
+                }
+                let code = status.load(Ordering::SeqCst);
+                let reply =
+                    format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let _ = stream.write_all(reply.as_bytes());
+                let text = String::from_utf8_lossy(&seen).to_lowercase();
+                posts.lock().unwrap().push((text, code));
+            }
+        });
+        fake
+    }
+
+    fn accepted(&self, title: &str) -> Vec<String> {
+        let title = format!("title: {title}");
+        let posts = self.posts.lock().unwrap();
+        posts
+            .iter()
+            .filter(|(text, code)| *code == 200 && text.contains(&title))
+            .map(|(text, _)| text.clone())
+            .collect()
+    }
+}
+
+fn hot(server: &Server, host: &str) {
+    let start = now_nanos() - 3 * SEC;
+    // Points reach into the future so a late flush still leaves data in the evaluated Step.
+    let points = (0..100u64)
+        .map(|n| temperature(start + n * SEC / 10, host, 90))
+        .collect();
+    server.ingest_metrics(vec![gauge(points)]);
+}
+
+fn delivered(host: &str) -> impl Fn(&str) -> Option<()> {
+    let title = format!("delivered: hot firing: host={host}");
+    move |line| (line.starts_with("notification ") && line.ends_with(&title)).then_some(())
+}
+
+#[test]
+fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_notify");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("data").join("alerting.sqlite");
+    let ntfy = FakeNtfy::start(500);
+
+    let server = Server::start(&dir, ntfy.addr);
+    hot(&server, "a");
+    let retrying = server.wait_for(Duration::from_secs(15), |line| {
+        (line.starts_with("notification 1 to phone failed, retrying")).then_some(())
+    });
+    assert!(retrying.is_some(), "the failed send was never logged");
+    drop(server);
+    let rows = |sql: &str| -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(rows("SELECT COUNT(*) FROM notifications"), 1);
+
+    // The 500 pushed the retry 10 seconds out, so make it due instead of waiting.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE notifications SET next_at = 0", [])
+        .unwrap();
+    ntfy.status.store(200, Ordering::SeqCst);
+    let server = Server::start(&dir, ntfy.addr);
+    assert!(
+        server
+            .wait_for(Duration::from_secs(15), delivered("a"))
+            .is_some(),
+        "the notification was never delivered"
+    );
+    drop(server);
+    assert_eq!(rows("SELECT COUNT(*) FROM notifications"), 0);
+    let sent = ntfy.accepted("hot firing: host=a");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("priority: high"));
+    assert!(sent[0].contains("authorization: bearer secret"));
+
+    let server = Server::start(&dir, ntfy.addr);
+    hot(&server, "b");
+    assert!(
+        server
+            .wait_for(Duration::from_secs(15), delivered("b"))
+            .is_some(),
+        "host b was never notified"
+    );
+    assert_eq!(ntfy.accepted("hot firing: host=a").len(), 1);
+}
+
 fn start_firing(name: &str) -> Server {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let server = Server::start(&dir);
+    let server = Server::start(&dir, FakeNtfy::start(200).addr);
     // The evaluator reads only the last complete second, so the points reach into the future.
     let start = now_nanos();
     let hot = (0..200u64)

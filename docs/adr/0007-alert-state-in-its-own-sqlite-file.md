@@ -1,6 +1,6 @@
 # Alert states are kept in their own SQLite file
 
-A Monitor is evaluated against the last complete Step of its query, and each group of the `by` labels has one Alert, either `ok` or `firing`. A restart must not lose an Alert state or send the same change twice. The states live in `<storage.data_dir>/alerting.sqlite`, a file that retention and the disk cap never touch. It uses WAL, `synchronous=FULL` and `PRAGMA user_version=1`. An `alerts` table holds one row per (monitor, group) with the state and the time of its last change. A `changes` table holds one row per state change and has no foreign key, so history survives when an Alert is forgotten.
+A Monitor is evaluated against the last complete Step of its query, and each group of the `by` labels has one Alert, either `ok` or `firing`. A restart must not lose an Alert state or send the same change twice. The states live in `<storage.data_dir>/alerting.sqlite`, a file that retention and the disk cap never touch. It uses WAL, `synchronous=FULL` and `PRAGMA user_version=2`. An `alerts` table holds one row per (monitor, group) with the state and the time of its last change. A `changes` table holds one row per state change and has no foreign key, so history survives when an Alert is forgotten.
 
 Evaluation rules:
 
@@ -19,7 +19,7 @@ Consequences:
 - Retention and the disk cap cannot delete an Alert state. The file must be backed up with the data directory.
 - A point that arrives after its Step was evaluated is not seen. There is no evaluation lag.
 - A query change combined with a restart keeps the old states, because the change is detected in the process only.
-- The `changes` table grows without a limit until pruning is added (#90).
+- History is pruned: Alert changes and failed Notifications older than 30 days are deleted.
 
 ## Considered Options
 

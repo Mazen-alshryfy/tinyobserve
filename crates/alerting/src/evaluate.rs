@@ -84,6 +84,8 @@ pub struct Change {
     pub from: Option<State>,
     pub to: State,
     pub at_unix_nano: u64,
+    pub connectors: Vec<String>,
+    pub labels: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +94,8 @@ pub enum Error {
     Query(#[from] QueryError),
     #[error("alert store failed: {0}")]
     Store(String),
+    #[error("notification failed: {0}")]
+    Send(String),
 }
 
 pub trait AlertStore: Send + Sync {

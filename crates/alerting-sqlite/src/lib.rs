@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, params};
-use tinyobserve_alerting::{Alert, AlertStore, Change, Error, State};
+use tinyobserve_alerting::{Alert, AlertStore, Change, Error, Notification, Outbox, State};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS alerts (
@@ -21,6 +21,18 @@ CREATE TABLE IF NOT EXISTS changes (
     to_state TEXT NOT NULL,
     time INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    connector TEXT NOT NULL,
+    monitor TEXT NOT NULL,
+    group_labels TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    to_state TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    next_at INTEGER NOT NULL,
+    failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS notifications_failed_id ON notifications (failed, id);
 ";
 
 #[derive(Clone)]
@@ -36,7 +48,7 @@ impl SqliteAlertStore {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", 1)?;
+        conn.pragma_update(None, "user_version", 2)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -53,20 +65,28 @@ impl SqliteAlertStore {
     }
 }
 
-type Row = (String, String, String, i64);
+type Row = (String, String, String, i64, bool);
 
 impl AlertStore for SqliteAlertStore {
     async fn alerts(&self) -> Result<Vec<Alert>, Error> {
         self.run(|conn| {
             let mut statement = conn
-                .prepare("SELECT monitor, group_labels, state, since FROM alerts")
+                .prepare(
+                    "SELECT monitor, group_labels, state, since, EXISTS ( \
+                         SELECT 1 FROM notifications n \
+                         WHERE n.monitor = a.monitor AND n.group_labels = a.group_labels \
+                         AND n.created = a.since AND n.failed = 1) \
+                     FROM alerts a",
+                )
                 .map_err(store)?;
             let rows = statement
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
                 .map_err(store)?;
             let mut alerts = Vec::new();
             for row in rows {
-                let (monitor, group, state, since): Row = row.map_err(store)?;
+                let (monitor, group, state, since, failed): Row = row.map_err(store)?;
                 let state = State::parse(&state)
                     .ok_or_else(|| Error::Store(format!("unknown alert state {state:?}")))?;
                 alerts.push(Alert {
@@ -74,8 +94,7 @@ impl AlertStore for SqliteAlertStore {
                     group,
                     state,
                     since_unix_nano: since as u64,
-                    // The outbox story joins the delivery outcome here.
-                    notification_failed: false,
+                    notification_failed: failed,
                 });
             }
             Ok(alerts)
@@ -115,6 +134,22 @@ impl AlertStore for SqliteAlertStore {
                         ],
                     )
                     .map_err(store)?;
+                    for connector in &c.connectors {
+                        tx.execute(
+                            "INSERT INTO notifications \
+                             (connector, monitor, group_labels, labels, to_state, created, next_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                            params![
+                                connector,
+                                c.monitor,
+                                c.group,
+                                c.labels,
+                                c.to.as_str(),
+                                at
+                            ],
+                        )
+                        .map_err(store)?;
+                    }
                 }
             }
             tx.commit().map_err(store)
@@ -127,6 +162,102 @@ impl AlertStore for SqliteAlertStore {
             conn.execute("DELETE FROM alerts WHERE monitor = ?1", [monitor])
                 .map(drop)
                 .map_err(store)
+        })
+        .await
+    }
+}
+
+impl Outbox for SqliteAlertStore {
+    async fn pending(&self, limit: usize) -> Result<Vec<Notification>, Error> {
+        self.run(move |conn| {
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, connector, monitor, labels, to_state, created, next_at FROM ( \
+                         SELECT *, ROW_NUMBER() OVER (PARTITION BY connector ORDER BY id) AS rn \
+                         FROM notifications WHERE failed = 0) \
+                     WHERE rn <= ?1 ORDER BY id",
+                )
+                .map_err(store)?;
+            let rows = statement
+                .query_map([limit as i64], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                    ))
+                })
+                .map_err(store)?;
+            let mut pending = Vec::new();
+            for row in rows {
+                let (id, connector, monitor, labels, to, created, next) = row.map_err(store)?;
+                let to = State::parse(&to)
+                    .ok_or_else(|| Error::Store(format!("unknown notification state {to:?}")))?;
+                pending.push(Notification {
+                    id,
+                    connector,
+                    monitor,
+                    labels,
+                    to,
+                    created_unix_nano: created as u64,
+                    next_unix_nano: next as u64,
+                });
+            }
+            Ok(pending)
+        })
+        .await
+    }
+
+    async fn delivered(&self, id: i64) -> Result<(), Error> {
+        self.run(move |conn| {
+            conn.execute("DELETE FROM notifications WHERE id = ?1", [id])
+                .map(drop)
+                .map_err(store)
+        })
+        .await
+    }
+
+    async fn retry(&self, id: i64, next_unix_nano: u64) -> Result<(), Error> {
+        self.run(move |conn| {
+            conn.execute(
+                "UPDATE notifications SET next_at = ?2 WHERE id = ?1",
+                params![id, next_unix_nano as i64],
+            )
+            .map(drop)
+            .map_err(store)
+        })
+        .await
+    }
+
+    /// `next_at` doubles as the failure time, for pruning.
+    async fn failed(&self, id: i64, at_unix_nano: u64) -> Result<(), Error> {
+        self.run(move |conn| {
+            conn.execute(
+                "UPDATE notifications SET failed = 1, next_at = ?2 WHERE id = ?1",
+                params![id, at_unix_nano as i64],
+            )
+            .map(drop)
+            .map_err(store)
+        })
+        .await
+    }
+
+    async fn prune(&self, before_unix_nano: u64) -> Result<(), Error> {
+        self.run(move |conn| {
+            let before = before_unix_nano as i64;
+            let tx = conn.transaction().map_err(store)?;
+            // ponytail: unindexed scan of changes, hourly on a small table; index changes.time if it grows.
+            tx.execute("DELETE FROM changes WHERE time < ?1", [before])
+                .map_err(store)?;
+            tx.execute(
+                "DELETE FROM notifications WHERE failed = 1 AND next_at < ?1",
+                [before],
+            )
+            .map_err(store)?;
+            tx.commit().map_err(store)
         })
         .await
     }
@@ -164,6 +295,8 @@ mod tests {
             from,
             to,
             at_unix_nano: at,
+            connectors: Vec::new(),
+            labels: String::new(),
         }
     }
 
@@ -239,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn change_ids_increase_and_the_schema_is_version_one() {
+    fn change_ids_increase_and_the_schema_is_version_two() {
         let path = temp_file();
         let store = SqliteAlertStore::open(&path).unwrap();
         block_on(store.record(vec![
@@ -255,6 +388,178 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
+    }
+
+    fn with_connectors(mut c: Change, names: &[&str]) -> Change {
+        c.connectors = names.iter().map(|n| n.to_string()).collect();
+        c.labels = "host=a".into();
+        c
+    }
+
+    fn pending(store: &SqliteAlertStore, limit: usize) -> Vec<Notification> {
+        block_on(store.pending(limit)).unwrap()
+    }
+
+    #[test]
+    fn a_firing_change_queues_one_row_per_connector() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let firing = with_connectors(change("a", None, State::Firing, 5), &["a", "b"]);
+        block_on(store.record(vec![firing])).unwrap();
+        let rows = pending(&store, 10);
+        let queued: Vec<_> = rows.iter().map(|n| (n.connector.as_str(), n.to)).collect();
+        assert_eq!(queued, [("a", State::Firing), ("b", State::Firing)]);
+        assert_eq!(rows[0].labels, "host=a");
+        assert_eq!((rows[0].created_unix_nano, rows[0].next_unix_nano), (5, 5));
+    }
+
+    #[test]
+    fn a_new_ok_alert_and_a_stale_change_queue_nothing() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        block_on(store.record(vec![with_connectors(
+            change("a", None, State::Ok, 5),
+            &["a"],
+        )]))
+        .unwrap();
+        assert!(pending(&store, 10).is_empty());
+        block_on(store.record(vec![change("b", None, State::Firing, 5)])).unwrap();
+        let stale = with_connectors(change("b", Some(State::Ok), State::Firing, 6), &["a"]);
+        block_on(store.record(vec![stale])).unwrap();
+        assert!(pending(&store, 10).is_empty());
+    }
+
+    #[test]
+    fn a_recovery_queues_a_row_to_ok() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        block_on(store.record(vec![change("a", None, State::Firing, 5)])).unwrap();
+        let back = with_connectors(change("a", Some(State::Firing), State::Ok, 9), &["a"]);
+        block_on(store.record(vec![back])).unwrap();
+        let rows = pending(&store, 10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].to, State::Ok);
+    }
+
+    #[test]
+    fn the_outbox_survives_a_reopen() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        let firing = with_connectors(change("a", None, State::Firing, 5), &["a", "b", "c", "d"]);
+        block_on(store.record(vec![firing])).unwrap();
+        let ids: Vec<i64> = pending(&store, 10).iter().map(|n| n.id).collect();
+        drop(store);
+        let store = SqliteAlertStore::open(&path).unwrap();
+        block_on(store.delivered(ids[0])).unwrap();
+        block_on(store.retry(ids[1], 77)).unwrap();
+        block_on(store.failed(ids[2], 88)).unwrap();
+        drop(store);
+        let rows = pending(&SqliteAlertStore::open(&path).unwrap(), 10);
+        let left: Vec<(i64, u64)> = rows.iter().map(|n| (n.id, n.next_unix_nano)).collect();
+        assert_eq!(left, [(ids[1], 77), (ids[3], 5)]);
+    }
+
+    #[test]
+    fn prune_drops_old_history_and_keeps_the_rest() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        let mut old = with_connectors(change("a", None, State::Firing, 10), &["a", "b"]);
+        old.labels = "old".into();
+        let recent = with_connectors(change("b", None, State::Firing, 100), &["a", "b"]);
+        block_on(store.record(vec![old, recent])).unwrap();
+        let ids: Vec<i64> = pending(&store, 10).iter().map(|n| n.id).collect();
+        block_on(store.failed(ids[0], 20)).unwrap();
+        block_on(store.failed(ids[2], 200)).unwrap();
+        block_on(store.prune(50)).unwrap();
+        let left: Vec<i64> = pending(&store, 10).iter().map(|n| n.id).collect();
+        assert_eq!(left, [ids[1], ids[3]]);
+        assert_eq!(changes(&path).len(), 1);
+        let failed: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE failed = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed, 1);
+    }
+
+    fn failed_flags(store: &SqliteAlertStore) -> Vec<(String, bool)> {
+        let mut flags: Vec<_> = block_on(store.alerts())
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.group, a.notification_failed))
+            .collect();
+        flags.sort();
+        flags
+    }
+
+    #[test]
+    fn an_alert_is_flagged_only_when_its_latest_notification_failed() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let fire =
+            |group: &str, at| with_connectors(change(group, None, State::Firing, at), &["a"]);
+        block_on(store.record(vec![fire("a", 5), fire("b", 6), fire("c", 7)])).unwrap();
+        assert_eq!(
+            failed_flags(&store),
+            [
+                ("a".into(), false),
+                ("b".into(), false),
+                ("c".into(), false)
+            ]
+        );
+
+        let ids: Vec<i64> = pending(&store, 10).iter().map(|n| n.id).collect();
+        block_on(store.failed(ids[0], 50)).unwrap();
+        block_on(store.delivered(ids[1])).unwrap();
+        assert_eq!(
+            failed_flags(&store),
+            [("a".into(), true), ("b".into(), false), ("c".into(), false)]
+        );
+
+        let back = with_connectors(change("a", Some(State::Firing), State::Ok, 60), &["a"]);
+        block_on(store.record(vec![back])).unwrap();
+        assert_eq!(
+            failed_flags(&store),
+            [
+                ("a".into(), false),
+                ("b".into(), false),
+                ("c".into(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_limits_each_connector_separately() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let a = with_connectors(change("a", None, State::Firing, 5), &["a", "a", "a"]);
+        let b = with_connectors(change("b", None, State::Firing, 6), &["b"]);
+        block_on(store.record(vec![a, b])).unwrap();
+        let rows = pending(&store, 2);
+        let connectors: Vec<&str> = rows.iter().map(|n| n.connector.as_str()).collect();
+        assert_eq!(connectors, ["a", "a", "b"]);
+    }
+
+    #[test]
+    fn pending_respects_the_limit() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let firing = with_connectors(change("a", None, State::Firing, 5), &["a", "a", "a"]);
+        block_on(store.record(vec![firing])).unwrap();
+        assert_eq!(pending(&store, 2).len(), 2);
+    }
+
+    #[test]
+    fn a_version_one_file_gets_the_notifications_table() {
+        let path = temp_file();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE alerts (monitor TEXT NOT NULL, group_labels TEXT NOT NULL, \
+                 state TEXT NOT NULL, since INTEGER NOT NULL, \
+                 PRIMARY KEY (monitor, group_labels)) WITHOUT ROWID; PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let store = SqliteAlertStore::open(&path).unwrap();
+        assert!(pending(&store, 10).is_empty());
     }
 }

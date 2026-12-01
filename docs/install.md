@@ -473,12 +473,12 @@ Then run `sudo systemctl restart tinyobserve`.
 
 ### Monitors and Connectors
 
-The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts, but it sends no notification yet. A config without `[alerting]` is valid.
+The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid. A Connector `server` must be a plain `http` endpoint for now, because `https` Connectors are not supported yet.
 
 ```toml
 [[alerting.connectors]]
 name = "phone"
-server = "https://ntfy.sh"
+server = "http://ntfy.lan:2586"
 topic = "your-topic"
 token_env = "NTFY_TOKEN"
 
@@ -536,6 +536,24 @@ A Monitor is evaluated every `interval_secs`. Each evaluation reads one Step: th
 
 Each state change is logged. The line is `alert {monitor} {group} {from} -> {to}`, for example `alert hot {"host":{"s":"a"}} ok -> firing`. The group is an encoded form of the label values and is stable but not meant for display. A failed evaluation logs `monitor {name} evaluation failed: {error}`.
 
+#### How Notifications are sent
+
+Each Alert change writes one Notification per Connector of the Monitor. The Notifications go in `alerting.sqlite`, in the same transaction as the Alert change, so a crash never loses one. A Monitor with no `connectors` sends nothing.
+
+- A Notification is sent as an HTTP POST to the Connector `server` and `topic`. A firing Alert has `Priority: high` and a title such as `hot firing: host=a`. A recovery has the default priority and a title such as `hot recovered: host=a`.
+- A failed send is retried. The wait starts at 10 seconds, grows with the age of the Notification and stops growing at 1 hour. Notifications of one Connector are sent in order, so a Connector that is down delays its later Notifications.
+- A Notification that still fails 24 hours after it was created is dropped and logged.
+- Delivery is at least once. If tinyobserve stops after ntfy accepted a Notification and before it recorded that, the Notification is sent again after the restart.
+- Alert changes and failed Notifications are kept for 30 days, then deleted.
+- `https` Connectors are not supported yet. Point the Connector at a plain `http` endpoint or at a local TLS proxy.
+
+Each outcome is logged:
+
+- `notification {id} to {connector} delivered: {title}`
+- `notification {id} to {connector} failed, retrying: {error}`
+- `notification {id} to {connector} failed for 24 hours, giving up: {error}`
+- `notification dispatch failed: {error}` when the outbox cannot be read or updated.
+
 #### List the Alert states
 
 `POST /api/alerts` lists every Monitor with its Alerts. It takes the API token, as a Bearer header or the UI session cookie, and a JSON content type. The body is ignored.
@@ -567,7 +585,7 @@ curl -s -X POST http://127.0.0.1:8080/api/alerts \
 
 Monitors appear in config order, and the Alerts of a Monitor are sorted by `group`. A Monitor that has no Alert yet has an empty list. The Alerts of a Monitor that is no longer in the config are hidden. After a reload the list follows the new config at once, and the evaluator catches up at its next tick.
 
-`since_unix_nano` is a decimal string, like the timestamps of the other endpoints. It is the time of the last state change, or the time the Alert was created when it started as `ok`. `notification_failed` is always `false` until notifications are sent. The ingest token and a missing token both get a 401 response.
+`since_unix_nano` is a decimal string, like the timestamps of the other endpoints. It is the time of the last state change, or the time the Alert was created when it started as `ok`. `notification_failed` is `true` when the latest change of the Alert has a Notification that failed for good after 24 hours. The ingest token and a missing token both get a 401 response.
 
 #### Set a Connector token
 
