@@ -15,7 +15,7 @@ The ports and their adapters:
 4. **One listener per inbound adapter.** The ingest and query adapters listen on separate addresses, with separate limits and exposure. The UI crate exposes an asset lookup function that the binary hands to the API server. Shared HTTP plumbing is duplicated until a third copy would appear.
 5. **Async ports in the core.** Ports are declared as `fn ...(...) -> impl Future<Output = ...> + Send` (async fn in traits, Rust 1.75+). The core has no runtime dependency. Use cases are generic over ports, with no `dyn`. Each storage adapter owns its own concurrency; the SQLite adapter owns the single writer thread.
 6. **Config.** Each crate owns its config section: `[telemetry]` for domain rules such as Retention, `[ingest]`, `[api]`, `[storage]`, `[alerting]`. The binary composes the sections and refuses unknown ones.
-7. **Errors.** Domain and adapter crates use typed `thiserror` errors, and only the binary uses `anyhow`. Ports return the domain's error type. No `Box<dyn Error>`.
+7. **Errors.** Domain and adapter crates use typed `thiserror` errors, and only the binary uses `anyhow`. Ports return the domain's error type. A typed domain error may hold the adapter's cause as a `#[source]` field of type `Box<dyn Error + Send + Sync>`, because the domain cannot name the adapter's error type. A port never returns a bare `Box<dyn Error>`.
 8. **Layout.** Crates live in `crates/<name>/`, with package names prefixed `tinyobserve-` (for example `tinyobserve-telemetry-sqlite`). The binary package is `tinyobserve`.
 
 ## Considered Options
