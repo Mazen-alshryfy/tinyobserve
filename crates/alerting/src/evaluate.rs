@@ -109,6 +109,13 @@ pub trait AlertStore: Send + Sync {
 
     /// Drops the Alerts of a Monitor and keeps its changes.
     fn forget(&self, monitor: String) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Drops the named Alerts only while they are still no_data, keeps their changes.
+    fn forget_alerts(
+        &self,
+        monitor: String,
+        groups: Vec<String>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 #[cfg(test)]

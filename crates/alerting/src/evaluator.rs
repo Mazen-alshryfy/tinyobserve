@@ -345,11 +345,14 @@ mod tests {
         }
     }
 
+    type ForgottenGroups = (String, Vec<String>);
+
     #[derive(Clone, Default)]
     struct Alerts {
         stored: Arc<Mutex<Vec<Alert>>>,
         recorded: Arc<Mutex<Vec<Change>>>,
         forgotten: Arc<Mutex<Vec<String>>>,
+        forgotten_groups: Arc<Mutex<Vec<ForgottenGroups>>>,
         fail: Arc<AtomicBool>,
     }
 
@@ -369,6 +372,18 @@ mod tests {
 
         fn forget(&self, monitor: String) -> impl Future<Output = Result<(), Error>> + Send {
             self.forgotten.lock().unwrap().push(monitor);
+            std::future::ready(Ok(()))
+        }
+
+        fn forget_alerts(
+            &self,
+            monitor: String,
+            groups: Vec<String>,
+        ) -> impl Future<Output = Result<(), Error>> + Send {
+            self.forgotten_groups
+                .lock()
+                .unwrap()
+                .push((monitor, groups));
             std::future::ready(Ok(()))
         }
     }

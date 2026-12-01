@@ -165,6 +165,22 @@ impl AlertStore for SqliteAlertStore {
         })
         .await
     }
+
+    async fn forget_alerts(&self, monitor: String, groups: Vec<String>) -> Result<(), Error> {
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(store)?;
+            for group in &groups {
+                tx.execute(
+                    "DELETE FROM alerts \
+                     WHERE monitor = ?1 AND group_labels = ?2 AND state = 'no_data'",
+                    params![monitor, group],
+                )
+                .map_err(store)?;
+            }
+            tx.commit().map_err(store)
+        })
+        .await
+    }
 }
 
 impl Outbox for SqliteAlertStore {
@@ -369,6 +385,28 @@ mod tests {
         block_on(store.forget("hot".into())).unwrap();
         assert!(block_on(store.alerts()).unwrap().is_empty());
         assert_eq!(changes(&path).len(), 1);
+    }
+
+    #[test]
+    fn forget_alerts_drops_only_the_named_no_data_alerts() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        block_on(store.record(vec![
+            change("a", None, State::NoData, 5),
+            change("b", None, State::NoData, 5),
+            change("c", None, State::Firing, 5),
+        ]))
+        .unwrap();
+        let before = changes(&path).len();
+        block_on(store.forget_alerts("hot".into(), vec!["a".into(), "c".into()])).unwrap();
+        let mut left: Vec<_> = block_on(store.alerts())
+            .unwrap()
+            .into_iter()
+            .map(|a| a.group)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["b", "c"]);
+        assert_eq!(changes(&path).len(), before);
     }
 
     #[test]
