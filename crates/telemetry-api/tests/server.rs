@@ -65,6 +65,8 @@ impl LogStore for Fake {
     }
 }
 
+const BROKEN_NAMES_START: u64 = 7;
+
 impl MetricStore for Fake {
     fn append(&self, _: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send {
         std::future::ready(Ok(()))
@@ -88,7 +90,10 @@ impl MetricStore for Fake {
         }
     }
 
-    async fn names(&self, _: u64, _: u64, _: usize) -> Result<Vec<MetricName>, QueryError> {
+    async fn names(&self, start: u64, _: u64, _: usize) -> Result<Vec<MetricName>, QueryError> {
+        if start == BROKEN_NAMES_START {
+            return Err(QueryError::ReadFailed("boom".into()));
+        }
         Ok(vec![
             MetricName {
                 name: "cpu".into(),
@@ -1234,4 +1239,59 @@ fn alerts_that_never_answer_time_out() {
     assert_eq!(response.status, 503);
     assert_eq!(response.error(), "alerts timed out");
     assert_eq!(response.header("retry-after"), Some("1"));
+}
+
+const SEARCH: &str = "/api/logs/search";
+const LOG_FAILURES_ENV: &str = "TINYOBSERVE_TEST_LOG_READ_FAILURES";
+
+#[test]
+fn read_failures_log_one_line_per_request_kind() {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "read_failures_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(LOG_FAILURES_ENV, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "child failed: {stderr}");
+    for line in [
+        "log search failed: boom",
+        "metric query failed: boom",
+        "metric names failed: boom",
+        "trace search failed: boom",
+        "trace get failed: boom",
+    ] {
+        let count = stderr.lines().filter(|found| *found == line).count();
+        assert_eq!(count, 1, "{line:?} seen {count} times in: {stderr}");
+    }
+}
+
+#[test]
+fn read_failures_child() {
+    if std::env::var_os(LOG_FAILURES_ENV).is_none() {
+        return;
+    }
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let names_body = format!(r#"{{"start_unix_nano":{BROKEN_NAMES_START},"end_unix_nano":1000}}"#);
+    let requests = [
+        (
+            SEARCH,
+            r#"{"start_unix_nano":1,"end_unix_nano":1000,"service":"broken"}"#.to_owned(),
+        ),
+        (METRICS, metrics_body("broken", 100)),
+        (NAMES, names_body),
+        (TRACES, traces_body("broken")),
+        (TRACE, trace_body("dd")),
+    ];
+    for (path, body) in requests {
+        let response = post_to(path, addr, &[AUTH, JSON], &body);
+        assert_eq!(response.status, 500, "{path}");
+        assert_eq!(response.error(), "search failed");
+    }
+    let timed_out = post_to(TRACES, addr, &[AUTH, JSON], &traces_body("timeout"));
+    assert_eq!(timed_out.status, 503);
 }

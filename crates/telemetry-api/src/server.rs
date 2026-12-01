@@ -226,7 +226,23 @@ async fn read_request<S>(
     Ok((body, permit))
 }
 
-fn query_error(err: QueryError) -> Reply {
+fn read_failure(kind: &str, err: &QueryError) -> Option<String> {
+    if !matches!(err, QueryError::ReadFailed(_)) {
+        return None;
+    }
+    let mut cause = Vec::new();
+    let mut source = std::error::Error::source(err);
+    while let Some(level) = source {
+        cause.push(level.to_string());
+        source = level.source();
+    }
+    Some(format!("{kind} failed: {}", cause.join(": ")))
+}
+
+fn query_error(kind: &str, err: QueryError) -> Reply {
+    if let Some(line) = read_failure(kind, &err) {
+        eprintln!("{line}");
+    }
     match err {
         QueryError::InvalidQuery(message) => error(StatusCode::BAD_REQUEST, message),
         QueryError::StorageUnavailable => unavailable("storage is not available"),
@@ -237,6 +253,7 @@ fn query_error(err: QueryError) -> Reply {
 }
 
 async fn answer<T>(
+    kind: &str,
     timeout_secs: u64,
     timed_out: &str,
     work: impl Future<Output = Result<T, QueryError>>,
@@ -244,7 +261,7 @@ async fn answer<T>(
 ) -> Reply {
     match timeout(Duration::from_secs(timeout_secs), work).await {
         Ok(Ok(value)) => json(StatusCode::OK, encode(value)),
-        Ok(Err(err)) => query_error(err),
+        Ok(Err(err)) => query_error(kind, err),
         Err(_) => unavailable(timed_out),
     }
 }
@@ -260,6 +277,7 @@ async fn search<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
     };
     drop(body);
     answer(
+        "log search",
         state.config.search_timeout_secs,
         "search timed out",
         state.search.logs(query, limit, after),
@@ -279,6 +297,7 @@ async fn metrics_query<S: MetricStore>(state: &State<S>, request: Request<Incomi
     };
     drop(body);
     answer(
+        "metric query",
         state.config.search_timeout_secs,
         "query timed out",
         state.search.metrics(query),
@@ -298,6 +317,7 @@ async fn metrics_names<S: MetricStore>(state: &State<S>, request: Request<Incomi
     };
     drop(body);
     answer(
+        "metric names",
         state.config.search_timeout_secs,
         "query timed out",
         state.search.metric_names(start, end),
@@ -317,6 +337,7 @@ async fn traces_search<S: TraceStore>(state: &State<S>, request: Request<Incomin
     };
     drop(body);
     answer(
+        "trace search",
         state.config.search_timeout_secs,
         "search timed out",
         state.search.traces(query, limit, after),
@@ -336,6 +357,7 @@ async fn traces_get<S: TraceStore>(state: &State<S>, request: Request<Incoming>)
     };
     drop(body);
     answer(
+        "trace get",
         state.config.search_timeout_secs,
         "query timed out",
         state.search.trace(trace_id),
@@ -464,5 +486,26 @@ mod tests {
             assert_eq!(accepted, 3);
             assert!(start.elapsed() >= 2 * ACCEPT_BACKOFF);
         });
+    }
+
+    #[test]
+    fn read_failure_lists_the_cause_chain() {
+        let err = QueryError::ReadFailed(Box::new(QueryError::ReadFailed("disk gone".into())));
+        let line = read_failure("trace get", &err).unwrap();
+        assert!(line.starts_with("trace get failed: "), "{line}");
+        assert!(line.ends_with("disk gone"), "{line}");
+    }
+
+    #[test]
+    fn only_read_failures_are_logged_and_statuses_hold() {
+        assert!(read_failure("log search", &QueryError::TimedOut).is_none());
+        assert_eq!(
+            query_error("log search", QueryError::TimedOut).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            query_error("log search", QueryError::ReadFailed("x".into())).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }
