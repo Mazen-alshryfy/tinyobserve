@@ -347,7 +347,7 @@ A request that breaks a limit gets a 400 response with a message in `error`:
 | More than about 16 MiB of working memory | `query needs too much memory, narrow the range or the filters` |
 | More than 2,000,000 points read | `query reads too many points, narrow the range or the filters` |
 
-A query that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A storage failure gets a 500 response.
+A query that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A request gets a 503 response with `Retry-After: 1` when the storage read queue is full or the reader has stopped. A read that fails gets a 500 response.
 
 ### Check timonier's traces
 
@@ -444,7 +444,7 @@ A request that breaks a limit gets a 400 response with a message in `error`:
 | `limit` of 0 | `limit must be at least 1` |
 | `trace_id` that is not 32 hex characters | `trace_id must be 32 hex characters` |
 
-A trace ID with no stored span gets a 404 response with `{"error": "trace not found"}`. A request that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A storage failure gets a 500 response.
+A trace ID with no stored span gets a 404 response with `{"error": "trace not found"}`. A request that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A request gets a 503 response with `Retry-After: 1` when the storage read queue is full or the reader has stopped. A read that fails gets a 500 response.
 
 ## 7. Change the config or the memory limit
 
