@@ -27,12 +27,13 @@ struct Server {
 }
 
 impl Server {
-    fn start(dir: &Path, ntfy: SocketAddr) -> Server {
+    fn start(dir: &Path, ntfy: SocketAddr, no_data: bool) -> Server {
+        let no_data = if no_data { "" } else { "no_data = false\n" };
         let config = dir.join("config.toml");
         fs::write(
             &config,
             format!(
-                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = 99\n\n[[alerting.connectors]]\nname = \"phone\"\nserver = \"http://{ntfy}\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"\n\n[[alerting.monitors]]\nname = \"hot\"\ninterval_secs = 1\nconnectors = [\"phone\"]\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"temp\", by = [\"host\"], aggregation = \"max\", step_secs = 1 }}\n",
+                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = 99\n\n[[alerting.connectors]]\nname = \"phone\"\nserver = \"http://{ntfy}\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"\n\n[[alerting.monitors]]\nname = \"hot\"\ninterval_secs = 1\nconnectors = [\"phone\"]\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"temp\", by = [\"host\"], aggregation = \"max\", step_secs = 1 }}\n{no_data}",
                 dir.join("data").display().to_string()
             ),
         )
@@ -217,7 +218,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     fs::create_dir_all(&dir).unwrap();
 
     let ntfy = FakeNtfy::start(200);
-    let server = Server::start(&dir, ntfy.addr);
+    let server = Server::start(&dir, ntfy.addr, false);
     let start = now_nanos() - 3 * SEC;
     let points: Vec<(u64, &str, i64)> = (0..330u64)
         .flat_map(|n| {
@@ -242,7 +243,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     assert!(!b_fired, "host b fired");
     drop(server);
 
-    let server = Server::start(&dir, ntfy.addr);
+    let server = Server::start(&dir, ntfy.addr, false);
     let start = now_nanos() - SEC;
     let hot_b = (0..60u64)
         .map(|n| temperature(start + n * SEC / 10, "b", 90))
@@ -351,7 +352,7 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     let db = dir.join("data").join("alerting.sqlite");
     let ntfy = FakeNtfy::start(500);
 
-    let server = Server::start(&dir, ntfy.addr);
+    let server = Server::start(&dir, ntfy.addr, false);
     hot(&server, "a");
     let retrying = server.wait_for(Duration::from_secs(15), |line| {
         (line.starts_with("notification 1 to phone failed, retrying")).then_some(())
@@ -372,7 +373,7 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
         .execute("UPDATE notifications SET next_at = 0", [])
         .unwrap();
     ntfy.status.store(200, Ordering::SeqCst);
-    let server = Server::start(&dir, ntfy.addr);
+    let server = Server::start(&dir, ntfy.addr, false);
     assert!(
         server
             .wait_for(Duration::from_secs(15), delivered("a"))
@@ -386,7 +387,7 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     assert!(sent[0].contains("priority: high"));
     assert!(sent[0].contains("authorization: bearer secret"));
 
-    let server = Server::start(&dir, ntfy.addr);
+    let server = Server::start(&dir, ntfy.addr, false);
     hot(&server, "b");
     assert!(
         server
@@ -401,7 +402,7 @@ fn start_firing(name: &str) -> Server {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let server = Server::start(&dir, FakeNtfy::start(200).addr);
+    let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
     // The evaluator reads only the last complete second, so the points reach into the future.
     let start = now_nanos();
     let hot = (0..200u64)
