@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
-use tinyobserve_alerting::{Dispatched, Evaluator, dispatch};
+use tinyobserve_alerting::{Dispatched, Evaluator, KEEP, Outbox, dispatch};
 use tinyobserve_alerting_ntfy::NtfyNotifier;
 use tinyobserve_alerting_sqlite::SqliteAlertStore;
 use tinyobserve_telemetry::{DiskCap, DiskSpace, Ingest, PartitionStore, Retention, Search};
@@ -17,6 +17,7 @@ use tokio::sync::watch;
 const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
 const DISK_CAP_INTERVAL: Duration = Duration::from_secs(10);
 const EVALUATION_INTERVAL: Duration = Duration::from_secs(1);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -130,8 +131,16 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
         let notifier = NtfyNotifier::new(|key| std::env::var(key).ok());
         let mut ticks = tokio::time::interval(EVALUATION_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_prune: Option<tokio::time::Instant> = None;
         loop {
             ticks.tick().await;
+            if last_prune.is_none_or(|at| at.elapsed() >= PRUNE_INTERVAL) {
+                last_prune = Some(tokio::time::Instant::now());
+                let before = now_nanos().saturating_sub(KEEP.as_nanos() as u64);
+                if let Err(err) = alert_store.prune(before).await {
+                    eprintln!("notification prune failed: {err}");
+                }
+            }
             let config = Arc::clone(&notify_config.borrow());
             match dispatch(&alert_store, &notifier, &config, now_nanos()).await {
                 Ok(dispatched) => dispatched.iter().for_each(log_dispatched),

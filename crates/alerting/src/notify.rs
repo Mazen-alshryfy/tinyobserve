@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::future::Future;
+use std::time::Duration;
 
 use crate::{Config, Connector, Error, State};
 
@@ -9,6 +10,8 @@ pub const MAX_AGE: u64 = 24 * 3600 * NANOS;
 pub const MIN_BACKOFF: u64 = 10 * NANOS;
 pub const MAX_BACKOFF: u64 = 3600 * NANOS;
 pub const BATCH: usize = 100;
+/// How long Alert changes and failed Notifications are kept.
+pub const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
@@ -54,6 +57,9 @@ pub trait Outbox: Send + Sync {
     -> impl Future<Output = Result<(), Error>> + Send;
 
     fn failed(&self, id: i64, at_unix_nano: u64) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Drops history older than `before_unix_nano`. Pending rows are kept.
+    fn prune(&self, before_unix_nano: u64) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 pub trait Notifier: Send + Sync {
@@ -166,6 +172,10 @@ mod tests {
             for row in self.rows.lock().unwrap().iter_mut().filter(|r| r.id == id) {
                 row.next_unix_nano = next;
             }
+            Ok(())
+        }
+
+        async fn prune(&self, _: u64) -> Result<(), Error> {
             Ok(())
         }
 

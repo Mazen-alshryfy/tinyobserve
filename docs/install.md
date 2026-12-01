@@ -544,6 +544,7 @@ Each Alert change writes one Notification per Connector of the Monitor. The Noti
 - A failed send is retried. The wait starts at 10 seconds, grows with the age of the Notification and stops growing at 1 hour. Notifications of one Connector are sent in order, so a Connector that is down delays its later Notifications.
 - A Notification that still fails 24 hours after it was created is dropped and logged.
 - Delivery is at least once. If tinyobserve stops after ntfy accepted a Notification and before it recorded that, the Notification is sent again after the restart.
+- Alert changes and failed Notifications are kept for 30 days, then deleted.
 - `https` Connectors are not supported yet. Point the Connector at a plain `http` endpoint or at a local TLS proxy.
 
 Each outcome is logged:

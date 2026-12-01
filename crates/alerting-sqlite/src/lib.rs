@@ -225,6 +225,23 @@ impl Outbox for SqliteAlertStore {
         })
         .await
     }
+
+    async fn prune(&self, before_unix_nano: u64) -> Result<(), Error> {
+        self.run(move |conn| {
+            let before = before_unix_nano as i64;
+            let tx = conn.transaction().map_err(store)?;
+            // ponytail: unindexed scan of changes, hourly on a small table; index changes.time if it grows.
+            tx.execute("DELETE FROM changes WHERE time < ?1", [before])
+                .map_err(store)?;
+            tx.execute(
+                "DELETE FROM notifications WHERE failed = 1 AND next_at < ?1",
+                [before],
+            )
+            .map_err(store)?;
+            tx.commit().map_err(store)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -418,6 +435,32 @@ mod tests {
         let rows = pending(&SqliteAlertStore::open(&path).unwrap(), 10);
         let left: Vec<(i64, u64)> = rows.iter().map(|n| (n.id, n.next_unix_nano)).collect();
         assert_eq!(left, [(ids[1], 77), (ids[3], 5)]);
+    }
+
+    #[test]
+    fn prune_drops_old_history_and_keeps_the_rest() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        let mut old = with_connectors(change("a", None, State::Firing, 10), &["a", "b"]);
+        old.labels = "old".into();
+        let recent = with_connectors(change("b", None, State::Firing, 100), &["a", "b"]);
+        block_on(store.record(vec![old, recent])).unwrap();
+        let ids: Vec<i64> = pending(&store, 10).iter().map(|n| n.id).collect();
+        block_on(store.failed(ids[0], 20)).unwrap();
+        block_on(store.failed(ids[2], 200)).unwrap();
+        block_on(store.prune(50)).unwrap();
+        let left: Vec<i64> = pending(&store, 10).iter().map(|n| n.id).collect();
+        assert_eq!(left, [ids[1], ids[3]]);
+        assert_eq!(changes(&path).len(), 1);
+        let failed: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE failed = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failed, 1);
     }
 
     #[test]

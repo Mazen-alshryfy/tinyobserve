@@ -19,7 +19,7 @@ Consequences:
 - Retention and the disk cap cannot delete an Alert state. The file must be backed up with the data directory.
 - A point that arrives after its Step was evaluated is not seen. There is no evaluation lag.
 - A query change combined with a restart keeps the old states, because the change is detected in the process only.
-- The `changes` table grows without a limit until pruning is added (#90).
+- History is pruned: Alert changes and failed Notifications older than 30 days are deleted.
 
 ## Considered Options
 
