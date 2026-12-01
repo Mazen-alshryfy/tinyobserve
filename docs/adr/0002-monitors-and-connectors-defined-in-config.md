@@ -1,6 +1,6 @@
 # Monitors and Connectors are defined in a config file, not in the UI
 
-Monitors and Connectors live in a TOML file that is versioned in git and reloaded on `SIGHUP`. The API does not edit them. For now Monitors and Alert states are shown through the API only (`POST /api/alerts`, ADR 0008). A web page is planned with the UI rebuild (#87). This avoids a write API, editing forms and backups of definitions. It keeps changes reviewable, at the cost of a commit to tune a threshold. Connector secrets are referenced from environment variables, so the file is safe to commit.
+Monitors and Connectors live in a TOML file that is versioned in git and reloaded on `SIGHUP`. The API does not edit them. For now Monitors and Alert states are shown through the API only (`POST /api/alerts`, ADR 0008). A web page is planned with the UI rebuild (#87). This avoids a write API, editing forms and backups of definitions. It keeps changes reviewable, at the cost of a commit to tune a threshold. Connector secrets stay in environment variables, but the full config file also holds the ingest and API tokens, so the file itself must not be committed.
 
 `SIGHUP` rereads and validates the whole file but applies only `[alerting]`. If any section is invalid, the running Monitors and Connectors stay. The other sections and the environment variables need a restart.
 
