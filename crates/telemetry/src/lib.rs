@@ -1,3 +1,8 @@
+//! Telemetry domain types, storage traits and the ingest, search, retention and disk cap logic.
+//! Storage adapters implement the store traits; this crate holds no I/O of its own.
+
+#![warn(missing_docs)]
+
 mod metrics;
 pub use metrics::*;
 mod query;

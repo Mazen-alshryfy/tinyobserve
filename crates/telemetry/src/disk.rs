@@ -37,6 +37,7 @@ impl Default for DiskGate {
 }
 
 impl DiskGate {
+    /// A gate that starts open, so tests need no measurement first.
     #[cfg(test)]
     #[must_use]
     pub fn open() -> Self {
