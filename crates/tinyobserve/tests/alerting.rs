@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,6 +17,10 @@ use tinyobserve_telemetry_otlp::{
     AnyValue, ExportMetricsServiceRequest, Gauge, KeyValue, Metric, NumberDataPoint, Resource,
     ResourceMetrics, ScopeMetrics, metric, number_data_point,
 };
+
+mod common;
+
+use common::eventually;
 
 const SEC: u64 = 1_000_000_000;
 
@@ -45,60 +49,26 @@ impl Server {
         )
         .unwrap();
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
+        command
             .arg("--config")
             .arg(&config)
             .env("NTFY_TOKEN", "secret")
-            .envs(env.iter().copied())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let (sender, lines) = mpsc::channel();
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        thread::spawn(move || {
-            for line in stderr.lines().map_while(Result::ok) {
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut server = Self {
+            .envs(env.iter().copied());
+        let (mut child, lines) = common::spawn(command);
+        let (ingest, api) = common::listening(&mut child, &lines, true);
+        Self {
             child,
             dir: dir.to_path_buf(),
-            ingest: "127.0.0.1:0".parse().unwrap(),
-            api: "127.0.0.1:0".parse().unwrap(),
+            ingest,
+            api: api.unwrap(),
             lines,
-        };
-        let (mut ingest, mut api) = (None, None);
-        (server.ingest, server.api) = server
-            .wait_for(Duration::from_secs(15), |line| {
-                if let Some(addr) = line.strip_prefix("api listening on ") {
-                    api = Some(addr.parse().unwrap());
-                } else if let Some(addr) = line.strip_prefix("listening on ") {
-                    ingest = Some(addr.parse().unwrap());
-                }
-                ingest.zip(api)
-            })
-            .expect("server did not start");
-        server
+        }
     }
 
     /// Returns the first line `pick` accepts, or `None` once `timeout` passes.
-    fn wait_for<T>(&self, timeout: Duration, mut pick: impl FnMut(&str) -> Option<T>) -> Option<T> {
-        let end = Instant::now() + timeout;
-        loop {
-            let left = end.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) => {
-                    if let Some(found) = pick(&line) {
-                        return Some(found);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => return None,
-                Err(RecvTimeoutError::Disconnected) => panic!("server exited"),
-            }
-        }
+    fn wait_for<T>(&self, timeout: Duration, pick: impl FnMut(&str) -> Option<T>) -> Option<T> {
+        common::wait_for(&self.lines, timeout, pick)
     }
 
     /// Rewrites the config, sends SIGHUP and returns the "config reloaded" log line.
@@ -112,7 +82,7 @@ impl Server {
         let status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
         assert!(status.success());
         let line = self
-            .wait_for(Duration::from_secs(10), |line| {
+            .wait_for(common::TIMEOUT, |line| {
                 line.starts_with("config reload").then(|| line.to_string())
             })
             .expect("no config reload line");
@@ -170,9 +140,7 @@ fn exchange(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8])
     }
     head.push_str("\r\n");
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
     let _ = stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(body));
@@ -262,7 +230,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     }
 
     let mut b_fired = false;
-    let a_fired = server.wait_for(Duration::from_secs(15), |line| {
+    let a_fired = server.wait_for(common::TIMEOUT, |line| {
         b_fired |= fired("b")(line).is_some();
         fired("a")(line)
     });
@@ -278,7 +246,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     server.ingest_metrics(vec![gauge(hot_b)]);
     // b firing proves the evaluator ran after the restart, so a stayed quiet on purpose.
     let mut a_again = false;
-    let b_fired = server.wait_for(Duration::from_secs(15), |line| {
+    let b_fired = server.wait_for(common::TIMEOUT, |line| {
         a_again |= fired("a")(line).is_some();
         fired("b")(line)
     });
@@ -389,7 +357,7 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
 
     let server = Server::start(&dir, ntfy.addr, false);
     hot(&server, "a");
-    let retrying = server.wait_for(Duration::from_secs(15), |line| {
+    let retrying = server.wait_for(common::TIMEOUT, |line| {
         (line.starts_with("notification 1 to phone failed, retrying")).then_some(())
     });
     assert!(retrying.is_some(), "the failed send was never logged");
@@ -411,10 +379,7 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     let server = Server::start(&dir, ntfy.addr, false);
     assert!(
         server
-            .wait_for(
-                Duration::from_secs(15),
-                delivered_title("hot firing: host=a")
-            )
+            .wait_for(common::TIMEOUT, delivered_title("hot firing: host=a"))
             .is_some(),
         "the notification was never delivered"
     );
@@ -429,10 +394,7 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     hot(&server, "b");
     assert!(
         server
-            .wait_for(
-                Duration::from_secs(15),
-                delivered_title("hot firing: host=b")
-            )
+            .wait_for(common::TIMEOUT, delivered_title("hot firing: host=b"))
             .is_some(),
         "host b was never notified"
     );
@@ -450,7 +412,7 @@ fn start_firing(name: &str) -> Server {
         .map(|n| temperature(start + n * SEC / 10, "a", 90))
         .collect();
     server.ingest_metrics(vec![gauge(hot)]);
-    let fired = server.wait_for(Duration::from_secs(15), fired("a"));
+    let fired = server.wait_for(common::TIMEOUT, fired("a"));
     assert!(fired.is_some(), "host a never fired");
     server
 }
@@ -487,20 +449,14 @@ fn a_silent_host_goes_no_data_and_recovers() {
     let server = Server::start(&dir, ntfy.addr, true);
 
     cold(&server, "a");
-    let no_data = server.wait_for(
-        Duration::from_secs(15),
-        delivered_title("hot no data: host=a"),
-    );
+    let no_data = server.wait_for(common::TIMEOUT, delivered_title("hot no data: host=a"));
     assert!(no_data.is_some(), "the silent host never went no data");
     let (status, body) = server.alerts(&[("authorization", "Bearer reader")]);
     assert_eq!(status, 200);
     assert_eq!(body["monitors"][0]["alerts"][0]["state"], "no_data");
 
     cold(&server, "a");
-    let recovered = server.wait_for(
-        Duration::from_secs(15),
-        delivered_title("hot recovered: host=a"),
-    );
+    let recovered = server.wait_for(common::TIMEOUT, delivered_title("hot recovered: host=a"));
     assert!(recovered.is_some(), "the host never recovered");
     let paged = ntfy.accepted("hot no data: host=a");
     assert_eq!(paged.len(), 1);
@@ -519,7 +475,7 @@ fn with_no_data_off_a_silent_host_sends_nothing() {
     let server = Server::start(&dir, ntfy.addr, false);
 
     cold(&server, "a");
-    let created = server.wait_for(Duration::from_secs(15), |line| {
+    let created = server.wait_for(common::TIMEOUT, |line| {
         (line.starts_with("alert hot ") && line.ends_with("ok -> ok")).then_some(())
     });
     assert!(created.is_some(), "host a never appeared");
@@ -528,7 +484,7 @@ fn with_no_data_off_a_silent_host_sends_nothing() {
 
     hot(&server, "b");
     let mut saw_no_data = false;
-    let b_fired = server.wait_for(Duration::from_secs(15), |line| {
+    let b_fired = server.wait_for(common::TIMEOUT, |line| {
         saw_no_data |= line.ends_with("-> no_data");
         delivered_title("hot firing: host=b")(line)
     });
@@ -553,7 +509,7 @@ fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
     });
     assert_eq!(line, "config reloaded (monitors: 2, connectors: 1)");
 
-    let judged = server.wait_for(Duration::from_secs(20), |line| {
+    let judged = server.wait_for(common::TIMEOUT, |line| {
         line.starts_with("alert quiet ").then(|| line.to_string())
     });
     assert_eq!(
@@ -565,17 +521,6 @@ fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
         sent.elapsed() >= Duration::from_secs(5),
         "judged before a full Step"
     );
-}
-
-fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(found) = attempt() {
-            return found;
-        }
-        assert!(Instant::now() < end, "condition never became true");
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn count(db: &Path, sql: &str) -> i64 {
@@ -614,7 +559,7 @@ fn a_notification_failing_for_24_hours_is_marked_failed() {
     let ntfy = FakeNtfy::start(500);
     let server = Server::start(&dir, ntfy.addr, false);
     hot(&server, "a");
-    let retrying = server.wait_for(Duration::from_secs(15), |line| {
+    let retrying = server.wait_for(common::TIMEOUT, |line| {
         line.starts_with("notification 1 to phone failed, retrying")
             .then_some(())
     });

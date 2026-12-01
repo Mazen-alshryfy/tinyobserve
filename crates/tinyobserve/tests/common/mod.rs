@@ -1,0 +1,98 @@
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const TIMEOUT: Duration = Duration::from_mins(1);
+
+/// Spawns `command` with stderr piped to a channel that outlives the receiver.
+pub fn spawn(mut command: Command) -> (Child, Receiver<String>) {
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (sender, lines) = mpsc::channel();
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = sender.send(line);
+        }
+    });
+    (child, lines)
+}
+
+/// Waits for the listen lines and returns the (ingest, api) addresses.
+/// Kills the child and panics if they do not show up.
+pub fn listening(
+    child: &mut Child,
+    lines: &Receiver<String>,
+    api: bool,
+) -> (SocketAddr, Option<SocketAddr>) {
+    let end = Instant::now() + TIMEOUT;
+    let (mut ingest, mut api_addr) = (None, None);
+    let reason = loop {
+        if let Some(ingest) = ingest
+            && (api_addr.is_some() || !api)
+        {
+            return (ingest, api_addr);
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => {
+                let (slot, addr) = match line.strip_prefix("api listening on ") {
+                    Some(addr) => (&mut api_addr, addr),
+                    None => match line.strip_prefix("listening on ") {
+                        Some(addr) => (&mut ingest, addr),
+                        None => continue,
+                    },
+                };
+                match addr.parse() {
+                    Ok(addr) => *slot = Some(addr),
+                    Err(error) => break format!("bad address {addr:?}: {error}"),
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => break "timed out".to_string(),
+            Err(RecvTimeoutError::Disconnected) => break "server exited".to_string(),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("server did not start: {reason}");
+}
+
+/// Returns the first line `pick` accepts, or `None` once `timeout` passes.
+pub fn wait_for<T>(
+    lines: &Receiver<String>,
+    timeout: Duration,
+    mut pick: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    let end = Instant::now() + timeout;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => {
+                if let Some(found) = pick(&line) {
+                    return Some(found);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => return None,
+            Err(RecvTimeoutError::Disconnected) => panic!("server exited"),
+        }
+    }
+}
+
+pub fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(found) = attempt() {
+            return found;
+        }
+        assert!(Instant::now() < end, "condition never became true");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
