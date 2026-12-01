@@ -267,7 +267,7 @@ pub const FAIL_WRITE: &str = "tinyobserve-fault-fail-write";
 #[cfg(all(feature = "fault-injection", debug_assertions))]
 pub const FAKE_DISK_USAGE: &str = "tinyobserve-fault-disk-usage";
 
-type Reply = oneshot::Sender<Result<(), String>>;
+type Reply = oneshot::Sender<Result<(), Error>>;
 
 fn reply_write(result: Result<(), Error>, failures: &mut usize, reply: Reply) -> bool {
     let keep_going = match &result {
@@ -288,7 +288,7 @@ fn reply_write(result: Result<(), Error>, failures: &mut usize, reply: Reply) ->
             }
         }
     };
-    let _ = reply.send(result.map_err(|err| err.to_string()));
+    let _ = reply.send(result);
     keep_going
 }
 
@@ -297,7 +297,7 @@ enum Job {
     AppendMetrics(Vec<Point>, Reply),
     AppendTraces(Vec<Span>, Reply),
     Drop(Signal, u64, u64, Reply),
-    DropOldest(u64, oneshot::Sender<Result<bool, String>>),
+    DropOldest(u64, oneshot::Sender<Result<bool, Error>>),
 }
 
 enum Read {
@@ -305,7 +305,7 @@ enum Read {
         Query,
         usize,
         Option<Cursor>,
-        oneshot::Sender<Result<Page, String>>,
+        oneshot::Sender<Result<Page, Error>>,
     ),
     Metrics(
         MetricQuery,
@@ -333,7 +333,7 @@ fn query_error(err: Error) -> QueryError {
         {
             QueryError::TimedOut
         }
-        err => QueryError::ReadFailed(err.to_string().into()),
+        err => QueryError::ReadFailed(err.into()),
     }
 }
 
@@ -360,9 +360,10 @@ impl SqliteLogStore {
                 while let Some(read) = read_queue.blocking_recv() {
                     match read {
                         Read::Logs(query, limit, after, reply) => {
-                            let result = reader
-                                .search(&query, limit, after, DEFAULT_BUDGET, || reply.is_closed())
-                                .map_err(|err| err.to_string());
+                            let result =
+                                reader.search(&query, limit, after, DEFAULT_BUDGET, || {
+                                    reply.is_closed()
+                                });
                             let _ = reply.send(result);
                         }
                         Read::Metrics(query, reply) => {
@@ -431,7 +432,7 @@ impl SqliteLogStore {
                             Ok(Dropped::Days(_)) => Ok(()),
                             Err(err) => {
                                 eprintln!("retention failed for {}: {err}", signal.as_str());
-                                Err(err.to_string())
+                                Err(err)
                             }
                         };
                         let _ = reply.send(result);
@@ -445,7 +446,7 @@ impl SqliteLogStore {
                             Ok(None) => Ok(false),
                             Err(err) => {
                                 eprintln!("disk cap failed: {err}");
-                                Err(err.to_string())
+                                Err(err)
                             }
                         };
                         let _ = reply.send(result);
@@ -490,7 +491,7 @@ impl telemetry::LogStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match committed.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
+            Ok(Err(err)) => Err(telemetry::Error::WriteFailed(err.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
@@ -503,7 +504,7 @@ impl telemetry::LogStore for SqliteLogStore {
     ) -> Result<Page, QueryError> {
         self.ask(|reply| Read::Logs(query, limit, after, reply))
             .await?
-            .map_err(|message| QueryError::ReadFailed(message.into()))
+            .map_err(|err| QueryError::ReadFailed(err.into()))
     }
 }
 
@@ -515,7 +516,7 @@ impl telemetry::MetricStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match committed.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
+            Ok(Err(err)) => Err(telemetry::Error::WriteFailed(err.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
@@ -543,7 +544,7 @@ impl telemetry::TraceStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match committed.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
+            Ok(Err(err)) => Err(telemetry::Error::WriteFailed(err.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
@@ -588,7 +589,7 @@ impl telemetry::PartitionStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match done.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
+            Ok(Err(err)) => Err(telemetry::Error::WriteFailed(err.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
@@ -601,7 +602,7 @@ impl telemetry::PartitionStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match done.await {
             Ok(Ok(dropped)) => Ok(dropped),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
+            Ok(Err(err)) => Err(telemetry::Error::WriteFailed(err.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
@@ -2663,7 +2664,10 @@ mod tests {
                 &store,
                 vec![poison(FAIL_WRITE, time)],
             ));
-            assert!(matches!(result, Err(telemetry::Error::WriteFailed(_))));
+            let err = result.unwrap_err();
+            assert!(matches!(err, telemetry::Error::WriteFailed(_)));
+            let source = std::error::Error::source(&err).unwrap();
+            assert!(matches!(source.downcast_ref::<Error>(), Some(Error::Io(_))));
         }
         block_on(store.writer_stopped());
         let result = block_on(telemetry::LogStore::append(
@@ -2792,7 +2796,35 @@ mod tests {
             &store,
             vec![record(1, &resource)],
         ));
-        assert!(matches!(result, Err(telemetry::Error::WriteFailed(_))));
+        let err = result.unwrap_err();
+        assert!(matches!(err, telemetry::Error::WriteFailed(_)));
+        let source = std::error::Error::source(&err).unwrap();
+        assert!(matches!(
+            source.downcast_ref::<Error>(),
+            Some(Error::Sqlite(_))
+        ));
+    }
+
+    #[test]
+    fn a_read_error_keeps_its_cause() {
+        let dir = temp_dir("read_error");
+        let store = SqliteLogStore::start(&dir).unwrap();
+        fs::create_dir(dir.join("logs/1970-01-01.sqlite")).unwrap();
+        let err = scan_all(&store).unwrap_err();
+        assert!(matches!(err, QueryError::ReadFailed(_)));
+        let source = std::error::Error::source(&err).unwrap();
+        assert!(matches!(
+            source.downcast_ref::<Error>(),
+            Some(Error::Sqlite(_))
+        ));
+    }
+
+    #[test]
+    fn query_error_keeps_the_cause() {
+        let err = query_error(Error::Io(std::io::Error::other("disk gone")));
+        assert!(matches!(err, QueryError::ReadFailed(_)));
+        let source = std::error::Error::source(&err).unwrap();
+        assert!(matches!(source.downcast_ref::<Error>(), Some(Error::Io(_))));
     }
 
     fn tagged(time: u64, tag: &str) -> LogRecord {
