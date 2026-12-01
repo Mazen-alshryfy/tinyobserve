@@ -19,6 +19,7 @@ struct Tracked {
     monitor: Monitor,
     last_eval: Option<u64>,
     last_step_end: Option<u64>,
+    first_seen: u64,
 }
 
 struct Evaluation {
@@ -39,7 +40,6 @@ pub struct Evaluator<M, A> {
     alerts: A,
     tracked: HashMap<String, Tracked>,
     groups: HashMap<String, HashMap<String, Group>>,
-    started: Option<u64>,
 }
 
 impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
@@ -67,13 +67,11 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             alerts,
             tracked: HashMap::new(),
             groups,
-            started: None,
         })
     }
 
     pub async fn tick(&mut self, config: &Config, now_unix_nano: u64) -> Ticked {
         let mut out = Ticked::default();
-        let started = *self.started.get_or_insert(now_unix_nano);
         let wanted: HashSet<&str> = config.monitors.iter().map(|m| m.name.as_str()).collect();
         let gone: HashSet<String> = self
             .tracked
@@ -92,9 +90,9 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             }
         }
         for monitor in &config.monitors {
-            let result = match self.apply_definition(monitor).await {
+            let result = match self.apply_definition(monitor, now_unix_nano).await {
                 Ok(()) => {
-                    self.evaluate_if_due(monitor, now_unix_nano, started, &mut out.changes)
+                    self.evaluate_if_due(monitor, now_unix_nano, &mut out.changes)
                         .await
                 }
                 Err(e) => Err(e),
@@ -106,14 +104,18 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
         out
     }
 
-    async fn apply_definition(&mut self, monitor: &Monitor) -> Result<(), Error> {
+    async fn apply_definition(&mut self, monitor: &Monitor, now: u64) -> Result<(), Error> {
+        let mut first_seen = now;
         match self.tracked.get(&monitor.name) {
             Some(t) if t.monitor == *monitor => return Ok(()),
             Some(t) if t.monitor.query != monitor.query => {
                 self.alerts.forget(monitor.name.clone()).await?;
                 self.groups.remove(&monitor.name);
             }
-            _ => {
+            other => {
+                if let Some(t) = other {
+                    first_seen = t.first_seen;
+                }
                 for group in self
                     .groups
                     .entry(monitor.name.clone())
@@ -130,6 +132,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
                 monitor: monitor.clone(),
                 last_eval: None,
                 last_step_end: None,
+                first_seen,
             },
         );
         Ok(())
@@ -139,7 +142,6 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
         &mut self,
         monitor: &Monitor,
         now: u64,
-        started: u64,
         changes: &mut Vec<Change>,
     ) -> Result<(), Error> {
         let Some(tracked) = self.tracked.get_mut(&monitor.name) else {
@@ -153,7 +155,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             return Ok(());
         }
         tracked.last_eval = Some(now);
-        let last_step_end = tracked.last_step_end;
+        let (last_step_end, started) = (tracked.last_step_end, tracked.first_seen);
         let Some(done) = self.evaluate(monitor, now, started, last_step_end).await? else {
             return Ok(());
         };
@@ -1155,5 +1157,45 @@ mod tests {
             ticked.changes,
             [change("a", Some(State::Ok), State::NoData, 245 * S)]
         );
+    }
+
+    #[test]
+    fn a_monitor_added_later_is_not_judged_on_a_step_before_it() {
+        let (mut ev, _, alerts) = start(Alerts::default());
+        tick(&mut ev, &config(vec![monitor(1)]), 125 * S);
+        tick(&mut ev, &config(vec![monitor(1)]), 605 * S);
+        let mut added = ungrouped();
+        added.name = "cold".into();
+        let cfg = config(vec![monitor(1), added]);
+        tick(&mut ev, &cfg, 665 * S);
+        tick(&mut ev, &cfg, 725 * S);
+        assert!(
+            alerts
+                .recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.monitor != "cold")
+        );
+        let ticked = tick(&mut ev, &cfg, 785 * S);
+        assert_eq!(ticked.changes.len(), 1);
+        assert_eq!(ticked.changes[0].monitor, "cold");
+        assert_eq!(ticked.changes[0].to, State::NoData);
+    }
+
+    #[test]
+    fn a_monitor_whose_query_changed_is_not_judged_on_a_step_before_it() {
+        let (mut ev, _, alerts) = start(Alerts::default());
+        let mut m = ungrouped();
+        tick(&mut ev, &config(vec![m.clone()]), 125 * S);
+        tick(&mut ev, &config(vec![m.clone()]), 245 * S);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
+        m.query.metric = "other".into();
+        let cfg = config(vec![m]);
+        tick(&mut ev, &cfg, 605 * S);
+        tick(&mut ev, &cfg, 665 * S);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
+        tick(&mut ev, &cfg, 725 * S);
+        assert_eq!(alerts.recorded.lock().unwrap().len(), 2);
     }
 }
