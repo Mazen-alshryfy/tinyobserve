@@ -36,7 +36,7 @@ pub enum QueryError {
     #[error("storage is not available")]
     StorageUnavailable,
     #[error("read failed: {0}")]
-    ReadFailed(String),
+    ReadFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("{0}")]
     NotFound(&'static str),
     #[error("storage read timed out")]

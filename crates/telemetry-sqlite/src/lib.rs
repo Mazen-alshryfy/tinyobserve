@@ -333,7 +333,7 @@ fn query_error(err: Error) -> QueryError {
         {
             QueryError::TimedOut
         }
-        err => QueryError::ReadFailed(err.to_string()),
+        err => QueryError::ReadFailed(err.to_string().into()),
     }
 }
 
@@ -490,7 +490,7 @@ impl telemetry::LogStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match committed.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
@@ -503,7 +503,7 @@ impl telemetry::LogStore for SqliteLogStore {
     ) -> Result<Page, QueryError> {
         self.ask(|reply| Read::Logs(query, limit, after, reply))
             .await?
-            .map_err(QueryError::ReadFailed)
+            .map_err(|message| QueryError::ReadFailed(message.into()))
     }
 }
 
@@ -515,7 +515,7 @@ impl telemetry::MetricStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match committed.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
@@ -543,7 +543,7 @@ impl telemetry::TraceStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match committed.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
@@ -588,7 +588,7 @@ impl telemetry::PartitionStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match done.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
@@ -601,7 +601,7 @@ impl telemetry::PartitionStore for SqliteLogStore {
             .map_err(|_| telemetry::Error::StorageUnavailable)?;
         match done.await {
             Ok(Ok(dropped)) => Ok(dropped),
-            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message)),
+            Ok(Err(message)) => Err(telemetry::Error::WriteFailed(message.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
     }
