@@ -1658,7 +1658,15 @@ fn panicking_writer_stops_the_process() {
 #[test]
 fn expired_day_files_are_deleted_by_the_periodic_retention() {
     const TEST: &str = "periodic_retention";
-    let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("data")).unwrap();
+    fs::write(
+        dir.join("data")
+            .join(tinyobserve_telemetry_sqlite::FAKE_DISK_USAGE),
+        "1 99",
+    )
+    .unwrap();
     let server = Server::launch_with_env(
         TEST,
         LONG_TIMEOUT_SECS,
