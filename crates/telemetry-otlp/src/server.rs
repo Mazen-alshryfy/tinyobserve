@@ -42,6 +42,25 @@ fn read_timeout<S>(state: &State<S>) -> Duration {
     Duration::from_secs(state.config.read_timeout_secs)
 }
 
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+// Running out of file descriptors fails every accept, so wait instead of spinning.
+async fn accept_with_backoff<T, F, Fut>(mut accept: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(accepted) => return accepted,
+            Err(err) => {
+                eprintln!("accept failed: {err}");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+            }
+        }
+    }
+}
+
 pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static>(
     config: Config,
     ingest: Ingest<S>,
@@ -54,13 +73,7 @@ pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static>(
         permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
     });
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(err) => {
-                eprintln!("accept failed: {err}");
-                continue;
-            }
-        };
+        let (stream, _) = accept_with_backoff(|| listener.accept()).await;
         let state = Arc::clone(&state);
         let read_timeout = read_timeout(&state);
         tokio::spawn(async move {
@@ -380,5 +393,28 @@ mod tests {
             assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(retry_after(&reply), "1");
         }
+    }
+
+    #[test]
+    fn accept_backs_off_then_recovers() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut calls = 0;
+            let start = std::time::Instant::now();
+            let accepted = accept_with_backoff(|| {
+                calls += 1;
+                std::future::ready(if calls <= 2 {
+                    Err(std::io::Error::other("too many open files"))
+                } else {
+                    Ok(calls)
+                })
+            })
+            .await;
+            assert_eq!(accepted, 3);
+            assert!(start.elapsed() >= 2 * ACCEPT_BACKOFF);
+        });
     }
 }

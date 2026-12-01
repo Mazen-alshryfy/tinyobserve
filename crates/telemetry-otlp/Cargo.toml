@@ -17,3 +17,6 @@ subtle = { workspace = true }
 thiserror = { workspace = true }
 tinyobserve-telemetry = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
