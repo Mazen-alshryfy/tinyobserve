@@ -287,7 +287,7 @@ impl SqliteLogStore {
                             Ok(DroppedOldest::Refused(day)) => {
                                 if !cap_refused {
                                     eprintln!(
-                                        "disk cap refused for {}: it is the newest stored day, check the clock",
+                                        "disk cap refused for {}: it is the newest stored day and more than 1 day behind today, check the clock",
                                         day_name(day)
                                     );
                                 }
