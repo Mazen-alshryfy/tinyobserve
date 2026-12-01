@@ -25,6 +25,7 @@ impl Default for Config {
 }
 
 impl Config {
+    #[must_use]
     pub fn retention_days(&self, signal: Signal) -> u32 {
         match signal {
             Signal::Logs => self.logs_retention_days,

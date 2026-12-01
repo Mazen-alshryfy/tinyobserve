@@ -53,7 +53,7 @@ pub struct ScopeLogs {
     pub log_records: Vec<LogRecord>,
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct InstrumentationScope {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -206,13 +206,13 @@ pub struct Histogram {
 }
 
 // Exponential histograms and summaries are only counted, so their points decode to nothing.
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct SetAside {
     #[prost(message, repeated, tag = "1")]
     pub data_points: Vec<Empty>,
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct Empty {}
 
 #[derive(Clone, PartialEq, Message)]
@@ -265,13 +265,13 @@ pub struct HistogramDataPoint {
     pub max: Option<f64>,
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct ExportMetricsServiceResponse {
     #[prost(message, optional, tag = "1")]
     pub partial_success: Option<ExportMetricsPartialSuccess>,
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct ExportMetricsPartialSuccess {
     #[prost(int64, tag = "1")]
     pub rejected_data_points: i64,
@@ -355,7 +355,7 @@ pub struct SpanLink {
     pub flags: u32,
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct SpanStatus {
     #[prost(string, tag = "2")]
     pub message: String,
@@ -363,13 +363,13 @@ pub struct SpanStatus {
     pub code: i32,
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct ExportTraceServiceResponse {
     #[prost(message, optional, tag = "1")]
     pub partial_success: Option<ExportTracePartialSuccess>,
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct ExportTracePartialSuccess {
     #[prost(int64, tag = "1")]
     pub rejected_spans: i64,
@@ -377,7 +377,7 @@ pub struct ExportTracePartialSuccess {
     pub error_message: String,
 }
 
-#[derive(Clone, PartialEq, Message)]
+#[derive(Clone, PartialEq, Eq, Message)]
 pub struct Status {
     #[prost(int32, tag = "1")]
     pub code: i32,
@@ -487,7 +487,7 @@ fn child(parent: Kind, field: u64) -> Option<Kind> {
         (Span, 13) => SpanLink,
         (Span, 9) | (SpanEvent, 3) | (SpanLink, 4) => KeyValue,
         (NumberPoint, 7) | (HistogramPoint, 9) => KeyValue,
-        (Resource, 1) | (LogRecord, 6) | (KeyValueList, 1) => KeyValue,
+        (Resource | KeyValueList, 1) | (LogRecord, 6) => KeyValue,
         (LogRecord, 5) | (KeyValue, 2) | (ArrayValue, 1) => AnyValue,
         (AnyValue, 5) => ArrayValue,
         (AnyValue, 6) => KeyValueList,

@@ -80,6 +80,7 @@ fn attributes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, AnyValue)>
 }
 
 impl MonitorQuery {
+    #[must_use]
     pub fn to_metric_query(&self, start_unix_nano: u64, end_unix_nano: u64) -> MetricQuery {
         MetricQuery {
             name: self.metric.clone(),
@@ -113,6 +114,7 @@ pub struct Condition {
 }
 
 impl Condition {
+    #[must_use]
     pub fn holds(&self, value: f64) -> bool {
         match self.comparison {
             Comparison::Gt => value > self.threshold,
@@ -123,7 +125,7 @@ impl Condition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connector {
     pub name: String,

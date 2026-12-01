@@ -3,7 +3,7 @@ use crate::{AnyValue, Cursor, KeyValue, Span, query::has};
 pub const DEFAULT_TRACE_LIMIT: usize = 20;
 pub const MAX_TRACE_LIMIT: usize = 100;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceQuery {
     /// Inclusive.
     pub start_unix_nano: u64,
@@ -17,6 +17,7 @@ pub struct TraceQuery {
 
 impl TraceQuery {
     /// One span must meet every set condition. `errors_only` is not part of it.
+    #[must_use]
     pub fn matches_span(&self, start: u64, end: u64, name: &str, resource: &[KeyValue]) -> bool {
         (self.start_unix_nano..self.end_unix_nano).contains(&start)
             && self.service.as_ref().is_none_or(|service| {
@@ -32,13 +33,13 @@ impl TraceQuery {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceRoot {
     pub service: Option<String>,
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceSummary {
     pub trace_id: Vec<u8>,
     pub start_unix_nano: u64,
@@ -51,7 +52,7 @@ pub struct TraceSummary {
 }
 
 /// `traces` may hold fewer than the limit while `next` is `Some`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TracePage {
     pub traces: Vec<TraceSummary>,
     pub next: Option<Cursor>,
@@ -64,10 +65,12 @@ pub struct Trace {
 }
 
 impl Trace {
+    #[must_use]
     pub fn truncated(&self) -> bool {
         (self.spans.len() as u64) < self.summary.span_count
     }
 
+    #[must_use]
     pub fn incomplete(&self) -> bool {
         self.summary.incomplete || self.truncated()
     }

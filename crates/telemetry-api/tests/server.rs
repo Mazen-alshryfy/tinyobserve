@@ -291,7 +291,7 @@ fn exchange(
         .unwrap();
     let _ = stream
         .write_all(head(method, path, headers).as_bytes())
-        .and_then(|_| stream.write_all(body));
+        .and_then(|()| stream.write_all(body));
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
     parse(&raw)

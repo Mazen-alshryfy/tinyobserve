@@ -51,6 +51,7 @@ impl Config {
     }
 
     /// Checks an `Authorization` header value against every token without an early exit.
+    #[must_use]
     pub fn accepts(&self, authorization: Option<&[u8]>) -> bool {
         tinyobserve_telemetry::accepts_bearer(&self.tokens, authorization)
     }

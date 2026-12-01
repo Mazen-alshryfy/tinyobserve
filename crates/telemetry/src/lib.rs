@@ -21,13 +21,14 @@ pub enum Signal {
 }
 
 impl Signal {
-    pub const ALL: [Signal; 3] = [Signal::Logs, Signal::Metrics, Signal::Traces];
+    pub const ALL: [Self; 3] = [Self::Logs, Self::Metrics, Self::Traces];
 
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Signal::Logs => "logs",
-            Signal::Metrics => "metrics",
-            Signal::Traces => "traces",
+            Self::Logs => "logs",
+            Self::Metrics => "metrics",
+            Self::Traces => "traces",
         }
     }
 }
@@ -39,7 +40,7 @@ pub enum AnyValue {
     Bool(bool),
     Int(i64),
     Double(f64),
-    Array(Vec<AnyValue>),
+    Array(Vec<Self>),
     KeyValueList(Vec<KeyValue>),
     Bytes(Vec<u8>),
 }

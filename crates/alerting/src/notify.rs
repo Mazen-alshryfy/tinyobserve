@@ -11,7 +11,7 @@ pub const MIN_BACKOFF: u64 = 10 * NANOS;
 pub const MAX_BACKOFF: u64 = 3600 * NANOS;
 pub const BATCH: usize = 100;
 /// How long Alert changes and failed Notifications are kept.
-pub const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+pub const KEEP: Duration = Duration::from_hours(30 * 24);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
@@ -25,11 +25,13 @@ pub struct Notification {
 }
 
 impl Notification {
+    #[must_use]
     pub fn is_firing(&self) -> bool {
         // firing and no_data both page
         self.to != State::Ok
     }
 
+    #[must_use]
     pub fn title(&self) -> String {
         let what = match self.to {
             State::Firing => "firing",

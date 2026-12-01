@@ -59,6 +59,7 @@ pub enum MetricNameKind {
 }
 
 impl MetricNameKind {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Gauge => "gauge",
@@ -76,7 +77,7 @@ pub struct MetricName {
     pub unit: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetricNames {
     pub metrics: Vec<MetricName>,
     pub truncated: bool,
@@ -92,7 +93,7 @@ impl<S> Search<S> {
     }
 }
 
-/// Returns `end` clamped so a record stamped i64::MAX stays inside the half-open range.
+/// Returns `end` clamped so a record stamped `i64::MAX` stays inside the half-open range.
 fn checked_range(start: u64, end: u64) -> Result<u64, QueryError> {
     let end = end.min(i64::MAX as u64 + 1);
     if start >= end {
@@ -185,6 +186,7 @@ pub(crate) fn has(attributes: &[KeyValue], key: &str, value: &AnyValue) -> bool 
 }
 
 impl Query {
+    #[must_use]
     pub fn matches(&self, record: &LogRecord) -> bool {
         (self.start_unix_nano..self.end_unix_nano).contains(&record.time_unix_nano)
             && self

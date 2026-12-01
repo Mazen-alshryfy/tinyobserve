@@ -26,9 +26,9 @@ pub enum Aggregation {
 impl Aggregation {
     fn quantile(self) -> Option<f64> {
         match self {
-            Aggregation::P50 => Some(0.5),
-            Aggregation::P95 => Some(0.95),
-            Aggregation::P99 => Some(0.99),
+            Self::P50 => Some(0.5),
+            Self::P95 => Some(0.95),
+            Self::P99 => Some(0.99),
             _ => None,
         }
     }
@@ -73,6 +73,7 @@ impl MetricQuery {
     }
 
     /// The last step is cut at the end of the range.
+    #[must_use]
     pub fn step_bounds(&self, index: u64) -> Range<u64> {
         let start = index
             .saturating_mul(self.step_nanos)
@@ -84,6 +85,7 @@ impl MetricQuery {
         start..end
     }
 
+    #[must_use]
     pub fn matches(&self, resource_attributes: &[KeyValue], attributes: &[KeyValue]) -> bool {
         self.attributes
             .iter()
@@ -231,7 +233,7 @@ fn well_formed(h: &Histogram) -> bool {
         && h.explicit_bounds.windows(2).all(|w| w[0] < w[1])
 }
 
-/// Prometheus histogram_quantile with linear interpolation inside the bucket.
+/// Prometheus `histogram_quantile` with linear interpolation inside the bucket.
 fn quantile(cell: &HistCell, q: f64) -> Option<f64> {
     let total: f64 = cell.counts.iter().map(|c| *c as f64).sum();
     if total == 0.0 || cell.bounds.is_empty() {
@@ -458,17 +460,20 @@ impl Aggregator {
     }
 
     /// Whether a point before the range already seeded this series.
+    #[must_use]
     pub fn has_baseline(&self, id: u64) -> bool {
         self.series
             .get(&id)
             .is_some_and(|s| s.previous.is_some() || s.previous_histogram.is_some())
     }
 
+    #[must_use]
     pub fn tracks(&self, id: u64) -> bool {
         self.series.contains_key(&id)
     }
 
     /// Series whose first in-range increase needs the point before the range.
+    #[must_use]
     pub fn baseline_series(&self) -> Vec<u64> {
         let aggregation = self.query.aggregation;
         let mut ids: Vec<u64> = self
@@ -693,6 +698,7 @@ impl Aggregator {
         Ok(())
     }
 
+    #[must_use]
     pub fn finish(mut self) -> MetricResult {
         for state in self.series.values() {
             if let Some((step, v)) = state.pending {

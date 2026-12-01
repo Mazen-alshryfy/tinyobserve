@@ -463,7 +463,7 @@ impl SqliteLogStore {
 
     /// Resolves once the writer thread is gone.
     pub async fn writer_stopped(&self) {
-        self.jobs.closed().await
+        self.jobs.closed().await;
     }
 
     /// Queues one read for the reader thread and waits for its reply.
@@ -479,7 +479,7 @@ impl SqliteLogStore {
 
     /// Resolves once the reader thread is gone.
     pub async fn reader_stopped(&self) {
-        self.reads.closed().await
+        self.reads.closed().await;
     }
 }
 
@@ -933,9 +933,10 @@ impl SqliteStore {
         // Test-only triggers, absent from release builds.
         #[cfg(any(test, all(feature = "fault-injection", debug_assertions)))]
         for record in records {
-            if record.severity_text == PANIC_WRITER {
-                panic!("fault injection: writer panic");
-            }
+            assert!(
+                record.severity_text != PANIC_WRITER,
+                "fault injection: writer panic"
+            );
             if record.severity_text == FAIL_WRITE {
                 return Err(std::io::Error::other("injected write failure").into());
             }
@@ -3154,7 +3155,7 @@ mod tests {
                 day_index(name.strip_suffix(".sqlite")?)
             })
             .collect();
-        found.sort();
+        found.sort_unstable();
         found
     }
 
@@ -4282,7 +4283,7 @@ mod tests {
                 if failure.code == rusqlite::ErrorCode::OperationInterrupted
         ));
 
-        let ok = open_read_only(&path, &Deadline::new(Duration::from_secs(60))).unwrap();
+        let ok = open_read_only(&path, &Deadline::new(Duration::from_mins(1))).unwrap();
         assert_eq!(
             ok.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
             0

@@ -28,11 +28,11 @@ struct Server {
 }
 
 impl Server {
-    fn start(dir: &Path, ntfy: SocketAddr, no_data: bool) -> Server {
-        Server::start_with_env(dir, ntfy, no_data, &[])
+    fn start(dir: &Path, ntfy: SocketAddr, no_data: bool) -> Self {
+        Self::start_with_env(dir, ntfy, no_data, &[])
     }
 
-    fn start_with_env(dir: &Path, ntfy: SocketAddr, no_data: bool, env: &[(&str, &str)]) -> Server {
+    fn start_with_env(dir: &Path, ntfy: SocketAddr, no_data: bool, env: &[(&str, &str)]) -> Self {
         let no_data = if no_data { "" } else { "no_data = false\n" };
         let config = dir.join("config.toml");
         fs::write(
@@ -62,7 +62,7 @@ impl Server {
                 }
             }
         });
-        let mut server = Server {
+        let mut server = Self {
             child,
             dir: dir.to_path_buf(),
             ingest: "127.0.0.1:0".parse().unwrap(),
@@ -174,7 +174,7 @@ fn exchange(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8])
         .unwrap();
     let _ = stream
         .write_all(head.as_bytes())
-        .and_then(|_| stream.write_all(body));
+        .and_then(|()| stream.write_all(body));
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
     let split = raw
@@ -304,9 +304,9 @@ struct FakeNtfy {
 }
 
 impl FakeNtfy {
-    fn start(status: u16) -> FakeNtfy {
+    fn start(status: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let fake = FakeNtfy {
+        let fake = Self {
             addr: listener.local_addr().unwrap(),
             status: Arc::new(AtomicU16::new(status)),
             posts: Arc::default(),

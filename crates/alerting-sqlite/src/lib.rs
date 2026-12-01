@@ -460,7 +460,7 @@ mod tests {
     }
 
     fn with_connectors(mut c: Change, names: &[&str]) -> Change {
-        c.connectors = names.iter().map(|n| n.to_string()).collect();
+        c.connectors = names.iter().map(std::string::ToString::to_string).collect();
         c.labels = "host=a".into();
         c
     }

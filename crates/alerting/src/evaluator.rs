@@ -260,7 +260,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
 }
 
 impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
-    /// Moves the groups without a value to no_data, and drops the grouped ones kept there too long.
+    /// Moves the groups without a value to `no_data`, and drops the grouped ones kept there too long.
     fn judge_no_data(
         &self,
         monitor: &Monitor,

@@ -27,18 +27,18 @@ struct Server {
 }
 
 impl Server {
-    fn start(test: &str) -> Server {
+    fn start(test: &str) -> Self {
         let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
-        Server::launch(test)
+        Self::launch(test)
     }
 
-    fn restart(mut self, test: &str) -> Server {
+    fn restart(mut self, test: &str) -> Self {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        Server::launch(test)
+        Self::launch(test)
     }
 
-    fn launch(test: &str) -> Server {
+    fn launch(test: &str) -> Self {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
         fs::create_dir_all(&dir).unwrap();
         let config = dir.join("config.toml");
@@ -74,7 +74,7 @@ impl Server {
         thread::spawn(move || {
             let _ = std::io::copy(&mut stderr, &mut std::io::sink());
         });
-        Server {
+        Self {
             child,
             ingest: ingest.unwrap(),
             api: api.unwrap(),
@@ -186,7 +186,7 @@ fn request(
         .unwrap();
     let _ = stream
         .write_all(head.as_bytes())
-        .and_then(|_| stream.write_all(body));
+        .and_then(|()| stream.write_all(body));
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
     parse(&raw)

@@ -17,6 +17,7 @@ pub fn validate_tokens(tokens: &[String]) -> Result<(), TokenError> {
 }
 
 /// Checks an `Authorization` header value against every token without an early exit.
+#[must_use]
 pub fn accepts_bearer(tokens: &[String], authorization: Option<&[u8]>) -> bool {
     let Some(header) = authorization else {
         return false;
@@ -29,6 +30,7 @@ pub fn accepts_bearer(tokens: &[String], authorization: Option<&[u8]>) -> bool {
 }
 
 /// Checks a presented token against every configured token without an early exit.
+#[must_use]
 pub fn accepts_token(tokens: &[String], presented: &[u8]) -> bool {
     tokens
         .iter()
