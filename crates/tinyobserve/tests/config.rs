@@ -150,6 +150,25 @@ fn example_config_is_refused_as_shipped() {
     assert!(out.stderr.contains("ingest.tokens[0]"), "{}", out.stderr);
 }
 
+const NTFY_ENTRY: &str =
+    "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\n";
+
+#[test]
+fn an_unknown_connector_key_or_type_stops_startup() {
+    for (name, extra) in [("key", "extra = 1"), ("type", "type = \"slack\"")] {
+        let dir = tmp(&format!("config_bad_connector_{name}"));
+        let alerting = format!("{NTFY_ENTRY}{extra}\n");
+        let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), &alerting);
+        let out = run(&config);
+        assert_eq!(out.code, Some(1));
+        assert!(
+            out.stderr.contains("alerting.connectors[0]"),
+            "{name}: {}",
+            out.stderr
+        );
+    }
+}
+
 fn next_line_containing(lines: &mpsc::Receiver<String>, needle: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -229,6 +248,18 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     );
     hangup();
     next_line_containing(&lines, "config reloaded (monitors: 2, connectors: 1)");
+
+    for bad in ["extra = 1", "type = \"slack\""] {
+        write(connector(bad) + &monitor("m", "c"));
+        hangup();
+        let line = next_line_containing(&lines, "config reload failed");
+        assert!(
+            line.contains("keeping monitors: 2, connectors: 1"),
+            "{line}"
+        );
+        // toml prints the setting on a later line of its multi-line error
+        next_line_containing(&lines, "alerting.connectors[0]");
+    }
 
     write(monitor("m", "nope"));
     hangup();

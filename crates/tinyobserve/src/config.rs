@@ -371,6 +371,22 @@ mod tests {
     }
 
     #[test]
+    fn unknown_connector_key_and_type_name_the_setting() {
+        let entry =
+            "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\n";
+        let key = parse_err(&with_alerting(&format!("{entry}extra = 1")));
+        assert!(
+            key.contains("alerting.connectors[0] unknown field `extra`"),
+            "{key}"
+        );
+        let kind = parse_err(&with_alerting(&format!("{entry}type = \"slack\"")));
+        assert!(
+            kind.contains("alerting.connectors[0] unknown variant `slack`"),
+            "{kind}"
+        );
+    }
+
+    #[test]
     fn missing_token_env_is_refused() {
         let text = with_alerting(
             "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"",

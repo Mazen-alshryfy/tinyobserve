@@ -138,7 +138,7 @@ pub async fn dispatch(
             blocked.insert(row.connector.clone());
             continue;
         }
-        let sent = match config.connectors.iter().find(|c| c.name == row.connector) {
+        let sent = match config.connectors.iter().find(|c| c.name() == row.connector) {
             Some(connector) => notifier.send(connector, &row).await,
             None => Err(Error::Send(
                 format!("unknown connector {}", row.connector).into(),
@@ -243,12 +243,12 @@ mod tests {
     }
 
     fn connector(name: &str) -> Connector {
-        Connector {
+        Connector::Ntfy(crate::NtfyConnector {
             name: name.into(),
             server: "https://ntfy.example".into(),
             topic: "t".into(),
             token_env: None,
-        }
+        })
     }
 
     fn config() -> Config {
