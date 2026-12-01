@@ -10,7 +10,7 @@ repository.workspace = true
 http = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-thiserror ={ workspace = true }
+thiserror = { workspace = true }
 tinyobserve-telemetry = { workspace = true }
 
 [dev-dependencies]

@@ -604,4 +604,36 @@ mod tests {
         tick(&mut ev, &config(vec![m]), 305 * S);
         assert_eq!(*alerts.forgotten.lock().unwrap(), ["hot"]);
     }
+
+    #[test]
+    fn a_firing_alert_survives_a_condition_change_and_a_query_change_forgets_it() {
+        let stored = Alerts::default();
+        stored.stored.lock().unwrap().push(Alert {
+            monitor: "hot".into(),
+            group: key("a"),
+            state: State::Firing,
+            since_unix_nano: 1,
+        });
+        let (mut ev, metrics, alerts) = start(stored);
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        let mut m = monitor(1);
+        m.condition.threshold = 80.0;
+        tick(&mut ev, &config(vec![m.clone()]), 125 * S);
+        m.condition.threshold = 60.0;
+        tick(&mut ev, &config(vec![m.clone()]), 185 * S);
+        assert!(alerts.recorded.lock().unwrap().is_empty());
+        assert!(alerts.forgotten.lock().unwrap().is_empty());
+
+        m.query.by = vec!["host".into(), "zone".into()];
+        tick(&mut ev, &config(vec![m]), 245 * S);
+        assert_eq!(*alerts.forgotten.lock().unwrap(), ["hot"]);
+        assert!(
+            alerts
+                .recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.from.is_none())
+        );
+    }
 }
