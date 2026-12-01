@@ -825,6 +825,7 @@ name = "tinyobserve-telemetry"
 version = "0.4.0"
 dependencies = [
  "serde",
+ "subtle",
  "thiserror",
 ]
 
@@ -837,7 +838,6 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
- "subtle",
  "thiserror",
  "tinyobserve-telemetry",
  "tokio",
@@ -853,7 +853,6 @@ dependencies = [
  "hyper-util",
  "prost",
  "serde",
- "subtle",
  "thiserror",
  "tinyobserve-telemetry",
  "tokio",

@@ -1,0 +1,57 @@
+use subtle::{Choice, ConstantTimeEq};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TokenError {
+    NoTokens,
+    EmptyToken,
+}
+
+pub fn validate_tokens(tokens: &[String]) -> Result<(), TokenError> {
+    if tokens.is_empty() {
+        return Err(TokenError::NoTokens);
+    }
+    if tokens.iter().any(String::is_empty) {
+        return Err(TokenError::EmptyToken);
+    }
+    Ok(())
+}
+
+/// Checks an `Authorization` header value against every token without an early exit.
+pub fn accepts_bearer(tokens: &[String], authorization: Option<&[u8]>) -> bool {
+    let Some(header) = authorization else {
+        return false;
+    };
+    const PREFIX: &[u8] = b"bearer ";
+    if header.len() < PREFIX.len() || !header[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return false;
+    }
+    accepts_token(tokens, &header[PREFIX.len()..])
+}
+
+/// Checks a presented token against every configured token without an early exit.
+pub fn accepts_token(tokens: &[String], presented: &[u8]) -> bool {
+    tokens
+        .iter()
+        .fold(Choice::from(0), |found, token| {
+            found | token.as_bytes().ct_eq(presented)
+        })
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_and_accepts() {
+        let a = vec!["a".to_owned()];
+        assert_eq!(validate_tokens(&[]), Err(TokenError::NoTokens));
+        assert_eq!(
+            validate_tokens(&[String::new()]),
+            Err(TokenError::EmptyToken)
+        );
+        assert_eq!(validate_tokens(&a), Ok(()));
+        assert!(accepts_bearer(&a, Some(b"Bearer a")));
+        assert!(!accepts_bearer(&a, Some(b"Bearer b")));
+    }
+}

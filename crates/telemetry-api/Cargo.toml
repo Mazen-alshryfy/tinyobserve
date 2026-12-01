@@ -12,7 +12,6 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-subtle = { workspace = true }
 thiserror = { workspace = true }
 tinyobserve-telemetry = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time"] }

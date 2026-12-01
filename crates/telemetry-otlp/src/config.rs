@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
 use serde::Deserialize;
-use subtle::{Choice, ConstantTimeEq};
+use tinyobserve_telemetry::TokenError;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,12 +33,10 @@ fn default_read_timeout_secs() -> u64 {
 
 impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.tokens.is_empty() {
-            return Err(ConfigError::NoTokens);
-        }
-        if self.tokens.iter().any(String::is_empty) {
-            return Err(ConfigError::EmptyToken);
-        }
+        tinyobserve_telemetry::validate_tokens(&self.tokens).map_err(|err| match err {
+            TokenError::NoTokens => ConfigError::NoTokens,
+            TokenError::EmptyToken => ConfigError::EmptyToken,
+        })?;
         if self.read_timeout_secs == 0 {
             return Err(ConfigError::ZeroReadTimeout);
         }
@@ -47,20 +45,7 @@ impl Config {
 
     /// Checks an `Authorization` header value against every token without an early exit.
     pub fn accepts(&self, authorization: Option<&[u8]>) -> bool {
-        let Some(header) = authorization else {
-            return false;
-        };
-        const PREFIX: &[u8] = b"bearer ";
-        if header.len() < PREFIX.len() || !header[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
-            return false;
-        }
-        let presented = &header[PREFIX.len()..];
-        self.tokens
-            .iter()
-            .fold(Choice::from(0), |found, token| {
-                found | token.as_bytes().ct_eq(presented)
-            })
-            .into()
+        tinyobserve_telemetry::accepts_bearer(&self.tokens, authorization)
     }
 }
 

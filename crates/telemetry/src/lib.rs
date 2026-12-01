@@ -6,6 +6,8 @@ mod disk;
 pub use disk::*;
 mod retention;
 pub use retention::*;
+mod tokens;
+pub use tokens::*;
 mod traces;
 pub use traces::*;
 

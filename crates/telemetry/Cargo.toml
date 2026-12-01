@@ -8,4 +8,5 @@ repository.workspace = true
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
+subtle = { workspace = true }
 thiserror = { workspace = true }
