@@ -12,6 +12,10 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::days::{day, day_index, day_name};
+use crate::schema::{
+    IS_ROOT, KIND_GAUGE, KIND_HISTOGRAM, KIND_SUM, METRICS_SCHEMA, SCHEMA, SPAN_COLUMNS, SPAN_SIZE,
+    TRACES_SCHEMA,
+};
 use tinyobserve_telemetry::{
     self as telemetry, Aggregator, AnyValue, Cursor, KeyValue, LogRecord, MetricKind, MetricLimits,
     MetricQuery, MetricResult, Number, Page, Point, PointValue, Query, QueryError, Signal, Span,
@@ -77,86 +81,8 @@ pub const DEFAULT_BUDGET: Budget = Budget {
 
 // Stored blobs use the OTLP wire layout, so the tags here must never change.
 mod days;
+mod schema;
 mod wire;
-
-// Rows are only appended and files never vacuumed, so rowids stay stable
-// and search cursors rely on it.
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS logs(
-    time INTEGER NOT NULL,
-    observed INTEGER NOT NULL,
-    severity_number INTEGER NOT NULL,
-    severity_text TEXT NOT NULL,
-    scope_name TEXT NOT NULL,
-    scope_version TEXT NOT NULL,
-    body BLOB,
-    attributes BLOB NOT NULL,
-    resource_attributes BLOB NOT NULL,
-    trace_id BLOB NOT NULL,
-    span_id BLOB NOT NULL,
-    flags INTEGER NOT NULL
-) STRICT;
-CREATE INDEX IF NOT EXISTS logs_time ON logs(time);";
-
-// A Series is one metric of one resource with one set of point attributes. Its id is a hash, so
-// the rare 64-bit collision is accepted.
-const METRICS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS series(
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    unit TEXT NOT NULL,
-    kind INTEGER NOT NULL,
-    monotonic INTEGER NOT NULL,
-    temporality INTEGER NOT NULL,
-    resource_attributes BLOB NOT NULL,
-    attributes BLOB NOT NULL
-) STRICT;
-CREATE TABLE IF NOT EXISTS points(
-    series INTEGER NOT NULL,
-    time INTEGER NOT NULL,
-    start_time INTEGER NOT NULL,
-    flags INTEGER NOT NULL,
-    value ANY
-) STRICT;
-CREATE INDEX IF NOT EXISTS points_series_time ON points(series, time);";
-
-// Attributes are high cardinality, so they are stored but not indexed.
-const TRACES_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS spans(
-    trace_id BLOB NOT NULL,
-    span_id BLOB NOT NULL,
-    parent_span_id BLOB NOT NULL,
-    trace_state TEXT NOT NULL,
-    flags INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    kind INTEGER NOT NULL,
-    start_time INTEGER NOT NULL,
-    end_time INTEGER NOT NULL,
-    status_code INTEGER NOT NULL,
-    status_message TEXT NOT NULL,
-    scope_name TEXT NOT NULL,
-    scope_version TEXT NOT NULL,
-    attributes BLOB NOT NULL,
-    resource_attributes BLOB NOT NULL,
-    events BLOB NOT NULL,
-    links BLOB NOT NULL
-) STRICT;
-CREATE INDEX IF NOT EXISTS spans_trace_id ON spans(trace_id);";
-
-const SPAN_COLUMNS: &str = "trace_id, span_id, parent_span_id, trace_state, flags, name, kind,
-    start_time, end_time, status_code, status_message, scope_name, scope_version,
-    attributes, resource_attributes, events, links";
-
-// Stored bytes of one span row, as a SQL expression.
-const SPAN_SIZE: &str = "length(trace_id) + length(span_id) + length(parent_span_id)
-    + length(CAST(trace_state AS BLOB)) + length(CAST(name AS BLOB))
-    + length(CAST(status_message AS BLOB)) + length(CAST(scope_name AS BLOB))
-    + length(CAST(scope_version AS BLOB)) + length(attributes) + length(resource_attributes)
-    + length(events) + length(links)";
-
-const IS_ROOT: &str =
-    "(length(parent_span_id) = 0 OR parent_span_id = zeroblob(length(parent_span_id)))";
-
-const KIND_GAUGE: i64 = 1;
-const KIND_SUM: i64 = 2;
-const KIND_HISTOGRAM: i64 = 3;
 
 #[cfg(any(test, all(feature = "fault-injection", debug_assertions)))]
 pub const PANIC_WRITER: &str = "tinyobserve-fault-panic-writer";
