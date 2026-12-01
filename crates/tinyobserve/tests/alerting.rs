@@ -29,6 +29,10 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path, ntfy: SocketAddr, no_data: bool) -> Server {
+        Server::start_with_env(dir, ntfy, no_data, &[])
+    }
+
+    fn start_with_env(dir: &Path, ntfy: SocketAddr, no_data: bool, env: &[(&str, &str)]) -> Server {
         let no_data = if no_data { "" } else { "no_data = false\n" };
         let config = dir.join("config.toml");
         fs::write(
@@ -44,6 +48,7 @@ impl Server {
             .arg("--config")
             .arg(&config)
             .env("NTFY_TOKEN", "secret")
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -641,6 +646,61 @@ fn a_notification_failing_for_24_hours_is_marked_failed() {
     drop(server);
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM notifications WHERE failed = 1"),
+        1
+    );
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn the_periodic_cleanup_drops_month_old_history() {
+    const DAY: i64 = 86_400 * SEC as i64;
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_prune");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ntfy = FakeNtfy::start(200);
+    let server = Server::start_with_env(
+        &dir,
+        ntfy.addr,
+        false,
+        &[("TINYOBSERVE_FAULT_TICK_MS", "100")],
+    );
+    let db = server.dir.join("data").join("alerting.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (old, young) = (now_nanos() as i64 - 31 * DAY, now_nanos() as i64 - 29 * DAY);
+    let change = "INSERT INTO changes (monitor, group_labels, from_state, to_state, time) \
+                  VALUES (?1, '{}', 'ok', 'firing', ?2)";
+    let failed = "INSERT INTO notifications \
+                  (connector, monitor, group_labels, labels, to_state, created, next_at, failed) \
+                  VALUES ('phone', ?1, '{}', '{}', 'firing', ?2, ?3, 1)";
+
+    // The first prune can race with startup, so wait for one that ran after it.
+    conn.execute(change, ("marker", old)).unwrap();
+    eventually(|| {
+        let left = count(&db, "SELECT COUNT(*) FROM changes WHERE monitor = 'marker'");
+        (left == 0).then_some(())
+    });
+
+    conn.execute(change, ("old", old)).unwrap();
+    conn.execute(change, ("young", young)).unwrap();
+    conn.execute(failed, ("old", old - DAY, old)).unwrap();
+    conn.execute(failed, ("young", young - DAY, young)).unwrap();
+    eventually(|| {
+        let left = count(
+            &db,
+            "SELECT (SELECT COUNT(*) FROM changes WHERE monitor = 'old') \
+             + (SELECT COUNT(*) FROM notifications WHERE monitor = 'old')",
+        );
+        (left == 0).then_some(())
+    });
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM changes WHERE monitor = 'young'"),
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM notifications WHERE monitor = 'young' AND failed = 1"
+        ),
         1
     );
 }
