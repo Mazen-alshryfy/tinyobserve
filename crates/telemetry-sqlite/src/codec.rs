@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use prost::Message;
 
+use crate::read::kind_from_sql;
 use crate::schema::{KIND_GAUGE, KIND_HISTOGRAM, KIND_SUM};
-use crate::{Error, kind_from_sql, wire};
+use crate::{Error, wire};
 use tinyobserve_telemetry::{
     self as telemetry, AnyValue, KeyValue, LogRecord, MetricKind, Number, Point, PointValue, Span,
     SpanEvent, SpanLink, Temporality,
