@@ -10,6 +10,7 @@ use crate::Config;
 pub enum State {
     Ok,
     Firing,
+    NoData,
 }
 
 impl State {
@@ -17,6 +18,7 @@ impl State {
         match self {
             State::Ok => "ok",
             State::Firing => "firing",
+            State::NoData => "no_data",
         }
     }
 
@@ -24,6 +26,7 @@ impl State {
         match text {
             "ok" => Some(State::Ok),
             "firing" => Some(State::Firing),
+            "no_data" => Some(State::NoData),
             _ => None,
         }
     }
@@ -114,7 +117,7 @@ mod tests {
 
     #[test]
     fn a_state_round_trips_through_its_text() {
-        for state in [State::Ok, State::Firing] {
+        for state in [State::Ok, State::Firing, State::NoData] {
             assert_eq!(State::parse(state.as_str()), Some(state));
         }
         assert_eq!(State::parse("resolved"), None);
@@ -183,6 +186,16 @@ threshold = 1.5
                 ("cpu", vec!["m", "z"]),
             ]
         );
+    }
+
+    #[test]
+    fn overview_serializes_no_data_state() {
+        let got = overview(
+            &config(&["cpu"]),
+            vec![alert("cpu", "host=a", State::NoData, false)],
+        );
+        let value = serde_json::to_value(got).unwrap();
+        assert_eq!(value["monitors"][0]["alerts"][0]["state"], "no_data");
     }
 
     #[test]

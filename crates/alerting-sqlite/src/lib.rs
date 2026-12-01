@@ -121,7 +121,7 @@ impl AlertStore for SqliteAlertStore {
                 }
                 .map_err(store)?;
                 // A new Alert that starts ok is not a change.
-                if rows == 1 && (c.from.is_some() || c.to == State::Firing) {
+                if rows == 1 && (c.from.is_some() || c.to != State::Ok) {
                     tx.execute(
                         "INSERT INTO changes (monitor, group_labels, from_state, to_state, time) \
                          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -426,6 +426,39 @@ mod tests {
         let stale = with_connectors(change("b", Some(State::Ok), State::Firing, 6), &["a"]);
         block_on(store.record(vec![stale])).unwrap();
         assert!(pending(&store, 10).is_empty());
+    }
+
+    #[test]
+    fn a_new_no_data_alert_writes_a_change_and_queues_a_row() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        let nodata = with_connectors(change("a", None, State::NoData, 5), &["a"]);
+        block_on(store.record(vec![nodata])).unwrap();
+        assert_eq!(changes(&path), [(1, "ok".into(), "no_data".into(), 5)]);
+        let rows = pending(&store, 10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].to, State::NoData);
+    }
+
+    #[test]
+    fn a_no_data_recovery_queues_a_row_to_ok() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        block_on(store.record(vec![change("a", None, State::NoData, 5)])).unwrap();
+        let back = with_connectors(change("a", Some(State::NoData), State::Ok, 9), &["a"]);
+        block_on(store.record(vec![back])).unwrap();
+        let rows = pending(&store, 10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].to, State::Ok);
+    }
+
+    #[test]
+    fn a_no_data_state_survives_a_reopen() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        block_on(store.record(vec![change("a", None, State::NoData, 5)])).unwrap();
+        drop(store);
+        let store = SqliteAlertStore::open(&path).unwrap();
+        assert_eq!(block_on(store.alerts()).unwrap()[0].state, State::NoData);
     }
 
     #[test]
