@@ -1204,14 +1204,16 @@ impl SqliteStore {
         Ok(out)
     }
 
-    fn open_metrics_day(&self, day_index: u64) -> Result<Option<Connection>, Error> {
+    fn open_metrics_day(
+        &self,
+        day_index: u64,
+        deadline: &Deadline,
+    ) -> Result<Option<Connection>, Error> {
         let path = self.path(Signal::Metrics, &day_name(day_index));
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(SEARCH_BUSY_TIMEOUT)?;
-        Ok(Some(conn))
+        open_read_only(&path, deadline).map(Some)
     }
 
     /// Streams the matching points of every day file into the aggregator. A cancelled
@@ -1223,6 +1225,7 @@ impl SqliteStore {
         max_rows: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<MetricResult, Error> {
+        let deadline = Deadline::new(self.statement_deadline);
         let mut aggregator = Aggregator::new(query, limits)?;
         let empty =
             || -> Result<MetricResult, Error> { Ok(Aggregator::new(query, limits)?.finish()) };
@@ -1240,7 +1243,7 @@ impl SqliteStore {
                 return empty();
             }
             let _guard = lock(&self.files);
-            let Some(conn) = self.open_metrics_day(day_index)? else {
+            let Some(conn) = self.open_metrics_day(day_index, &deadline)? else {
                 continue;
             };
             // ponytail: series is scanned per day without a name index; add series_name ON
@@ -1282,7 +1285,7 @@ impl SqliteStore {
                     return empty();
                 }
                 let _guard = lock(&self.files);
-                let Some(conn) = self.open_metrics_day(day_index)? else {
+                let Some(conn) = self.open_metrics_day(day_index, &deadline)? else {
                     continue;
                 };
                 let mut select = conn.prepare(
@@ -1316,7 +1319,7 @@ impl SqliteStore {
                 return empty();
             }
             let _guard = lock(&self.files);
-            let Some(conn) = self.open_metrics_day(day_index)? else {
+            let Some(conn) = self.open_metrics_day(day_index, &deadline)? else {
                 continue;
             };
             let mut select = conn.prepare(
@@ -1351,13 +1354,14 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
+        let deadline = Deadline::new(self.statement_deadline);
         let mut names = BTreeSet::new();
         for day_index in range.start / NANOS_PER_DAY..=(range.end - 1) / NANOS_PER_DAY {
             if cancelled() {
                 return Ok(Vec::new());
             }
             let _guard = lock(&self.files);
-            let Some(conn) = self.open_metrics_day(day_index)? else {
+            let Some(conn) = self.open_metrics_day(day_index, &deadline)? else {
                 continue;
             };
             let mut select = conn.prepare(
@@ -4279,6 +4283,19 @@ mod tests {
             ok.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn an_interrupted_metric_read_times_out_and_the_reader_survives() {
+        let dir = temp_dir("metric_reader_timeout");
+        let store = SqliteLogStore::start_with(&dir, Duration::ZERO).unwrap();
+        let points = (0..3000).map(|n| sum_point("m", 10 + n, 1, true, 0));
+        write_points(&store, points.collect());
+        let query = metric_query(0, DAY, DAY, telemetry::Aggregation::Sum);
+        let err = block_on(telemetry::MetricStore::aggregate(&store, query)).unwrap_err();
+        assert!(matches!(err, QueryError::TimedOut));
+        let empty = block_on(telemetry::MetricStore::names(&store, 5 * DAY, 6 * DAY, 10));
+        assert!(empty.unwrap().is_empty());
     }
 
     fn tspan(
