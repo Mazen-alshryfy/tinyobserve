@@ -169,6 +169,38 @@ fn an_unknown_connector_key_or_type_stops_startup() {
     }
 }
 
+const WEBHOOK_ENTRY: &str = "[[alerting.connectors]]\ntype = \"webhook\"\nname = \"h\"\n";
+
+#[test]
+fn a_bad_webhook_connector_stops_startup_without_echoing_the_url() {
+    let cases = [
+        (
+            "url",
+            "url = \"ftp://hook.example/secret-path\"",
+            "alerting.connectors[0].url",
+        ),
+        (
+            "key",
+            "url = \"https://hook.example\"\nextra = 1",
+            "alerting.connectors[0]",
+        ),
+        ("missing", "", "alerting.connectors[0]"),
+    ];
+    for (name, body, setting) in cases {
+        let dir = tmp(&format!("config_bad_webhook_{name}"));
+        let alerting = format!("{WEBHOOK_ENTRY}{body}\n");
+        let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), &alerting);
+        let out = run(&config);
+        assert_eq!(out.code, Some(1));
+        assert!(out.stderr.contains(setting), "{name}: {}", out.stderr);
+        assert!(
+            !out.stderr.contains("secret-path"),
+            "{name}: {}",
+            out.stderr
+        );
+    }
+}
+
 fn next_line_containing(lines: &mpsc::Receiver<String>, needle: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -259,6 +291,24 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
         );
         // toml prints the setting on a later line of its multi-line error
         next_line_containing(&lines, "alerting.connectors[0]");
+    }
+
+    for bad in [
+        "type = \"webhook\"\nurl = \"ftp://hook.example\"",
+        "type = \"webhook\"\nurl = \"https://hook.example\"\nextra = 1",
+    ] {
+        let webhook = format!("[[alerting.connectors]]\nname = \"c\"\n{bad}\n");
+        write(webhook + &monitor("m", "c"));
+        hangup();
+        let line = next_line_containing(&lines, "config reload failed");
+        assert!(
+            line.contains("keeping monitors: 2, connectors: 1"),
+            "{line}"
+        );
+        // a parse error names the setting on a later line, a validation error on this one
+        if !line.contains("alerting.connectors[0]") {
+            next_line_containing(&lines, "alerting.connectors[0]");
+        }
     }
 
     write(monitor("m", "nope"));

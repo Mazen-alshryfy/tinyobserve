@@ -165,6 +165,8 @@ impl Condition {
 pub enum Connector {
     /// An ntfy topic.
     Ntfy(NtfyConnector),
+    /// An HTTP endpoint that receives a JSON body.
+    Webhook(WebhookConnector),
 }
 
 impl Connector {
@@ -173,6 +175,7 @@ impl Connector {
     pub fn name(&self) -> &str {
         match self {
             Self::Ntfy(c) => &c.name,
+            Self::Webhook(c) => &c.name,
         }
     }
 }
@@ -202,6 +205,19 @@ pub struct NtfyConnector {
     /// Topic to publish to.
     pub topic: String,
     /// Name of the environment variable that holds an access token, if one is needed.
+    #[serde(default)]
+    pub token_env: Option<String>,
+}
+
+/// An HTTP endpoint that receives each state change as a JSON POST.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConnector {
+    /// Unique name that monitors refer to.
+    pub name: String,
+    /// `http` or `https` URL to POST to, without credentials.
+    pub url: String,
+    /// Name of the environment variable that holds a Bearer token, if one is needed.
     #[serde(default)]
     pub token_env: Option<String>,
 }
@@ -249,17 +265,20 @@ impl Config {
             if !names.insert(name) {
                 return Err(refuse(at("name"), format!("{name:?} is duplicated")));
             }
-            let Connector::Ntfy(c) = c;
-            if !http_url_ok(&c.server) {
+            let (url_field, url, topic, token_env) = match c {
+                Connector::Ntfy(n) => ("server", &n.server, Some(&n.topic), &n.token_env),
+                Connector::Webhook(w) => ("url", &w.url, None, &w.token_env),
+            };
+            if !http_url_ok(url) {
                 return Err(refuse(
-                    at("server"),
+                    at(url_field),
                     "must be an http:// or https:// URL with a host, a valid port and no credentials",
                 ));
             }
-            if c.topic.is_empty() {
+            if topic.is_some_and(String::is_empty) {
                 return Err(refuse(at("topic"), "must not be empty"));
             }
-            if let Some(var) = &c.token_env {
+            if let Some(var) = token_env {
                 if var.is_empty() {
                     return Err(refuse(at("token_env"), "must not be empty"));
                 }
@@ -402,7 +421,9 @@ threshold = 1.5
     }
 
     fn ntfy(config: &mut Config) -> &mut NtfyConnector {
-        let Connector::Ntfy(c) = &mut config.connectors[0];
+        let Connector::Ntfy(c) = &mut config.connectors[0] else {
+            panic!("not an ntfy connector");
+        };
         c
     }
 
@@ -486,7 +507,7 @@ threshold = 1.5
                 FULL.replace("name = \"phone\"", "type = \"slack\"\nname = \"phone\""),
             ),
             (
-                "webhook type",
+                "ntfy fields on a webhook",
                 FULL.replace("name = \"phone\"", "type = \"webhook\"\nname = \"phone\""),
             ),
         ];
@@ -501,6 +522,78 @@ threshold = 1.5
             refusal(&FULL.replace("topic = \"alerts\"", "topic = \"alerts\"\nextra = 1"))
                 .contains("extra")
         );
+    }
+
+    const WEBHOOK: &str = r#"
+[[connectors]]
+type = "webhook"
+name = "hook"
+url = "https://example.test/hook?x=1"
+token_env = "HOOK_TOKEN"
+"#;
+
+    #[test]
+    fn a_webhook_connector_parses_and_validates() {
+        let config: Config = toml::from_str(WEBHOOK).unwrap();
+        assert_eq!(
+            config.connectors,
+            [Connector::Webhook(WebhookConnector {
+                name: "hook".into(),
+                url: "https://example.test/hook?x=1".into(),
+                token_env: Some("HOOK_TOKEN".into()),
+            })]
+        );
+        assert_eq!(config.connectors[0].name(), "hook");
+        config.validate(env_ok).unwrap();
+        assert!(
+            config
+                .validate(|_| None)
+                .unwrap_err()
+                .to_string()
+                .starts_with("alerting.connectors[0].token_env ")
+        );
+    }
+
+    #[test]
+    fn a_bad_webhook_entry_is_refused_by_name_and_index() {
+        let cases = [
+            (
+                "missing url",
+                WEBHOOK.replace("url = \"https://example.test/hook?x=1\"\n", ""),
+            ),
+            ("topic", format!("{WEBHOOK}topic = \"t\"\n")),
+            ("unknown key", format!("{WEBHOOK}extra = 1\n")),
+            ("server", format!("{WEBHOOK}server = \"https://x.test\"\n")),
+        ];
+        for (label, text) in cases {
+            let message = refusal(&text);
+            assert!(
+                message.starts_with("alerting.connectors[0] "),
+                "{label}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_webhook_url_is_refused_without_echoing_it() {
+        for url in [
+            "hook.example",
+            "ftp://hook.example/x",
+            "https://user:pw@hook.example",
+            "https://hook.example:bad",
+        ] {
+            let config: Config =
+                toml::from_str(&WEBHOOK.replace("https://example.test/hook?x=1", url)).unwrap();
+            let message = config.validate(env_ok).unwrap_err().to_string();
+            assert!(
+                message.starts_with("alerting.connectors[0].url "),
+                "{url}: {message}"
+            );
+            assert!(
+                !message.contains(url) && !message.contains("pw"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

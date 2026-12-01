@@ -33,6 +33,7 @@ serde_json = { workspace = true }
 tinyobserve-alerting = { workspace = true }
 tinyobserve-alerting-ntfy = { workspace = true }
 tinyobserve-alerting-sqlite = { workspace = true }
+tinyobserve-alerting-webhook = { workspace = true }
 tinyobserve-telemetry = { workspace = true }
 tinyobserve-telemetry-api = { workspace = true }
 tinyobserve-telemetry-otlp = { workspace = true }

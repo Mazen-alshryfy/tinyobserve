@@ -387,6 +387,51 @@ mod tests {
     }
 
     #[test]
+    fn a_webhook_connector_parses_and_bad_ones_name_the_setting() {
+        let entry = |extra: &str| {
+            with_alerting(&format!(
+                "[[alerting.connectors]]\ntype = \"webhook\"\nname = \"h\"\n{extra}"
+            ))
+        };
+        let good = Config::parse(&entry("url = \"https://hook.example/x?y=1\"")).unwrap();
+        assert_eq!(good.alerting.connectors[0].name(), "h");
+        let cases = [
+            ("missing url", String::new()),
+            (
+                "topic",
+                "url = \"https://hook.example\"\ntopic = \"t\"".into(),
+            ),
+            (
+                "unknown key",
+                "url = \"https://hook.example\"\nextra = 1".into(),
+            ),
+        ];
+        for (label, extra) in cases {
+            let message = parse_err(&entry(&extra));
+            assert!(
+                message.contains("alerting.connectors[0] "),
+                "{label}: {message}"
+            );
+        }
+        for url in [
+            "hook.example",
+            "ftp://hook.example",
+            "https://user:pw@hook.example",
+            "https://hook.example:bad",
+        ] {
+            let message = parse_err(&entry(&format!("url = \"{url}\"")));
+            assert!(
+                message.contains("alerting.connectors[0].url "),
+                "{url}: {message}"
+            );
+            assert!(
+                !message.contains(url) && !message.contains("pw"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn missing_token_env_is_refused() {
         let text = with_alerting(
             "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"",

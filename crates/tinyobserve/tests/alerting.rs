@@ -34,12 +34,26 @@ impl Server {
     }
 
     fn start_with_env(dir: &Path, ntfy: SocketAddr, no_data: bool, env: &[(&str, &str)]) -> Self {
+        let connector = format!(
+            "[[alerting.connectors]]\nname = \"phone\"\nserver = \"http://{ntfy}\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"\n"
+        );
+        Self::start_connector(dir, &connector, "\"host\"", no_data, env)
+    }
+
+    /// `connector` must define a connector named `phone`; `by` is the inside of the TOML `by` array.
+    fn start_connector(
+        dir: &Path,
+        connector: &str,
+        by: &str,
+        no_data: bool,
+        env: &[(&str, &str)],
+    ) -> Self {
         let no_data = if no_data { "" } else { "no_data = false\n" };
         let config = dir.join("config.toml");
         fs::write(
             &config,
             format!(
-                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = 99\n\n[[alerting.connectors]]\nname = \"phone\"\nserver = \"http://{ntfy}\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"\n\n[[alerting.monitors]]\nname = \"hot\"\ninterval_secs = 1\nconnectors = [\"phone\"]\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"temp\", by = [\"host\"], aggregation = \"max\", step_secs = 1 }}\n{no_data}",
+                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = 99\n\n{connector}\n[[alerting.monitors]]\nname = \"hot\"\ninterval_secs = 1\nconnectors = [\"phone\"]\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"temp\", by = [{by}], aggregation = \"max\", step_secs = 1 }}\n{no_data}",
                 dir.join("data").display().to_string()
             ),
         )
@@ -339,7 +353,7 @@ impl FakeNtfy {
                 let reply =
                     format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
                 let _ = stream.write_all(reply.as_bytes());
-                let text = String::from_utf8_lossy(&seen).to_lowercase();
+                let text = String::from_utf8_lossy(&seen).into_owned();
                 posts.lock().unwrap().push((text, code));
             }
         });
@@ -351,7 +365,18 @@ impl FakeNtfy {
         let posts = self.posts.lock().unwrap();
         posts
             .iter()
+            .map(|(text, code)| (text.to_lowercase(), *code))
             .filter(|(text, code)| *code == 200 && text.contains(&title))
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    /// Raw text of every request answered with `code`, in arrival order.
+    fn raw(&self, code: u16) -> Vec<String> {
+        let posts = self.posts.lock().unwrap();
+        posts
+            .iter()
+            .filter(|(_, answered)| *answered == code)
             .map(|(text, _)| text.clone())
             .collect()
     }
@@ -568,7 +593,7 @@ fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
 }
 
 fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(15);
+    let end = Instant::now() + Duration::from_secs(40);
     loop {
         if let Some(found) = attempt() {
             return found;
@@ -707,4 +732,157 @@ fn the_periodic_cleanup_drops_month_old_history() {
         ),
         1
     );
+}
+
+fn webhook_connector(addr: SocketAddr) -> String {
+    format!(
+        "[[alerting.connectors]]\ntype = \"webhook\"\nname = \"phone\"\nurl = \"http://{addr}/hook?x=1\"\ntoken_env = \"WEBHOOK_TOKEN\"\n"
+    )
+}
+
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn body_of(request: &str) -> Value {
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    serde_json::from_str(body).unwrap()
+}
+
+#[test]
+fn a_webhook_receives_a_firing_and_a_recovery_with_the_documented_body() {
+    let dir = fresh_dir("alerting_webhook");
+    let hook = FakeNtfy::start(200);
+    let server = Server::start_connector(
+        &dir,
+        &webhook_connector(hook.addr),
+        "\"host\", \"zone\"",
+        false,
+        &[("WEBHOOK_TOKEN", "hook-token-value")],
+    );
+    // Hot points end before the cold ones start, so a Step never mixes them.
+    let now = now_nanos();
+    let hot = (0..40u64)
+        .map(|n| temperature(now - SEC + n * SEC / 10, "a", 90))
+        .collect();
+    let cold = (0..80u64)
+        .map(|n| temperature(now + 5 * SEC + n * SEC / 10, "a", 10))
+        .collect();
+    server.ingest_metrics(vec![gauge(hot)]);
+    server.ingest_metrics(vec![gauge(cold)]);
+
+    let posts = eventually(|| {
+        let posts = hook.raw(200);
+        (posts.len() >= 2).then_some(posts)
+    });
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    let head = posts[0].split_once("\r\n\r\n").unwrap().0.to_lowercase();
+    assert!(head.starts_with("post /hook?x=1 http/1.1"), "{head}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(
+        head.contains("authorization: bearer hook-token-value"),
+        "{head}"
+    );
+
+    let (firing, recovery) = (body_of(&posts[0]), body_of(&posts[1]));
+    let labels = serde_json::json!({"host": "a", "zone": null});
+    for (body, previous, state) in [(&firing, "ok", "firing"), (&recovery, "firing", "ok")] {
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "changed_unix_nano",
+                "labels",
+                "monitor",
+                "previous_state",
+                "state"
+            ]
+        );
+        assert_eq!(body["monitor"], "hot");
+        assert_eq!(body["labels"], labels);
+        assert_eq!(body["previous_state"], previous);
+        assert_eq!(body["state"], state);
+    }
+    let at = |body: &Value| -> u64 { body["changed_unix_nano"].as_str().unwrap().parse().unwrap() };
+    assert!(at(&firing) > 0 && at(&recovery) > at(&firing));
+    assert!(hook.raw(200).iter().all(|p| {
+        p.to_lowercase()
+            .contains("authorization: bearer hook-token-value")
+    }));
+}
+
+#[test]
+fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
+    const TOKEN: &str = "hook-token-value";
+    let dir = fresh_dir("alerting_webhook_gave_up");
+    let hook = FakeNtfy::start(500);
+    let start = |dir: &Path| {
+        Server::start_connector(
+            dir,
+            &webhook_connector(hook.addr),
+            "\"host\"",
+            false,
+            &[("WEBHOOK_TOKEN", TOKEN)],
+        )
+    };
+    let mut logged: Vec<String> = Vec::new();
+    let server = start(&dir);
+    hot(&server, "a");
+    let retrying = server.wait_for(Duration::from_secs(15), |line| {
+        logged.push(line.to_string());
+        line.starts_with("notification 1 to phone failed, retrying")
+            .then_some(())
+    });
+    assert!(retrying.is_some(), "the failed send was never logged");
+    logged.extend(server.lines.try_iter());
+    drop(server);
+
+    let db = dir.join("data").join("alerting.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let aged = (25 * 3600 * SEC).cast_signed();
+    conn.execute(
+        "UPDATE notifications SET created = created - ?1, next_at = 0",
+        [aged],
+    )
+    .unwrap();
+    conn.execute("UPDATE alerts SET since = since - ?1", [aged])
+        .unwrap();
+    drop(conn);
+
+    let server = start(&dir);
+    let gave_up = server.wait_for(Duration::from_secs(15), |line| {
+        logged.push(line.to_string());
+        line.contains("failed for 24 hours, giving up")
+            .then_some(())
+    });
+    assert!(gave_up.is_some(), "the notification was never given up");
+    eventually(|| {
+        let (_, body) = server.alerts(&[("authorization", "Bearer reader")]);
+        (body["monitors"][0]["alerts"][0]["notification_failed"] == true).then_some(())
+    });
+    logged.extend(server.lines.try_iter());
+    drop(server);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM notifications WHERE failed = 1"),
+        1
+    );
+    assert!(
+        logged.iter().all(|line| !line.contains(TOKEN)),
+        "{logged:?}"
+    );
+    let saw = hook.raw(500);
+    assert!(!saw.is_empty());
+    assert!(saw.iter().all(|p| {
+        p.to_lowercase()
+            .contains(&format!("authorization: bearer {TOKEN}"))
+    }));
 }

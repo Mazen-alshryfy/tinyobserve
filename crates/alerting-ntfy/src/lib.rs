@@ -53,7 +53,9 @@ impl NtfyNotifier {
         connector: &Connector,
         n: &Notification,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let Connector::Ntfy(connector) = connector;
+        let Connector::Ntfy(connector) = connector else {
+            return Err("not an ntfy connector".into());
+        };
         let server: Uri = connector.server.parse()?;
         let authority = server.authority().ok_or("server has no host")?;
         let path = format!(
