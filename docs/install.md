@@ -512,7 +512,7 @@ A Monitor has these keys:
 - `name`: unique name.
 - `interval_secs`: how often to evaluate, at least 1.
 - `for`: how many consecutive evaluations must match before it fires. At least 1, 1 by default.
-- `no_data`: `true` by default. Meant for windows with no data. It has no effect yet.
+- `no_data`: `true` by default. When `true`, a group with no data in a Step goes to `no_data` and sends a Notification. Set it to `false` to keep the previous state instead.
 - `connectors`: names of Connectors to notify. The list may be empty, and it is empty by default.
 - `condition`: a `comparison` (`>`, `>=`, `<` or `<=`) and a finite number `threshold`.
 - `query.metric`: the metric name.
@@ -525,22 +525,27 @@ An invalid `[alerting]` section stops startup. The message starts with `alerting
 
 #### How Monitors are evaluated
 
-A Monitor is evaluated every `interval_secs`. Each evaluation reads one Step: the last complete Step, aligned to the Unix epoch, so a 60 second Step ends on a minute boundary. The Monitor produces one Alert per group of `query.by` labels, and a Monitor without `query.by` has one Alert. An Alert is `ok` or `firing`.
+A Monitor is evaluated every `interval_secs`. Each evaluation reads one Step: the last complete Step, aligned to the Unix epoch, so a 60 second Step ends on a minute boundary. The Monitor produces one Alert per group of `query.by` labels, and a Monitor without `query.by` has one Alert. An Alert is `ok`, `firing` or `no_data`.
 
 - A group whose value matches the condition counts one evaluation. `for` counts distinct Steps, so several evaluations inside the same Step count once.
-- An Alert goes from `ok` to `firing` after `for` matching Steps in a row. It goes back to `ok` at the first Step that does not match. A group with no data in the Step keeps its state.
+- An Alert goes from `ok` to `firing` after `for` matching Steps in a row. It goes back to `ok` at the first Step that does not match.
+- A group has no data when the query succeeds and the group is missing from the Step or has no value in it. With `no_data = true`, one such Step moves the Alert to `no_data`, and `for` does not apply. When data comes back, the Alert goes to `ok`, or to `firing` if `for` is met. With `no_data = false`, the Alert keeps its state and is never forgotten.
+- Only Steps that start after the first evaluation of the running process are judged for no data, so a restart or a new Monitor is not judged on a Step that began before it. A Monitor without `query.by` whose metric never reports goes to `no_data` at its first judged Step.
+- A grouped Alert that stays in `no_data` for 7 days is forgotten without notice, and its change history is kept. If the group returns, it is a new Alert. An Alert of a Monitor without `query.by` is never forgotten.
+- A failed query never means no data.
+- Points that arrive late can cause a false `no_data` followed by a recovery. Keep `step_secs` above the interval at which your sources export.
 - Alert states are stored in `alerting.sqlite` in `storage.data_dir`. Retention and the disk cap never delete this file, so include it in your backups. The count of matching Steps is kept in memory only, so after a restart a firing Alert stays firing, and an Alert that was about to fire can fire up to `for` minus 1 Steps later.
 - Removing or renaming a Monitor deletes its Alerts without notice. Changing its `query` does the same. Changing only the `condition`, `for`, `interval_secs` or `connectors` keeps the Alerts and restarts the count. A change of `query` made together with a restart is not detected, and the old Alerts stay.
 - A failed query or store write leaves the Alert unchanged and is retried at the next interval.
 - Evaluations queue behind searches, and a metric query that runs longer than 10 seconds is stopped.
 
-Each state change is logged. The line is `alert {monitor} {group} {from} -> {to}`, for example `alert hot {"host":{"s":"a"}} ok -> firing`. The group is an encoded form of the label values and is stable but not meant for display. A failed evaluation logs `monitor {name} evaluation failed: {error}`.
+Each state change is logged. The line is `alert {monitor} {group} {from} -> {to}`, for example `alert hot {"host":{"s":"a"}} ok -> firing`, or `alert hot {"host":{"s":"a"}} ok -> no_data`. The group is an encoded form of the label values and is stable but not meant for display. A failed evaluation logs `monitor {name} evaluation failed: {error}`.
 
 #### How Notifications are sent
 
 Each Alert change writes one Notification per Connector of the Monitor. The Notifications go in `alerting.sqlite`, in the same transaction as the Alert change, so a crash never loses one. A Monitor with no `connectors` sends nothing.
 
-- A Notification is sent as an HTTP POST to the Connector `server` and `topic`. A firing Alert has `Priority: high` and a title such as `hot firing: host=a`. A recovery has the default priority and a title such as `hot recovered: host=a`.
+- A Notification is sent as an HTTP POST to the Connector `server` and `topic`. A firing Alert has `Priority: high` and a title such as `hot firing: host=a`. An Alert that goes to `no_data` has `Priority: high` and a title such as `hot no data: host=a`. A recovery has the default priority and a title such as `hot recovered: host=a`. An Alert that leaves `no_data` sends a recovery, or a firing Notification if it goes straight to `firing`.
 - A failed send is retried. The wait starts at 10 seconds, grows with the age of the Notification and stops growing at 1 hour. Notifications of one Connector are sent in order, so a Connector that is down delays its later Notifications.
 - A Notification that still fails 24 hours after it was created is dropped and logged.
 - Delivery is at least once. If tinyobserve stops after ntfy accepted a Notification and before it recorded that, the Notification is sent again after the restart.
@@ -583,7 +588,7 @@ curl -s -X POST http://127.0.0.1:8080/api/alerts \
 }
 ```
 
-Monitors appear in config order, and the Alerts of a Monitor are sorted by `group`. A Monitor that has no Alert yet has an empty list. The Alerts of a Monitor that is no longer in the config are hidden. After a reload the list follows the new config at once, and the evaluator catches up at its next tick.
+`state` is `ok`, `firing` or `no_data`. Monitors appear in config order, and the Alerts of a Monitor are sorted by `group`. A Monitor that has no Alert yet has an empty list. The Alerts of a Monitor that is no longer in the config are hidden. After a reload the list follows the new config at once, and the evaluator catches up at its next tick.
 
 `since_unix_nano` is a decimal string, like the timestamps of the other endpoints. It is the time of the last state change, or the time the Alert was created when it started as `ok`. `notification_failed` is `true` when the latest change of the Alert has a Notification that failed for good after 24 hours. The ingest token and a missing token both get a 401 response.
 
