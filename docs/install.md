@@ -704,7 +704,7 @@ For a manual install, run `sudo systemctl disable --now tinyobserve`, then delet
 
 Use this path to run tinyobserve with Docker Compose instead of systemd. You need Docker with Compose v2 on a 64-bit host (amd64 or arm64, so 64-bit Raspberry Pi OS). There is no 32-bit build, and sections 1 and 2 do not apply.
 
-The image is `ghcr.io/jdrouet/tinyobserve`, with the tags `X.Y.Z` (the release version without the `v`) and `latest`. It is built for `linux/amd64` and `linux/arm64` from the same static binaries as the release. It is a scratch image of about 3.4 MB content size with no shell. It runs as uid 10001.
+The image is `ghcr.io/jdrouet/tinyobserve`, with the tags `X.Y.Z` (the release version without the `v`) and `latest`. It is built for `linux/amd64` and `linux/arm64` from the same static binaries as the release. It is a scratch image of under 10 MB with no shell. It runs as uid 10001.
 
 ### Start it
 
