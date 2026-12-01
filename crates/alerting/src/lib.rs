@@ -4,8 +4,10 @@ use serde::{Deserialize, Deserializer};
 use tinyobserve_telemetry::{Aggregation, AnyValue, MetricQuery};
 
 mod evaluate;
+mod evaluator;
 
 pub use evaluate::*;
+pub use evaluator::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]

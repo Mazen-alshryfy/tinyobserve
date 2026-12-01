@@ -496,6 +496,7 @@ version = "0.3.0"
 dependencies = [
  "http",
  "serde",
+ "serde_json",
  "thiserror",
  "tinyobserve-telemetry",
  "toml",
