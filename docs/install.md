@@ -140,6 +140,8 @@ The output is `active`. Reboot the VM once and run `systemctl is-active tinyobse
 
 tinyobserve also exits with status 1 when its storage writer stops (after a crash or after 6 failed writes in a row) or when its storage reader stops. The same policy restarts it after 5 seconds. The log shows `storage writer stopped` or `storage reader stopped`.
 
+A Batch gets 200 only after its data is committed. When a write fails or the writer queue is full, the collector gets 503 with `Retry-After: 1` and retries.
+
 ## 4. Configure the collector
 
 Create the queue directory and make it writable by the collector user. The user name depends on how you installed the collector. `otelcol-contrib` is the name used by the distribution packages.
@@ -345,7 +347,7 @@ A request that breaks a limit gets a 400 response with a message in `error`:
 | More than about 16 MiB of working memory | `query needs too much memory, narrow the range or the filters` |
 | More than 2,000,000 points read | `query reads too many points, narrow the range or the filters` |
 
-A query that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A storage failure gets a 500 response.
+A query that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A request gets a 503 response with `Retry-After: 1` when it cannot be queued for the storage reader, because the queue is full or the reader is gone. A read that fails, or a reader that stops after it accepted the request, gets a 500 response.
 
 ### Check timonier's traces
 
@@ -419,7 +421,7 @@ The summary covers the whole trace, not only the spans that match:
 - `start_unix_nano` is the earliest span start. `duration_nanos` is the latest span end minus that start, and 0 when the result would be negative.
 - `error` is `true` when any span has status code 2.
 - `root` is the span with no parent, or with a parent ID of only zero bytes. When there are several, the earliest wins. `root.service` is `null` when the root has no string `service.name`. `root` is `null` when no such span is stored.
-- `incomplete` is `true` when `root` is `null`, or when a span has a parent that is not stored. Retention deletes whole days, so a trace that crosses midnight can lose its older part. A get response is also `incomplete` when it is `truncated`.
+- `incomplete` is `true` when `root` is `null`, or when a span has a parent that is not stored. Retention deletes whole days, so a trace whose spans start on different UTC days can lose its older part. A get response is also `incomplete` when it is `truncated`.
 
 #### How search works
 
@@ -442,7 +444,7 @@ A request that breaks a limit gets a 400 response with a message in `error`:
 | `limit` of 0 | `limit must be at least 1` |
 | `trace_id` that is not 32 hex characters | `trace_id must be 32 hex characters` |
 
-A trace ID with no stored span gets a 404 response with `{"error": "trace not found"}`. A request that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A storage failure gets a 500 response.
+A trace ID with no stored span gets a 404 response with `{"error": "trace not found"}`. A request that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A request gets a 503 response with `Retry-After: 1` when it cannot be queued for the storage reader, because the queue is full or the reader is gone. A read that fails, or a reader that stops after it accepted the request, gets a 500 response.
 
 ## 7. Change the config or the memory limit
 
@@ -452,7 +454,7 @@ Edit `/etc/tinyobserve/config.toml`, then restart:
 sudo systemctl restart tinyobserve
 ```
 
-The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal. Traces follow `traces_retention_days`. A day file holds the spans that started that day, so a trace that crosses midnight lives in two day files, and the older one can be deleted first.
+The `[telemetry]` section sets how many days each signal is kept: `logs_retention_days` (7 by default), `metrics_retention_days` (30) and `traces_retention_days` (7). tinyobserve deletes whole days at startup and then every hour, once all of a day is older than the limit. Days are UTC. A value of 0 is refused at startup. If every day file of a signal is expired, for example because of a wrong clock, nothing is deleted for that signal and the log says `retention refused`. Metrics follow `metrics_retention_days` like any other signal. Traces follow `traces_retention_days`. A day file holds the spans that started that day, so a trace whose spans start on different UTC days is split across day files, and the older one can be deleted first. A single span that crosses midnight stays in one file.
 
 `disk_cap_percent` (80 by default, 1 to 99) is the share of the filesystem holding `storage.data_dir` that may be used. It is measured like `df`, so it is not a limit on the bytes tinyobserve itself writes. tinyobserve checks it at startup and every 10 seconds. Above the cap, it deletes the oldest UTC day of any signal first, with that day's files for all signals, until use is back under the cap. It never deletes today's data, even for a signal whose other days are gone. If only today's data is left and the disk is still above the cap, collectors get 503 with `Retry-After: 10` and nothing is written. The collector exporter retries from its sending queue, and ingest resumes by itself once space is freed. Ingest is also refused until the first measurement succeeds. Use can pass the cap by up to 10 seconds of ingest, so leave margin.
 
@@ -502,22 +504,22 @@ state = "user"
 
 A Connector has these keys:
 
-- `name`: unique name that Monitors refer to.
-- `server`: must start with `http://` or `https://`.
-- `topic`: must not be empty.
+- `name`: required. Unique name that Monitors refer to.
+- `server`: required. Must start with `http://` or `https://`.
+- `topic`: required. Must not be empty.
 - `token_env`: optional. The name of an environment variable that holds the token. The token itself never goes in the file, and a `token` key is refused.
 
 A Monitor has these keys:
 
-- `name`: unique name.
-- `interval_secs`: how often to evaluate, at least 1.
+- `name`: required. Unique name.
+- `interval_secs`: required. How often to evaluate, at least 1.
 - `for`: how many consecutive evaluations must match before it fires. At least 1, 1 by default.
 - `no_data`: `true` by default. When `true`, a group with no data in a Step goes to `no_data` and sends a Notification. Set it to `false` to keep the previous state instead.
 - `connectors`: names of Connectors to notify. The list may be empty, and it is empty by default.
-- `condition`: a `comparison` (`>`, `>=`, `<` or `<=`) and a finite number `threshold`.
-- `query.metric`: the metric name.
-- `query.aggregation`: `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`.
-- `query.step_secs`: the width of one step, at least 1.
+- `condition`: required. A `comparison` (`>`, `>=`, `<` or `<=`) and a finite number `threshold`, both required.
+- `query.metric`: required. The metric name.
+- `query.aggregation`: required. One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`.
+- `query.step_secs`: required. The width of one step, at least 1.
 - `query.by`: optional labels to group by. A label must not repeat.
 - `query.attributes`: optional table of attributes that a point must have. Values are strings, booleans or numbers.
 
@@ -618,7 +620,7 @@ Run:
 sudo systemctl reload tinyobserve
 ```
 
-This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors and Connectors stay in place.
+This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section. The whole file is checked, so an error in any section fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors and Connectors stay in place.
 
 Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
 
