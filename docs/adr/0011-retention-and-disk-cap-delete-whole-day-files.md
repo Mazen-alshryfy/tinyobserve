@@ -14,7 +14,7 @@ Consequences:
 - Ingest can pass the cap by up to one 10 second tick.
 - A forward clock jump can make real days eligible for deletion. For the disk cap this only happens while the disk is truly above the cap.
 - The disk cap can delete the last days of a Signal, because it is the safety net for stale data that Retention refuses to delete.
-- The lock lives in the process, so only one tinyobserve process may use a data directory.
+- Run only one tinyobserve process per data directory. The lock lives in the process and nothing enforces this.
 
 ## Considered Options
 
