@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::{Error, PartitionStore};
+use crate::{Error, PartitionStore, QueryError};
 
 /// Usage of the disk that holds the data, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,12 @@ impl DiskUsage {
 pub trait DiskSpace: Send + Sync {
     /// Current usage; errors when it cannot be measured.
     fn usage(&self) -> impl Future<Output = Result<DiskUsage, Error>> + Send;
+}
+
+/// Bytes of stored telemetry per signal, in `Signal::ALL` order, sidecar files included.
+pub trait StoredSize: Send + Sync {
+    /// Current sizes; errors when they cannot be measured.
+    fn stored_bytes(&self) -> impl Future<Output = Result<[u64; 3], QueryError>> + Send;
 }
 
 /// Tells ingest whether the disk is full. Starts closed until a measurement is under the cap.

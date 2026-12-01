@@ -11,7 +11,7 @@ use crate::FAKE_DISK_USAGE;
 use crate::days::{day_index, day_name};
 use crate::schema::{METRICS_SCHEMA, SCHEMA, TRACES_SCHEMA};
 use crate::{
-    Dropped, DroppedOldest, Error, Job, NANOS_PER_DAY, STATEMENT_DEADLINE, SqliteLogStore,
+    Dropped, DroppedOldest, Error, Job, NANOS_PER_DAY, Read, STATEMENT_DEADLINE, SqliteLogStore,
     SqliteStore,
 };
 use tinyobserve_telemetry::{self as telemetry, Signal};
@@ -49,6 +49,12 @@ impl telemetry::PartitionStore for SqliteLogStore {
             Ok(Err(err)) => Err(telemetry::Error::WriteFailed(err.into())),
             Err(_) => Err(telemetry::Error::WriteFailed("writer stopped".into())),
         }
+    }
+}
+
+impl telemetry::StoredSize for SqliteLogStore {
+    async fn stored_bytes(&self) -> Result<[u64; 3], telemetry::QueryError> {
+        self.ask(Read::StoredBytes).await?
     }
 }
 
@@ -210,7 +216,6 @@ impl SqliteStore {
     }
 
     /// Bytes of owned day files per signal, in `Signal::ALL` order. Future-dated days count.
-    #[allow(dead_code)] // first caller arrives with the self-metric
     pub(crate) fn stored_bytes(&self) -> Result<[u64; 3], Error> {
         let _guard = lock(&self.files);
         let mut bytes = [0; 3];
