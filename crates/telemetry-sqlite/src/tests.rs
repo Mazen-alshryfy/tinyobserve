@@ -1297,16 +1297,16 @@ fn append_for_today_works_after_drop_oldest() {
     let resource = attrs("svc");
     let today = record(10 * DAY + 1, &resource);
     store
-        .append(&[record(2 * DAY, &resource), record(5 * DAY, &resource)])
+        .append(&[record(8 * DAY, &resource), record(9 * DAY, &resource)])
         .unwrap();
     assert_eq!(
         store.drop_oldest(10 * DAY + 2).unwrap(),
-        DroppedOldest::Day(2)
+        DroppedOldest::Day(8)
     );
     store.append(std::slice::from_ref(&today)).unwrap();
     assert_eq!(
         store.drop_oldest(10 * DAY + 2).unwrap(),
-        DroppedOldest::Day(5)
+        DroppedOldest::Day(9)
     );
     assert_eq!(
         store.drop_oldest(10 * DAY + 2).unwrap(),
@@ -1329,6 +1329,29 @@ fn forward_clock_jump_keeps_the_newest_day() {
     assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Refused(10));
     assert_eq!(mains(&logs), [10]);
     assert_eq!(mains(&metrics), []);
+}
+
+#[test]
+fn yesterday_is_deleted_right_after_midnight() {
+    let mut store = SqliteStore::open(&temp_dir("oldest_yesterday")).unwrap();
+    let logs = signal_dir(&store, Signal::Logs);
+    put_days(&logs, &[3, 9]);
+    let now = 10 * DAY + 5;
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Day(3));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Day(9));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Nothing);
+    assert_eq!(mains(&logs), []);
+}
+
+#[test]
+fn newest_day_two_days_behind_is_refused() {
+    let mut store = SqliteStore::open(&temp_dir("oldest_two_behind")).unwrap();
+    let logs = signal_dir(&store, Signal::Logs);
+    put_days(&logs, &[3, 8]);
+    let now = 10 * DAY + 5;
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Day(3));
+    assert_eq!(store.drop_oldest(now).unwrap(), DroppedOldest::Refused(8));
+    assert_eq!(mains(&logs), [8]);
 }
 
 #[test]
@@ -1445,6 +1468,18 @@ fn port_drops_the_oldest_day_but_never_today() {
     let page = scan_days(&store, 11 * DAY).unwrap();
     let times: Vec<_> = page.records.iter().map(|r| r.time_unix_nano).collect();
     assert_eq!(times, [10 * DAY + 1]);
+}
+
+#[test]
+fn port_drops_yesterday_right_after_midnight() {
+    let store = SqliteLogStore::start(&temp_dir("port_yesterday")).unwrap();
+    let resource = attrs("svc");
+    let records = vec![record(9 * DAY + 1, &resource)];
+    block_on(telemetry::LogStore::append(&store, records)).unwrap();
+
+    let now = 10 * DAY + 5;
+    assert!(block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
+    assert!(!block_on(telemetry::PartitionStore::drop_oldest_day(&store, now)).unwrap());
 }
 
 #[test]

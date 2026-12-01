@@ -423,7 +423,7 @@ pub enum Dropped {
 }
 
 /// Outcome of `SqliteStore::drop_oldest`. `Refused` holds the newest stored day, which was
-/// the oldest day before today, so nothing was deleted.
+/// the oldest day before today and more than 1 day behind it, so nothing was deleted.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DroppedOldest {
     Day(u64),

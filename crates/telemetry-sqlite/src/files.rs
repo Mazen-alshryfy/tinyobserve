@@ -241,7 +241,8 @@ impl SqliteStore {
     }
 
     /// Deletes the oldest day before today across all signals, from every signal that has it.
-    /// Refuses when that day is the newest stored day, which points at a wrong clock.
+    /// Refuses when that day is the newest stored day and more than 1 day behind today, which
+    /// points at a wrong clock.
     pub fn drop_oldest(&mut self, now_unix_nano: u64) -> Result<DroppedOldest, Error> {
         let files = Arc::clone(&self.files);
         let _guard = lock(&files);
@@ -266,7 +267,7 @@ impl SqliteStore {
             .filter(|(_, owned)| owned.contains(&MAIN_EXT))
             .map(|(index, _)| *index)
             .max();
-        if newest == Some(oldest) {
+        if newest == Some(oldest) && today - oldest > 1 {
             return Ok(DroppedOldest::Refused(oldest));
         }
 
