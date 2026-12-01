@@ -339,8 +339,16 @@ fn hot(server: &Server, host: &str) {
     server.ingest_metrics(vec![gauge(points)]);
 }
 
-fn delivered(host: &str) -> impl Fn(&str) -> Option<()> {
-    let title = format!("delivered: hot firing: host={host}");
+fn cold(server: &Server, host: &str) {
+    let start = now_nanos();
+    let points = (0..30u64)
+        .map(|n| temperature(start + n * SEC / 10, host, 10))
+        .collect();
+    server.ingest_metrics(vec![gauge(points)]);
+}
+
+fn delivered_title(title: &str) -> impl Fn(&str) -> Option<()> {
+    let title = format!("delivered: {title}");
     move |line| (line.starts_with("notification ") && line.ends_with(&title)).then_some(())
 }
 
@@ -376,7 +384,10 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     let server = Server::start(&dir, ntfy.addr, false);
     assert!(
         server
-            .wait_for(Duration::from_secs(15), delivered("a"))
+            .wait_for(
+                Duration::from_secs(15),
+                delivered_title("hot firing: host=a")
+            )
             .is_some(),
         "the notification was never delivered"
     );
@@ -391,7 +402,10 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     hot(&server, "b");
     assert!(
         server
-            .wait_for(Duration::from_secs(15), delivered("b"))
+            .wait_for(
+                Duration::from_secs(15),
+                delivered_title("hot firing: host=b")
+            )
             .is_some(),
         "host b was never notified"
     );
@@ -435,4 +449,63 @@ fn alert_states_are_refused_with_the_ingest_token_or_no_token() {
     let server = start_firing("alerting_refused");
     assert_eq!(server.alerts(&[("authorization", "Bearer secret")]).0, 401);
     assert_eq!(server.alerts(&[]).0, 401);
+}
+
+#[test]
+fn a_silent_host_goes_no_data_and_recovers() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_no_data");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ntfy = FakeNtfy::start(200);
+    let server = Server::start(&dir, ntfy.addr, true);
+
+    cold(&server, "a");
+    let no_data = server.wait_for(
+        Duration::from_secs(15),
+        delivered_title("hot no data: host=a"),
+    );
+    assert!(no_data.is_some(), "the silent host never went no data");
+    let (status, body) = server.alerts(&[("authorization", "Bearer reader")]);
+    assert_eq!(status, 200);
+    assert_eq!(body["monitors"][0]["alerts"][0]["state"], "no_data");
+
+    cold(&server, "a");
+    let recovered = server.wait_for(
+        Duration::from_secs(15),
+        delivered_title("hot recovered: host=a"),
+    );
+    assert!(recovered.is_some(), "the host never recovered");
+    let paged = ntfy.accepted("hot no data: host=a");
+    assert_eq!(paged.len(), 1);
+    assert!(paged[0].contains("priority: high"));
+    let back = ntfy.accepted("hot recovered: host=a");
+    assert!(!back.is_empty());
+    assert!(back[0].contains("priority: default"));
+}
+
+#[test]
+fn with_no_data_off_a_silent_host_sends_nothing() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_no_data_off");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ntfy = FakeNtfy::start(200);
+    let server = Server::start(&dir, ntfy.addr, false);
+
+    cold(&server, "a");
+    let created = server.wait_for(Duration::from_secs(15), |line| {
+        (line.starts_with("alert hot ") && line.ends_with("ok -> ok")).then_some(())
+    });
+    assert!(created.is_some(), "host a never appeared");
+    // Long enough for a silent Step to be judged if no_data were on.
+    thread::sleep(Duration::from_secs(4));
+
+    hot(&server, "b");
+    let mut saw_no_data = false;
+    let b_fired = server.wait_for(Duration::from_secs(15), |line| {
+        saw_no_data |= line.ends_with("-> no_data");
+        delivered_title("hot firing: host=b")(line)
+    });
+    assert!(b_fired.is_some(), "host b was never notified");
+    assert!(!saw_no_data, "host a went no data");
+    assert!(ntfy.accepted("hot no data: host=a").is_empty());
 }
