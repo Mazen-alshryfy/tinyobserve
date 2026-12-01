@@ -389,6 +389,7 @@ impl SqliteStore {
         let _guard = lock(&self.files);
         let empty = Page {
             records: Vec::new(),
+            cursors: Vec::new(),
             next: None,
         };
         if query.start_unix_nano >= query.end_unix_nano {
@@ -406,6 +407,7 @@ impl SqliteStore {
         });
 
         let mut records = Vec::new();
+        let mut cursors = Vec::new();
         let mut last_returned = None;
         let (mut examined_rows, mut examined_bytes, mut kept_bytes) = (0, 0, 0);
         // ponytail: one exists() per day in range; the domain caps the range at 31 days
@@ -447,6 +449,7 @@ impl SqliteStore {
                 if keep && records.len() == limit {
                     return Ok(Page {
                         records,
+                        cursors,
                         next: last_returned,
                     });
                 }
@@ -461,6 +464,7 @@ impl SqliteStore {
                     kept_bytes += size;
                     last_returned = Some(here);
                     records.push(record);
+                    cursors.push(here);
                 }
                 if examined_rows >= budget.rows
                     || examined_bytes >= budget.examined_bytes
@@ -468,6 +472,7 @@ impl SqliteStore {
                 {
                     return Ok(Page {
                         records,
+                        cursors,
                         next: Some(here),
                     });
                 }
@@ -475,6 +480,7 @@ impl SqliteStore {
         }
         Ok(Page {
             records,
+            cursors,
             next: None,
         })
     }

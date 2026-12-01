@@ -302,6 +302,37 @@ fn search_returns_newest_first_and_pages() {
 }
 
 #[test]
+fn oversized_messages_page_under_the_response_cap() {
+    let server = Server::start("search_response_cap");
+    let now = now_nanos();
+    let big = "\u{1}".repeat(300_000);
+    let records = (1..=6).map(|i| record(now - i * 1000, 9, &big, 200));
+    server.ingest("svc", records.collect());
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut cut = false;
+    for _ in 0..10 {
+        let mut body = with(range(now), json!({"limit": 10}));
+        if let Some(cursor) = &cursor {
+            body["cursor"] = json!(cursor);
+        }
+        let response = server.search(body);
+        assert!(response.body.len() <= tinyobserve_telemetry_api::MAX_RESPONSE_BYTES);
+        let logs = response.logs();
+        seen.extend(times(&logs));
+        cursor = response.next_cursor();
+        cut |= logs.len() < 10 && cursor.is_some();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(cut, "no response was cut by the cap");
+    let expected: Vec<u64> = (1..=6).map(|i| now - i * 1000).collect();
+    assert_eq!(seen, expected);
+}
+
+#[test]
 fn filters_narrow_the_results() {
     let server = Server::start("search_filters");
     let now = now_nanos();

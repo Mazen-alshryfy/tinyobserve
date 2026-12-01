@@ -254,6 +254,8 @@ curl -s -X POST http://127.0.0.1:8080/api/logs/search \
 
 The response is JSON with `logs` and `next_cursor`. Check that records appear and that each record has the `attributes` and `resource_attributes` you expect. Optional request fields are `service`, `min_severity` (`trace`, `debug`, `info`, `warn`, `error`, `fatal`), `attributes` (an object), `text` and `cursor`.
 
+A response body is at most 4 MiB of JSON (`MAX_RESPONSE_BYTES`). When the matching records do not fit, the response stops early and sets `next_cursor`, so a page can hold fewer records than `limit` while `next_cursor` is not `null`. Pass the cursor back to get the rest. The only exception is a single record whose own response does not fit in 4 MiB: it is returned alone in its response. JSON escaping can make one stored byte up to 6 bytes long.
+
 Check the service log for storage errors:
 
 ```sh
