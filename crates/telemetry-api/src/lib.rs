@@ -17,6 +17,11 @@ pub use server::{run, serve};
 /// Looks up a static asset by exact path: its body and content type.
 pub type Assets = fn(&str) -> Option<(&'static [u8], &'static str)>;
 
+/// Lists the Monitors with their Alert states: Ok is the JSON body, Err a message to log.
+pub trait Alerts: Send + Sync + 'static {
+    fn list(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
+}
+
 pub const MAX_BODY_BYTES: usize = 64 << 10;
 
 #[derive(Deserialize)]

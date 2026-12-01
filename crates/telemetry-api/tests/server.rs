@@ -11,7 +11,7 @@ use tinyobserve_telemetry::{
     MetricNameKind, MetricQuery, MetricResult, MetricStore, Page, Point, Query, QueryError, Search,
     Span, Trace, TracePage, TraceQuery, TraceRoot, TraceStore, TraceSummary,
 };
-use tinyobserve_telemetry_api::{Assets, Config, MAX_BODY_BYTES, run};
+use tinyobserve_telemetry_api::{Alerts, Assets, Config, MAX_BODY_BYTES, run};
 
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const JSON: (&str, &str) = ("content-type", "application/json");
@@ -191,14 +191,30 @@ fn fake_asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     (path == "/").then_some((b"<p>hi</p>", "text/html; charset=utf-8"))
 }
 
+struct FakeAlerts(Result<Vec<u8>, String>);
+
+impl Alerts for FakeAlerts {
+    fn list(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
+        std::future::ready(self.0.clone())
+    }
+}
+
+const NO_ALERTS: &[u8] = br#"{"monitors":[]}"#;
+
 fn start(read_timeout_secs: u64, search_timeout_secs: u64) -> SocketAddr {
-    start_with(read_timeout_secs, search_timeout_secs, None)
+    start_with(
+        read_timeout_secs,
+        search_timeout_secs,
+        None,
+        FakeAlerts(Ok(NO_ALERTS.to_vec())),
+    )
 }
 
 fn start_with(
     read_timeout_secs: u64,
     search_timeout_secs: u64,
     assets: Option<Assets>,
+    alerts: FakeAlerts,
 ) -> SocketAddr {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -215,7 +231,7 @@ fn start_with(
                     read_timeout_secs,
                     search_timeout_secs,
                 };
-                let _ = run(listener, config, Search::new(Fake), assets).await;
+                let _ = run(listener, config, Search::new(Fake), assets, alerts).await;
             });
     });
     receiver.recv().unwrap()
@@ -350,7 +366,12 @@ fn unknown_path_wins_over_a_missing_token() {
 
 #[test]
 fn serves_an_asset_without_auth() {
-    let addr = start_with(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS, Some(fake_asset));
+    let addr = start_with(
+        LONG_TIMEOUT_SECS,
+        LONG_TIMEOUT_SECS,
+        Some(fake_asset),
+        FakeAlerts(Ok(NO_ALERTS.to_vec())),
+    );
     let response = exchange(addr, "GET", "/", &[], b"");
     assert_eq!(response.status, 200);
     assert_eq!(response.body, b"<p>hi</p>");
@@ -370,7 +391,12 @@ fn serves_an_asset_without_auth() {
 
 #[test]
 fn unknown_asset_path_is_404() {
-    let addr = start_with(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS, Some(fake_asset));
+    let addr = start_with(
+        LONG_TIMEOUT_SECS,
+        LONG_TIMEOUT_SECS,
+        Some(fake_asset),
+        FakeAlerts(Ok(NO_ALERTS.to_vec())),
+    );
     let response = exchange(addr, "GET", "/missing", &[], b"");
     assert_eq!(response.status, 404);
     assert_eq!(response.error(), "unknown path");
@@ -386,7 +412,12 @@ fn without_a_lookup_root_is_404() {
 
 #[test]
 fn only_get_serves_assets() {
-    let addr = start_with(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS, Some(fake_asset));
+    let addr = start_with(
+        LONG_TIMEOUT_SECS,
+        LONG_TIMEOUT_SECS,
+        Some(fake_asset),
+        FakeAlerts(Ok(NO_ALERTS.to_vec())),
+    );
     for method in ["POST", "HEAD", "DELETE"] {
         let response = exchange(addr, method, "/", &[("content-length", "0")], b"");
         assert_eq!(response.status, 404, "{method}");
@@ -1120,4 +1151,55 @@ fn trace_storage_errors_map_to_503_and_500() {
         assert_eq!(broken.status, 500, "{path}");
         assert_eq!(broken.error(), "search failed");
     }
+}
+
+const ALERTS: &str = "/api/alerts";
+
+#[test]
+fn alerts_with_bearer_returns_the_listed_json() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = post_to(ALERTS, addr, &[AUTH, JSON], "");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, NO_ALERTS);
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+}
+
+#[test]
+fn alerts_with_session_cookie_is_accepted() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let cookie = session_cookie(&login(addr, "secret"));
+    let response = post_to(ALERTS, addr, &[JSON, ("cookie", &cookie)], "");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, NO_ALERTS);
+}
+
+#[test]
+fn alerts_without_token_or_with_unknown_token_is_401() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for headers in [vec![JSON], vec![("authorization", "Bearer wrong"), JSON]] {
+        let response = post_to(ALERTS, addr, &headers, "");
+        assert_eq!(response.status, 401);
+        assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+    }
+}
+
+#[test]
+fn alerts_need_post_and_json() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    assert_eq!(exchange(addr, "GET", ALERTS, &[AUTH], b"").status, 405);
+    assert_eq!(post_to(ALERTS, addr, &[AUTH], "").status, 415);
+}
+
+#[test]
+fn alerts_failure_is_500() {
+    let addr = start_with(
+        LONG_TIMEOUT_SECS,
+        LONG_TIMEOUT_SECS,
+        None,
+        FakeAlerts(Err("boom".into())),
+    );
+    let response = post_to(ALERTS, addr, &[AUTH, JSON], "");
+    assert_eq!(response.status, 500);
+    assert_eq!(response.error(), "alerts failed");
 }

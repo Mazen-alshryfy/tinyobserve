@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prost::Message;
+use serde_json::Value;
 use tinyobserve_telemetry_otlp::any_value::Value as Wire;
 use tinyobserve_telemetry_otlp::{
     AnyValue, ExportMetricsServiceRequest, Gauge, KeyValue, Metric, NumberDataPoint, Resource,
@@ -19,6 +20,7 @@ const SEC: u64 = 1_000_000_000;
 struct Server {
     child: Child,
     ingest: SocketAddr,
+    api: SocketAddr,
     lines: Receiver<String>,
 }
 
@@ -28,7 +30,7 @@ impl Server {
         fs::write(
             &config,
             format!(
-                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = 99\n\n[[alerting.monitors]]\nname = \"hot\"\ninterval_secs = 1\nconnectors = []\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"temp\", by = [\"host\"], aggregation = \"max\", step_secs = 1 }}\n",
+                "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = 99\n\n[[alerting.monitors]]\nname = \"hot\"\ninterval_secs = 1\nconnectors = []\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"temp\", by = [\"host\"], aggregation = \"max\", step_secs = 1 }}\n",
                 dir.join("data").display().to_string()
             ),
         )
@@ -53,14 +55,20 @@ impl Server {
         let mut server = Server {
             child,
             ingest: "127.0.0.1:0".parse().unwrap(),
+            api: "127.0.0.1:0".parse().unwrap(),
             lines,
         };
-        let addr = server
+        let (mut ingest, mut api) = (None, None);
+        (server.ingest, server.api) = server
             .wait_for(Duration::from_secs(15), |line| {
-                line.strip_prefix("listening on ").map(str::to_owned)
+                if let Some(addr) = line.strip_prefix("api listening on ") {
+                    api = Some(addr.parse().unwrap());
+                } else if let Some(addr) = line.strip_prefix("listening on ") {
+                    ingest = Some(addr.parse().unwrap());
+                }
+                ingest.zip(api)
             })
             .expect("server did not start");
-        server.ingest = addr.parse().unwrap();
         server
     }
 
@@ -95,7 +103,7 @@ impl Server {
         }
         .encode_to_vec();
         let length = body.len().to_string();
-        let status = exchange(
+        let (status, _) = exchange(
             self.ingest,
             "/v1/metrics",
             &[
@@ -107,6 +115,14 @@ impl Server {
         );
         assert_eq!(status, 200);
     }
+
+    fn alerts(&self, headers: &[(&str, &str)]) -> (u16, Value) {
+        let mut headers = headers.to_vec();
+        headers.push(("content-type", "application/json"));
+        headers.push(("content-length", "0"));
+        let (status, body) = exchange(self.api, "/api/alerts", &headers, b"");
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
 }
 
 impl Drop for Server {
@@ -116,7 +132,7 @@ impl Drop for Server {
     }
 }
 
-fn exchange(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8]) -> u16 {
+fn exchange(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, Vec<u8>) {
     let mut head = format!("POST {path} HTTP/1.1\r\nhost: tinyobserve\r\nconnection: close\r\n");
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -131,12 +147,17 @@ fn exchange(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8])
         .and_then(|_| stream.write_all(body));
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
-    String::from_utf8_lossy(&raw)
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("response has no header block");
+    let status = String::from_utf8_lossy(&raw[..split])
         .split(' ')
         .nth(1)
         .expect("response has no status")
         .parse()
-        .unwrap()
+        .unwrap();
+    (status, raw[split + 4..].to_vec())
 }
 
 fn now_nanos() -> u64 {
@@ -242,4 +263,42 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
         )
         .unwrap();
     assert_eq!(changes, 1);
+}
+
+fn start_firing(name: &str) -> Server {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let server = Server::start(&dir);
+    // The evaluator reads only the last complete second, so the points reach into the future.
+    let start = now_nanos();
+    let hot = (0..200u64)
+        .map(|n| temperature(start + n * SEC / 10, "a", 90))
+        .collect();
+    server.ingest_metrics(vec![gauge(hot)]);
+    let fired = server.wait_for(Duration::from_secs(15), fired("a"));
+    assert!(fired.is_some(), "host a never fired");
+    server
+}
+
+#[test]
+fn alert_states_are_listed_for_a_read_token_or_cookie() {
+    let server = start_firing("alerting_list");
+    let cookie = "tinyobserve_session=726561646572";
+    for headers in [("authorization", "Bearer reader"), ("cookie", cookie)] {
+        let (status, body) = server.alerts(&[headers]);
+        assert_eq!(status, 200);
+        assert_eq!(body["monitors"][0]["name"], "hot");
+        let alert = &body["monitors"][0]["alerts"][0];
+        assert_eq!(alert["state"], "firing");
+        assert!(alert["since_unix_nano"].as_u64().unwrap() > 0);
+        assert_eq!(alert["notification_failed"], false);
+    }
+}
+
+#[test]
+fn alert_states_are_refused_with_the_ingest_token_or_no_token() {
+    let server = start_firing("alerting_refused");
+    assert_eq!(server.alerts(&[("authorization", "Bearer secret")]).0, 401);
+    assert_eq!(server.alerts(&[]).0, 401);
 }
