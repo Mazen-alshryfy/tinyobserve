@@ -1,17 +1,24 @@
 use crate::{AnyValue, Cursor, KeyValue, Span, query::has};
 
+/// Traces per page when the caller gives no limit.
 pub const DEFAULT_TRACE_LIMIT: usize = 20;
+/// Most traces per page; larger limits are capped.
 pub const MAX_TRACE_LIMIT: usize = 100;
 
+/// Filters for a trace search; a trace matches when one span meets every filter that is set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceQuery {
     /// Inclusive.
     pub start_unix_nano: u64,
     /// Exclusive.
     pub end_unix_nano: u64,
+    /// Required `service.name` of the span resource.
     pub service: Option<String>,
+    /// Required span name.
     pub operation: Option<String>,
+    /// Shortest span duration in nanoseconds.
     pub min_duration_nanos: Option<u64>,
+    /// Only traces whose summary reports an error.
     pub errors_only: bool,
 }
 
@@ -33,19 +40,29 @@ impl TraceQuery {
     }
 }
 
+/// The root span of a trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceRoot {
+    /// `service.name` of the root span resource, if set.
     pub service: Option<String>,
+    /// Root span name.
     pub name: String,
 }
 
+/// Exact summary of one trace over all its spans.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceSummary {
+    /// Id of the trace.
     pub trace_id: Vec<u8>,
+    /// Earliest span start in Unix nanoseconds.
     pub start_unix_nano: u64,
+    /// Nanoseconds from the earliest span start to the latest span end.
     pub duration_nanos: u64,
+    /// Number of spans of the trace.
     pub span_count: u64,
+    /// Whether any span has an error status.
     pub error: bool,
+    /// The root span, if the trace has one.
     pub root: Option<TraceRoot>,
     /// No root, or a span whose parent is not in the trace.
     pub incomplete: bool,
@@ -54,22 +71,29 @@ pub struct TraceSummary {
 /// `traces` may hold fewer than the limit while `next` is `Some`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TracePage {
+    /// Traces of this page, newest first.
     pub traces: Vec<TraceSummary>,
+    /// Where to resume the search.
     pub next: Option<Cursor>,
 }
 
+/// A trace with its summary and its stored spans.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trace {
+    /// Summary over every span, including any not in `spans`.
     pub summary: TraceSummary,
+    /// Earliest spans first; fewer than `summary.span_count` when truncated.
     pub spans: Vec<Span>,
 }
 
 impl Trace {
+    /// Whether `spans` holds fewer spans than the summary counts.
     #[must_use]
     pub fn truncated(&self) -> bool {
         (self.spans.len() as u64) < self.summary.span_count
     }
 
+    /// Whether the trace has no root, has an orphaned span, or is truncated.
     #[must_use]
     pub fn incomplete(&self) -> bool {
         self.summary.incomplete || self.truncated()
