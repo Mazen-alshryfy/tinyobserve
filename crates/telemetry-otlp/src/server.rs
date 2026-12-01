@@ -399,30 +399,21 @@ mod tests {
     fn accept_backs_off_then_recovers() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
-            .enable_io()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
-                .await
-                .unwrap();
-            let accepted = listener.accept().await.unwrap();
-            let mut pending = Some(accepted);
             let mut calls = 0;
             let start = std::time::Instant::now();
-            let (stream, _) = accept_with_backoff(|| {
+            let accepted = accept_with_backoff(|| {
                 calls += 1;
-                let result = if calls <= 2 {
+                std::future::ready(if calls <= 2 {
                     Err(std::io::Error::other("too many open files"))
                 } else {
-                    Ok(pending.take().unwrap())
-                };
-                std::future::ready(result)
+                    Ok(calls)
+                })
             })
             .await;
-            assert_eq!(stream.peer_addr().unwrap(), client.local_addr().unwrap());
-            assert_eq!(calls, 3);
+            assert_eq!(accepted, 3);
             assert!(start.elapsed() >= 2 * ACCEPT_BACKOFF);
         });
     }
