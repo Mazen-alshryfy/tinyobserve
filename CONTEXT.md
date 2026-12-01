@@ -1,6 +1,6 @@
 # tinyobserve
 
-A low-footprint observability backend that receives logs, metrics and traces from an OpenTelemetry Collector, stores them, and lets people query them. Later versions add monitors, alerts and dashboards.
+A low-footprint observability backend that receives logs, metrics and traces from an OpenTelemetry Collector, stores them, and lets people query them. Monitors and alerts exist. Dashboards are planned.
 
 ## Language
 
@@ -9,7 +9,7 @@ One of the three kinds of telemetry: logs, metrics or traces.
 _Avoid_: data type, telemetry type
 
 **Batch**:
-One OTLP export request for one Signal, accepted or rejected as a whole. A Batch is acknowledged only after it is durably stored.
+One OTLP export request for one Signal. A Batch is acknowledged only after its data is durably stored. Metric points and spans that cannot be stored are set aside and counted in a 200 reply.
 _Avoid_: payload, chunk
 
 **Query**:
@@ -39,7 +39,7 @@ The state of one group of a Monitor's Query: `ok`, `firing` or `no_data`. A Moni
 _Avoid_: incident, event, alarm
 
 **Notification**:
-A message sent through a Connector when an Alert changes state, or as a reminder while it stays `firing`.
+A message sent through a Connector when an Alert changes state.
 _Avoid_: alert (for the message itself), page
 
 **Connector**:
@@ -49,15 +49,15 @@ _Avoid_: channel, integration, notifier, sink
 ### Dashboards
 
 **Dashboard**:
-A titled, ordered list of Panels with a default time range and at most one Variable.
+A titled, ordered list of Panels with a default time range and at most one Variable. Planned, not built yet.
 _Avoid_: board, screen, view
 
 **Panel**:
-One Query shown with one visualization: `timeseries`, `value`, `logs` or `table`. A Panel never sends Notifications.
+One Query shown with one visualization: `timeseries`, `value`, `logs` or `table`. A Panel never sends Notifications. Planned, not built yet.
 _Avoid_: widget, tile, chart
 
 **Variable**:
-A Dashboard-wide filter, chosen from a dropdown, that applies to every Panel's Query.
+A Dashboard-wide filter, chosen from a dropdown, that applies to every Panel's Query. Planned, not built yet.
 _Avoid_: template variable, parameter
 
 ### Metrics
