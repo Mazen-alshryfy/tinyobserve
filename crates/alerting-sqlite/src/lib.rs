@@ -1,4 +1,3 @@
-use std::fmt::Display;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -38,8 +37,8 @@ CREATE INDEX IF NOT EXISTS notifications_failed_id ON notifications (failed, id)
 #[derive(Clone)]
 pub struct SqliteAlertStore(Arc<Mutex<Connection>>);
 
-fn store(error: impl Display) -> Error {
-    Error::Store(error.to_string().into())
+fn store(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+    Error::Store(error.into())
 }
 
 impl SqliteAlertStore {
@@ -327,6 +326,36 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    fn assert_sqlite_source(error: Error) {
+        assert!(matches!(error, Error::Store(_)));
+        let source = std::error::Error::source(&error).unwrap();
+        assert!(source.downcast_ref::<rusqlite::Error>().is_some());
+    }
+
+    #[test]
+    fn a_store_failure_keeps_the_sqlite_error() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE alerts")
+            .unwrap();
+        assert_sqlite_source(block_on(store.alerts()).unwrap_err());
+    }
+
+    #[test]
+    fn an_outbox_failure_keeps_the_sqlite_error() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE notifications")
+            .unwrap();
+        assert_sqlite_source(block_on(store.pending(10)).unwrap_err());
     }
 
     #[test]
