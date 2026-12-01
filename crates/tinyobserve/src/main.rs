@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
-use tinyobserve_alerting::Evaluator;
+use tinyobserve_alerting::{AlertStore, Evaluator};
 use tinyobserve_alerting_sqlite::SqliteAlertStore;
 use tinyobserve_telemetry::{DiskCap, DiskSpace, Ingest, PartitionStore, Retention, Search};
 use tinyobserve_telemetry_sqlite::SqliteLogStore;
@@ -99,6 +99,10 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             alert_path.display()
         )
     })?;
+    let alert_list = AlertList {
+        store: alert_store.clone(),
+        config: live_alerting.clone(),
+    };
     let mut evaluator = runtime
         .block_on(Evaluator::start(store.clone(), alert_store))
         .map_err(|err| anyhow::anyhow!("cannot start the alert evaluator: {err}"))?;
@@ -138,7 +142,7 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             Some(api) => {
                 let api_addr = api.listen;
                 let search = async move {
-                    tinyobserve_telemetry_api::serve(api, Search::new(store), assets())
+                    tinyobserve_telemetry_api::serve(api, Search::new(store), assets(), alert_list)
                         .await
                         .map_err(|err| {
                             anyhow::anyhow!("cannot listen on api.listen {api_addr}: {err}")
@@ -158,6 +162,20 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
         }
     })?;
     Ok(())
+}
+
+struct AlertList {
+    store: SqliteAlertStore,
+    config: watch::Receiver<Arc<tinyobserve_alerting::Config>>,
+}
+
+impl tinyobserve_telemetry_api::Alerts for AlertList {
+    async fn list(&self) -> Result<Vec<u8>, String> {
+        let config = Arc::clone(&self.config.borrow());
+        let alerts = self.store.alerts().await.map_err(|err| err.to_string())?;
+        serde_json::to_vec(&tinyobserve_alerting::overview(&config, alerts))
+            .map_err(|err| err.to_string())
+    }
 }
 
 fn counts(alerting: &tinyobserve_alerting::Config) -> String {

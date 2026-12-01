@@ -22,7 +22,7 @@ use tinyobserve_telemetry::{LogStore, MetricStore, QueryError, Search, TraceStor
 use crate::config::Config;
 use crate::metrics::{encode_metrics, encode_names, parse_metrics_request, parse_names_request};
 use crate::traces::{encode_trace, encode_trace_page, parse_trace_request, parse_traces_request};
-use crate::{Assets, MAX_BODY_BYTES, encode_page, parse_request, session};
+use crate::{Alerts, Assets, MAX_BODY_BYTES, encode_page, parse_request, session};
 
 const MAX_IN_FLIGHT: usize = 4;
 const JSON: &str = "application/json";
@@ -38,21 +38,23 @@ struct State<S> {
     assets: Option<Assets>,
 }
 
-pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static>(
+pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
     config: Config,
     search: Search<S>,
     assets: Option<Assets>,
+    alerts: L,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     eprintln!("api listening on {}", listener.local_addr()?);
-    run(listener, config, search, assets).await
+    run(listener, config, search, assets, alerts).await
 }
 
-pub async fn run<S: LogStore + MetricStore + TraceStore + 'static>(
+pub async fn run<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
     listener: TcpListener,
     config: Config,
     search: Search<S>,
     assets: Option<Assets>,
+    alerts: L,
 ) -> std::io::Result<()> {
     let read_timeout = Duration::from_secs(config.read_timeout_secs);
     let state = Arc::new(State {
@@ -61,6 +63,7 @@ pub async fn run<S: LogStore + MetricStore + TraceStore + 'static>(
         permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         assets,
     });
+    let alerts = Arc::new(alerts);
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -70,10 +73,12 @@ pub async fn run<S: LogStore + MetricStore + TraceStore + 'static>(
             }
         };
         let state = Arc::clone(&state);
+        let alerts = Arc::clone(&alerts);
         tokio::spawn(async move {
             let service = service_fn(move |request| {
                 let state = Arc::clone(&state);
-                async move { Ok::<_, Infallible>(handle(&state, request).await) }
+                let alerts = Arc::clone(&alerts);
+                async move { Ok::<_, Infallible>(handle(&state, alerts.as_ref(), request).await) }
             });
             if let Err(err) = http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -87,8 +92,9 @@ pub async fn run<S: LogStore + MetricStore + TraceStore + 'static>(
     }
 }
 
-async fn handle<S: LogStore + MetricStore + TraceStore>(
+async fn handle<S: LogStore + MetricStore + TraceStore, L: Alerts>(
     state: &State<S>,
+    alerts: &L,
     request: Request<Incoming>,
 ) -> Reply {
     let path = request.uri().path();
@@ -98,6 +104,7 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
         "/api/metrics/names" => metrics_names(state, request).await,
         "/api/traces/search" => traces_search(state, request).await,
         "/api/traces/get" => traces_get(state, request).await,
+        "/api/alerts" => alert_states(state, alerts, request).await,
         "/api/session" => session(state, request).await,
         _ => {
             if request.method() == Method::GET
@@ -322,6 +329,30 @@ async fn traces_get<S: TraceStore>(state: &State<S>, request: Request<Incoming>)
         encode_trace,
     )
     .await
+}
+
+async fn alert_states<S, L: Alerts>(
+    state: &State<S>,
+    alerts: &L,
+    request: Request<Incoming>,
+) -> Reply {
+    let (body, _permit) = match read_request(state, request).await {
+        Ok(read) => read,
+        Err(reply) => return reply,
+    };
+    drop(body);
+    let listing = timeout(
+        Duration::from_secs(state.config.search_timeout_secs),
+        alerts.list(),
+    );
+    match listing.await {
+        Ok(Ok(body)) => json(StatusCode::OK, body),
+        Ok(Err(message)) => {
+            eprintln!("alerts failed: {message}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "alerts failed")
+        }
+        Err(_) => unavailable("alerts timed out"),
+    }
 }
 
 fn media_type_is_json(request: &Request<Incoming>) -> bool {
