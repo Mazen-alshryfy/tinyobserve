@@ -527,7 +527,7 @@ Then run `sudo systemctl restart tinyobserve`.
 
 ### Monitors and Connectors
 
-The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid.
+The `[alerting]` section declares Monitors and the Connectors that receive their alerts. A Connector is an ntfy topic or a webhook URL. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid.
 
 ```toml
 [[alerting.connectors]]
@@ -554,12 +554,39 @@ by = ["host"]
 state = "user"
 ```
 
-A Connector has these keys:
+A webhook Connector looks like this:
 
+```toml
+[[alerting.connectors]]
+type = "webhook"
+name = "home"
+url = "https://homeassistant.lan/api/webhook/your-webhook-id"
+token_env = "HOME_TOKEN"
+```
+
+A Connector has these keys. `type` and `name` apply to both kinds:
+
+- `type`: optional. `ntfy`, the default, or `webhook`.
 - `name`: required. Unique name that Monitors refer to.
+
+An ntfy Connector also has:
+
 - `server`: required. Must start with `http://` or `https://`.
 - `topic`: required. Must not be empty.
 - `token_env`: optional. The name of an environment variable that holds the token. The token itself never goes in the file, and a `token` key is refused.
+
+A webhook Connector also has:
+
+- `url`: required. Must start with `http://` or `https://`, have a host, and hold no credentials. The path and the query are kept.
+- `token_env`: optional. The name of an environment variable that holds a token, sent as `Authorization: Bearer <token>`. The token itself never goes in the file.
+
+A key of the other kind is refused, for example `url` on an ntfy Connector or `topic` on a webhook Connector. The message gives the position of the Connector and lists the keys that are allowed:
+
+```
+alerting.connectors[0] unknown field `topic`, expected one of `name`, `url`, `token_env`
+```
+
+An unknown `type` is refused the same way. A message about an invalid `url` names the setting and never repeats the URL.
 
 A Monitor has these keys:
 
@@ -599,12 +626,14 @@ Each state change is logged. The line is `alert {monitor} {group} {from} -> {to}
 
 Each Alert change writes one Notification per Connector of the Monitor. The Notifications go in `alerting.sqlite`, in the same transaction as the Alert change, so a crash never loses one. A Monitor with no `connectors` sends nothing.
 
-- A Notification is sent as an HTTP POST to the Connector `server` and `topic`. A firing Alert has `Priority: high` and a title such as `hot firing: host=a`. An Alert that goes to `no_data` has `Priority: high` and a title such as `hot no data: host=a`. A recovery has the default priority and a title such as `hot recovered: host=a`. An Alert that leaves `no_data` sends a recovery, or a firing Notification if it goes straight to `firing`.
+- An ntfy Connector receives an HTTP POST to its `server` and `topic`. A firing Alert has `Priority: high` and a title such as `hot firing: host=a`. An Alert that goes to `no_data` has `Priority: high` and a title such as `hot no data: host=a`. A recovery has the default priority and a title such as `hot recovered: host=a`. An Alert that leaves `no_data` sends a recovery, or a firing Notification if it goes straight to `firing`.
+- A webhook Connector receives an HTTP POST to its `url` with the JSON body described in "Webhook body". Any 2xx answer counts as delivered. Any other answer, including a redirect, is a failed send.
 - Every failed send is retried, including a refused request such as a bad token. The wait starts at 10 seconds, grows with the age of the Notification and stops growing at 1 hour. Notifications of one Connector are sent in order, so a Connector that is down delays its later Notifications.
 - A Notification is given up at the first failed attempt at or after 24 hours from its creation. The 24 hours is a threshold, not a deadline. The give-up is logged. The Notification is kept and marked as failed, and the Alert list shows `notification_failed`. A given-up Notification is never sent again.
-- Delivery is at least once. If tinyobserve stops after ntfy accepted a Notification and before it recorded that, the Notification is sent again after the restart.
+- Delivery is at least once. If tinyobserve stops after the Connector accepted a Notification and before it recorded that, the Notification is sent again after the restart.
 - Alert changes are kept for 30 days, then deleted. Failed Notifications are kept for 30 days from the give-up, then deleted.
-- An `https` server certificate is checked against the Mozilla root certificates built into tinyobserve. The system store (for example `/etc/ssl/certs`) is not read, so self-signed certificates and private CAs are not supported. A failed check is retried like any other failure, and the log names the error, for example `invalid peer certificate: UnknownIssuer`. The default `https` port is 443.
+- The certificate of an `https` `server` or `url` is checked against the Mozilla root certificates built into tinyobserve. The system store (for example `/etc/ssl/certs`) is not read, so self-signed certificates and private CAs are not supported. A failed check is retried like any other failure, and the log names the error, for example `invalid peer certificate: UnknownIssuer`. The default `https` port is 443.
+- The token is never logged, and neither is a webhook `url`. A webhook URL can hold a secret, such as a Home Assistant webhook id, so keep the config file readable only by its owner.
 
 Each outcome is logged:
 
@@ -612,6 +641,41 @@ Each outcome is logged:
 - `notification {id} to {connector} failed, retrying: {error}`
 - `notification {id} to {connector} failed for 24 hours, giving up: {error}`
 - `notification dispatch failed: {error}` when the outbox cannot be read or updated.
+
+#### Webhook body
+
+A webhook Connector sends a POST with `Content-Type: application/json` and `Authorization: Bearer <token>` when `token_env` is set. This body is a stable public contract. A firing:
+
+```json
+{
+  "monitor": "hot",
+  "labels": {"host": "a"},
+  "previous_state": "ok",
+  "state": "firing",
+  "changed_unix_nano": "1760000000000000000"
+}
+```
+
+A recovery:
+
+```json
+{
+  "monitor": "hot",
+  "labels": {"host": "a"},
+  "previous_state": "firing",
+  "state": "ok",
+  "changed_unix_nano": "1760000000000000000"
+}
+```
+
+The body is compact JSON with the fields in this order:
+
+- `monitor`: the name of the Monitor.
+- `labels`: an object with the `query.by` labels of the Alert, sorted by key. Each value is the text of the attribute, or `null` when the point lacked it. A Monitor without `query.by` sends `{}`. A string is sent as is, an integer in decimal, a boolean as `true` or `false`, and a double in Rust's shortest form, so `1.5` stays `1.5` and `2.0` becomes `2`. Other attribute types have an unspecified text.
+- `previous_state` and `state`: `ok`, `firing` or `no_data`.
+- `changed_unix_nano`: the time of the change in Unix nanoseconds, as a decimal string. It is the same as `since_unix_nano` in `/api/alerts`.
+
+Existing fields never change name, meaning or order. New fields may be added, so a consumer must ignore the fields it does not know. Only POST is used.
 
 #### List the Alert states
 
