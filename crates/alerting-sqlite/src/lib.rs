@@ -1,0 +1,257 @@
+use std::fmt::Display;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rusqlite::{Connection, params};
+use tinyobserve_alerting::{Alert, AlertStore, Change, Error, State};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS alerts (
+    monitor TEXT NOT NULL,
+    group_labels TEXT NOT NULL,
+    state TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (monitor, group_labels)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    monitor TEXT NOT NULL,
+    group_labels TEXT NOT NULL,
+    from_state TEXT NOT NULL,
+    to_state TEXT NOT NULL,
+    time INTEGER NOT NULL
+);
+";
+
+#[derive(Clone)]
+pub struct SqliteAlertStore(Arc<Mutex<Connection>>);
+
+fn store(error: impl Display) -> Error {
+    Error::Store(error.to_string())
+}
+
+impl SqliteAlertStore {
+    pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "user_version", 1)?;
+        Ok(Self(Arc::new(Mutex::new(conn))))
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let conn = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            job(&mut conn.lock().unwrap_or_else(PoisonError::into_inner))
+        })
+        .await
+        .map_err(store)?
+    }
+}
+
+type Row = (String, String, String, i64);
+
+impl AlertStore for SqliteAlertStore {
+    async fn alerts(&self) -> Result<Vec<Alert>, Error> {
+        self.run(|conn| {
+            let mut statement = conn
+                .prepare("SELECT monitor, group_labels, state, since FROM alerts")
+                .map_err(store)?;
+            let rows = statement
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(store)?;
+            let mut alerts = Vec::new();
+            for row in rows {
+                let (monitor, group, state, since): Row = row.map_err(store)?;
+                let state = State::parse(&state)
+                    .ok_or_else(|| Error::Store(format!("unknown alert state {state:?}")))?;
+                alerts.push(Alert {
+                    monitor,
+                    group,
+                    state,
+                    since_unix_nano: since as u64,
+                });
+            }
+            Ok(alerts)
+        })
+        .await
+    }
+
+    async fn record(&self, changes: Vec<Change>) -> Result<(), Error> {
+        self.run(move |conn| {
+            let tx = conn.transaction().map_err(store)?;
+            for c in &changes {
+                let at = c.at_unix_nano as i64;
+                let rows = match c.from {
+                    None => tx.execute(
+                        "INSERT INTO alerts (monitor, group_labels, state, since) \
+                         VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                        params![c.monitor, c.group, c.to.as_str(), at],
+                    ),
+                    Some(from) => tx.execute(
+                        "UPDATE alerts SET state = ?3, since = ?4 \
+                         WHERE monitor = ?1 AND group_labels = ?2 AND state = ?5",
+                        params![c.monitor, c.group, c.to.as_str(), at, from.as_str()],
+                    ),
+                }
+                .map_err(store)?;
+                // A new Alert that starts ok is not a change.
+                if rows == 1 && (c.from.is_some() || c.to == State::Firing) {
+                    tx.execute(
+                        "INSERT INTO changes (monitor, group_labels, from_state, to_state, time) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            c.monitor,
+                            c.group,
+                            c.from.unwrap_or(State::Ok).as_str(),
+                            c.to.as_str(),
+                            at
+                        ],
+                    )
+                    .map_err(store)?;
+                }
+            }
+            tx.commit().map_err(store)
+        })
+        .await
+    }
+
+    async fn forget(&self, monitor: String) -> Result<(), Error> {
+        self.run(move |conn| {
+            conn.execute("DELETE FROM alerts WHERE monitor = ?1", [monitor])
+                .map(drop)
+                .map_err(store)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    fn temp_file() -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tinyobserve-alerting-sqlite-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("alerting.sqlite")
+    }
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn change(group: &str, from: Option<State>, to: State, at: u64) -> Change {
+        Change {
+            monitor: "hot".into(),
+            group: group.into(),
+            from,
+            to,
+            at_unix_nano: at,
+        }
+    }
+
+    fn changes(path: &Path) -> Vec<(i64, String, String, i64)> {
+        let conn = Connection::open(path).unwrap();
+        let mut statement = conn
+            .prepare("SELECT id, from_state, to_state, time FROM changes ORDER BY id")
+            .unwrap();
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn a_new_ok_alert_writes_no_change() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        block_on(store.record(vec![change("a", None, State::Ok, 5)])).unwrap();
+        assert_eq!(block_on(store.alerts()).unwrap().len(), 1);
+        assert!(changes(&path).is_empty());
+    }
+
+    #[test]
+    fn a_new_firing_alert_writes_one_change_from_ok() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        let firing = change("a", None, State::Firing, 5);
+        block_on(store.record(vec![firing.clone(), firing])).unwrap();
+        assert_eq!(changes(&path), [(1, "ok".into(), "firing".into(), 5)]);
+    }
+
+    #[test]
+    fn a_stale_from_state_is_a_no_op() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        block_on(store.record(vec![change("a", None, State::Firing, 5)])).unwrap();
+        let stale = change("a", Some(State::Ok), State::Firing, 6);
+        block_on(store.record(vec![stale])).unwrap();
+        assert_eq!(changes(&path).len(), 1);
+        assert_eq!(block_on(store.alerts()).unwrap()[0].since_unix_nano, 5);
+    }
+
+    #[test]
+    fn states_survive_a_reopen_and_since_follows_a_change() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        block_on(store.record(vec![change("a", None, State::Firing, 5)])).unwrap();
+        block_on(store.record(vec![change("a", Some(State::Firing), State::Ok, 9)])).unwrap();
+        drop(store);
+        let alerts = block_on(SqliteAlertStore::open(&path).unwrap().alerts()).unwrap();
+        assert_eq!(
+            alerts,
+            [Alert {
+                monitor: "hot".into(),
+                group: "a".into(),
+                state: State::Ok,
+                since_unix_nano: 9,
+            }]
+        );
+    }
+
+    #[test]
+    fn forget_drops_alerts_and_keeps_changes() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        block_on(store.record(vec![change("a", None, State::Firing, 5)])).unwrap();
+        block_on(store.forget("hot".into())).unwrap();
+        assert!(block_on(store.alerts()).unwrap().is_empty());
+        assert_eq!(changes(&path).len(), 1);
+    }
+
+    #[test]
+    fn change_ids_increase_and_the_schema_is_version_one() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        block_on(store.record(vec![
+            change("a", None, State::Firing, 5),
+            change("a", Some(State::Firing), State::Ok, 6),
+            change("a", Some(State::Ok), State::Firing, 7),
+        ]))
+        .unwrap();
+        let ids: Vec<i64> = changes(&path).iter().map(|c| c.0).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+}

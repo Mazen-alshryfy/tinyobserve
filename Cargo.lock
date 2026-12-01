@@ -503,6 +503,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyobserve-alerting-sqlite"
+version = "0.3.0"
+dependencies = [
+ "rusqlite",
+ "tinyobserve-alerting",
+ "tokio",
+]
+
+[[package]]
 name = "tinyobserve-telemetry"
 version = "0.3.0"
 dependencies = [
