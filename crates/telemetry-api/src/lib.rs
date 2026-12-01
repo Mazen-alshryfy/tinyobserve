@@ -38,6 +38,10 @@ pub trait Alerts: Send + Sync + 'static {
 
 pub const MAX_BODY_BYTES: usize = 64 << 10;
 
+/// Most bytes of a log search response body. A single record that does not fit alone is
+/// still returned alone.
+pub const MAX_RESPONSE_BYTES: usize = 4 << 20;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchRequest {
@@ -188,13 +192,86 @@ fn log_json(record: &LogRecord) -> Value {
     })
 }
 
-fn encode_page(page: Page) -> Vec<u8> {
-    let logs: Vec<Value> = page.records.iter().map(log_json).collect();
-    let next_cursor = page
-        .next
-        .map(|cursor| format!("{}.{}", cursor.time_unix_nano, cursor.sequence));
-    serde_json::to_vec(&serde_json::json!({ "logs": logs, "next_cursor": next_cursor }))
-        .unwrap_or_default()
+const HEAD: &[u8] = br#"{"logs":["#;
+const TAIL_HEAD: &[u8] = br#"],"next_cursor":"#;
+
+fn cursor_text(cursor: Cursor) -> String {
+    format!("{}.{}", cursor.time_unix_nano, cursor.sequence)
+}
+
+/// Bytes after the last record: the cursor field and the closing brace.
+fn tail_len(next: Option<Cursor>) -> usize {
+    let cursor = next.map_or(4, |cursor| cursor_text(cursor).len() + 2);
+    TAIL_HEAD.len() + cursor + 1
+}
+
+/// Appends to `out` until the buffer would pass `limit`, so a record too big for the cap is
+/// never fully serialized.
+struct Bounded<'a> {
+    out: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for Bounded<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.out.len() + buf.len() > self.limit {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Cuts the page before the record that would pass `max_bytes`, except the first record,
+/// which is always kept so a search progresses.
+fn encode_page(page: Page, max_bytes: usize) -> Vec<u8> {
+    let Page {
+        records,
+        cursors,
+        mut next,
+    } = page;
+    debug_assert_eq!(records.len(), cursors.len());
+    let mut out = HEAD.to_vec();
+    for (i, (record, cursor)) in records.iter().zip(&cursors).enumerate() {
+        let mark = out.len();
+        if i > 0 {
+            out.push(b',');
+        }
+        let tail = tail_len(if i + 1 == records.len() {
+            next
+        } else {
+            Some(*cursor)
+        });
+        let limit = if i == 0 {
+            usize::MAX
+        } else {
+            max_bytes.saturating_sub(tail)
+        };
+        let mut writer = Bounded {
+            out: &mut out,
+            limit,
+        };
+        if serde_json::to_writer(&mut writer, &log_json(record)).is_err() {
+            out.truncate(mark);
+            next = i.checked_sub(1).map(|kept| cursors[kept]).or(next);
+            break;
+        }
+    }
+    out.extend_from_slice(TAIL_HEAD);
+    match next {
+        Some(cursor) => {
+            out.push(b'"');
+            out.extend_from_slice(cursor_text(cursor).as_bytes());
+            out.push(b'"');
+        }
+        None => out.extend_from_slice(b"null"),
+    }
+    out.push(b'}');
+    out
 }
 
 #[cfg(test)]
@@ -355,21 +432,45 @@ mod tests {
         }
     }
 
-    fn encode(records: Vec<LogRecord>, next: Option<Cursor>) -> Value {
-        let cursors = records
+    fn cursors_of(records: &[LogRecord]) -> Vec<Cursor> {
+        records
             .iter()
             .zip(0..)
             .map(|(r, sequence)| Cursor {
                 time_unix_nano: r.time_unix_nano,
                 sequence,
             })
-            .collect();
-        serde_json::from_slice(&encode_page(Page {
-            records,
-            cursors,
-            next,
-        }))
-        .unwrap()
+            .collect()
+    }
+
+    fn encode_capped(records: Vec<LogRecord>, next: Option<Cursor>, max: usize) -> Vec<u8> {
+        let cursors = cursors_of(&records);
+        encode_page(
+            Page {
+                records,
+                cursors,
+                next,
+            },
+            max,
+        )
+    }
+
+    fn encode(records: Vec<LogRecord>, next: Option<Cursor>) -> Value {
+        serde_json::from_slice(&encode_capped(records, next, usize::MAX)).unwrap()
+    }
+
+    fn previous_encoding(records: &[LogRecord], next: Option<Cursor>) -> Vec<u8> {
+        let logs: Vec<Value> = records.iter().map(log_json).collect();
+        let next_cursor = next.map(cursor_text);
+        serde_json::to_vec(&serde_json::json!({ "logs": logs, "next_cursor": next_cursor }))
+            .unwrap()
+    }
+
+    fn with_body(time: u64, len: usize, ch: char) -> LogRecord {
+        let mut log = record();
+        log.time_unix_nano = time;
+        log.body = Some(AnyValue::String(ch.to_string().repeat(len)));
+        log
     }
 
     #[test]
@@ -389,8 +490,7 @@ mod tests {
         assert!(json["next_cursor"].is_null());
     }
 
-    #[test]
-    fn encodes_every_value_kind() {
+    fn every_kind_record() -> LogRecord {
         let body = AnyValue::Array(vec![
             AnyValue::Empty,
             AnyValue::String("s".into()),
@@ -411,7 +511,12 @@ mod tests {
         log.attributes = vec![kv("a", Some(AnyValue::Bool(false)))];
         log.resource_attributes =
             Arc::from(vec![kv("service.name", Some(AnyValue::String("x".into())))]);
-        let json = encode(vec![log], None);
+        log
+    }
+
+    #[test]
+    fn encodes_every_value_kind() {
+        let json = encode(vec![every_kind_record()], None);
         let log = &json["logs"][0];
         assert_eq!(
             log["body"],
@@ -424,6 +529,68 @@ mod tests {
             log["resource_attributes"],
             serde_json::json!({"service.name": "x"})
         );
+    }
+
+    #[test]
+    fn under_the_cap_is_byte_identical_to_the_previous_encoding() {
+        let records = vec![every_kind_record(), record()];
+        let next = Some(Cursor {
+            time_unix_nano: 12,
+            sequence: 4,
+        });
+        for next in [next, None] {
+            assert_eq!(
+                encode_capped(records.clone(), next, usize::MAX),
+                previous_encoding(&records, next)
+            );
+        }
+    }
+
+    #[test]
+    fn exact_fit_is_accepted_and_one_byte_over_is_not() {
+        let records: Vec<_> = (1..=3).map(|t| with_body(t, 1000, 'a')).collect();
+        let cursors = cursors_of(&records);
+        let two = previous_encoding(&records[..2], Some(cursors[1]));
+        assert_eq!(encode_capped(records.clone(), None, two.len()), two);
+
+        let cut = encode_capped(records.clone(), None, two.len() - 1);
+        assert_eq!(cut, previous_encoding(&records[..1], Some(cursors[0])));
+        assert!(cut.len() < two.len());
+    }
+
+    #[test]
+    fn last_record_uses_the_store_cursor_in_its_fit_check() {
+        let records: Vec<_> = (1..=2).map(|t| with_body(t, 1000, 'a')).collect();
+        let cursors = cursors_of(&records);
+        let full = previous_encoding(&records, None);
+        assert_eq!(encode_capped(records.clone(), None, full.len()), full);
+        assert_eq!(
+            encode_capped(records.clone(), None, full.len() - 1),
+            previous_encoding(&records[..1], Some(cursors[0]))
+        );
+    }
+
+    #[test]
+    fn oversized_first_record_is_sent_alone() {
+        let records = vec![with_body(1, 5000, 'a'), with_body(2, 10, 'b')];
+        let cursors = cursors_of(&records);
+        let body = encode_capped(records, None, 1000);
+        assert!(body.len() > 1000);
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["logs"].as_array().unwrap().len(), 1);
+        assert_eq!(json["next_cursor"], cursor_text(cursors[0]));
+    }
+
+    #[test]
+    fn escaped_bodies_are_measured_encoded() {
+        let records: Vec<_> = (1..=2).map(|t| with_body(t, 1000, '\u{1}')).collect();
+        let cursors = cursors_of(&records);
+        let cap = 8000;
+        let body = encode_capped(records, None, cap);
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["logs"].as_array().unwrap().len(), 1);
+        assert_eq!(json["next_cursor"], cursor_text(cursors[0]));
+        assert!(body.len() <= cap);
     }
 
     #[test]
