@@ -139,14 +139,21 @@ impl Config {
             if !names.insert(c.name.as_str()) {
                 return Err(refuse(at("name"), format!("{:?} is duplicated", c.name)));
             }
-            let host = c
-                .server
-                .strip_prefix("https://")
-                .or_else(|| c.server.strip_prefix("http://"));
-            if host.is_none_or(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#'])) {
+            let server_ok = c.server.parse::<http::Uri>().is_ok_and(|u| {
+                matches!(u.scheme_str(), Some("http" | "https"))
+                    && u.host().is_some_and(|h| !h.is_empty())
+                    && u.authority().is_some_and(|a| {
+                        // Uri accepts a non-numeric port, so check it here.
+                        match a.as_str().rsplit_once(':') {
+                            Some((_, port)) if !port.contains(']') => port.parse::<u16>().is_ok(),
+                            _ => true,
+                        }
+                    })
+            });
+            if !server_ok {
                 return Err(refuse(
                     at("server"),
-                    "must be an http:// or https:// URL with a host",
+                    "must be an http:// or https:// URL with a host and a valid port",
                 ));
             }
             if c.topic.is_empty() {
@@ -329,7 +336,7 @@ threshold = 1.5
     #[test]
     fn refuses_invalid_settings() {
         type Case = (&'static str, fn(&mut Config), &'static str);
-        let cases: [Case; 18] = [
+        let cases: [Case; 23] = [
             (
                 "monitor name",
                 |c| c.monitors[0].name.clear(),
@@ -407,6 +414,31 @@ threshold = 1.5
                 "connectors[0].server",
             ),
             (
+                "server with port and no scheme",
+                |c| c.connectors[0].server = "example.com:8080".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with non-http scheme",
+                |c| c.connectors[0].server = "ftp://x.com".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with non-numeric port",
+                |c| c.connectors[0].server = "https://example.com:bad-port".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with port out of range",
+                |c| c.connectors[0].server = "https://example.com:99999".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with userinfo only",
+                |c| c.connectors[0].server = "https://user@".into(),
+                "connectors[0].server",
+            ),
+            (
                 "step overflow",
                 |c| c.monitors[0].query.step_secs = u64::MAX,
                 "monitors[0].query.step_secs",
@@ -436,6 +468,19 @@ threshold = 1.5
                 message.starts_with(&format!("alerting.{setting} ")),
                 "{label}: {message}"
             );
+        }
+    }
+
+    #[test]
+    fn accepts_http_and_https_servers() {
+        for server in [
+            "https://ntfy.sh",
+            "http://localhost:8080",
+            "https://ntfy.sh/base",
+        ] {
+            let mut config = full();
+            config.connectors[0].server = server.into();
+            assert!(config.validate(env_ok).is_ok(), "{server}");
         }
     }
 
