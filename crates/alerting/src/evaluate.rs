@@ -50,6 +50,8 @@ pub enum Error {
     Query(#[from] QueryError),
     #[error("alert store failed: {0}")]
     Store(String),
+    #[error("notification failed: {0}")]
+    Send(String),
 }
 
 pub trait AlertStore: Send + Sync {
