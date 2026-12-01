@@ -1,4 +1,5 @@
 use std::fmt::{Display, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, HOST};
@@ -7,8 +8,12 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use tinyobserve_alerting::{Connector, Error, Notification, Notifier};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -16,13 +21,18 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub struct NtfyNotifier {
     env: fn(&str) -> Option<String>,
     timeout: Duration,
+    tls: TlsConnector,
 }
 
 impl NtfyNotifier {
     pub fn new(env: fn(&str) -> Option<String>) -> Self {
+        let roots = RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
         Self {
             env,
             timeout: TIMEOUT,
+            tls: tls_connector(roots),
         }
     }
 
@@ -32,14 +42,15 @@ impl NtfyNotifier {
         self
     }
 
+    #[cfg(test)]
+    fn with_roots(mut self, roots: RootCertStore) -> Self {
+        self.tls = tls_connector(roots);
+        self
+    }
+
     async fn exchange(&self, connector: &Connector, n: &Notification) -> Result<(), String> {
         let server: Uri = connector.server.parse().map_err(fail)?;
-        if server.scheme_str() == Some("https") {
-            return Err("https is not supported yet, point the Connector at a plain http endpoint or a local TLS proxy"
-                .into());
-        }
         let authority = server.authority().ok_or("server has no host")?;
-        let port = authority.port_u16().unwrap_or(80);
         let path = format!(
             "{}/{}",
             server.path().trim_end_matches('/'),
@@ -71,22 +82,55 @@ impl NtfyNotifier {
             request.headers_mut().insert(AUTHORIZATION, value);
         }
 
-        let stream = TcpStream::connect((authority.host(), port))
+        let stream = TcpStream::connect((authority.host(), port(&server)))
             .await
             .map_err(fail)?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(fail)?;
-        let _driver = AbortOnDrop(tokio::spawn(async move {
-            let _ = connection.await;
-        }));
-        let response = sender.send_request(request).await.map_err(fail)?;
-        if response.status().is_success() {
-            Ok(())
+        if server.scheme_str() == Some("https") {
+            let name = ServerName::try_from(authority.host().to_owned()).map_err(fail)?;
+            let stream = self.tls.connect(name, stream).await.map_err(fail)?;
+            post(stream, request).await
         } else {
-            Err(format!("server answered {}", response.status()))
+            post(stream, request).await
         }
     }
+}
+
+async fn post(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    request: Request<Full<Bytes>>,
+) -> Result<(), String> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(fail)?;
+    let _driver = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let response = sender.send_request(request).await.map_err(fail)?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("server answered {}", response.status()))
+    }
+}
+
+fn tls_connector(roots: RootCertStore) -> TlsConnector {
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(config))
+}
+
+fn port(server: &Uri) -> u16 {
+    server
+        .port_u16()
+        .unwrap_or(if server.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        })
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -129,7 +173,11 @@ mod tests {
     use std::net::TcpListener;
     use std::thread::JoinHandle;
 
+    use rcgen::{CertifiedKey, KeyPair};
     use tinyobserve_alerting::State;
+    use tokio_rustls::rustls::crypto::ring;
+    use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+    use tokio_rustls::rustls::{ServerConfig, ServerConnection, StreamOwned};
 
     use super::*;
 
@@ -147,41 +195,74 @@ mod tests {
 
     /// Answers one request with `status` (or never, when `None`) and returns the request text.
     fn serve(status: Option<u16>) -> (String, JoinHandle<String>) {
+        serve_with(status, None)
+    }
+
+    fn serve_tls(
+        status: Option<u16>,
+        cert: &CertifiedKey<KeyPair>,
+    ) -> (String, JoinHandle<String>) {
+        let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap();
+        serve_with(status, Some(Arc::new(config)))
+    }
+
+    fn serve_with(
+        status: Option<u16>,
+        tls: Option<Arc<ServerConfig>>,
+    ) -> (String, JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let thread = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut seen = Vec::new();
-            let mut buf = [0u8; 1024];
-            loop {
-                let n = stream.read(&mut buf).unwrap();
-                seen.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&seen).to_lowercase();
-                if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                    let len = head
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length: "))
-                        .map_or(0, |v| v.trim().parse::<usize>().unwrap());
-                    if body.len() >= len {
-                        break;
-                    }
+            let (tcp, _) = listener.accept().unwrap();
+            match tls {
+                Some(config) => {
+                    let conn = ServerConnection::new(config).unwrap();
+                    answer(StreamOwned::new(conn, tcp), status)
                 }
-                if n == 0 {
+                None => answer(tcp, status),
+            }
+        });
+        (addr, thread)
+    }
+
+    fn answer(mut stream: impl Read + Write, status: Option<u16>) -> String {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = stream.read(&mut buf) {
+            seen.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&seen).to_lowercase();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                if body.len() >= len {
                     break;
                 }
             }
+            if n == 0 {
+                break;
+            }
+        }
+        if !seen.is_empty() {
             match status {
                 Some(code) => {
                     let reply = format!(
                         "HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                     );
                     stream.write_all(reply.as_bytes()).unwrap();
+                    stream.flush().unwrap();
                 }
                 None => while stream.read(&mut buf).is_ok_and(|n| n > 0) {},
             }
-            String::from_utf8_lossy(&seen).to_lowercase()
-        });
-        (addr, thread)
+        }
+        String::from_utf8_lossy(&seen).to_lowercase()
     }
 
     fn connector(server: &str, topic: &str, token_env: Option<&str>) -> Connector {
@@ -270,10 +351,59 @@ mod tests {
         assert!(error.to_string().contains("timed out"));
     }
 
+    fn trusting(cert: &CertifiedKey<KeyPair>) -> NtfyNotifier {
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        NtfyNotifier::new(env)
+            .with_roots(roots)
+            .with_timeout(Duration::from_secs(5))
+    }
+
+    fn self_signed(name: &str) -> CertifiedKey<KeyPair> {
+        rcgen::generate_simple_self_signed(vec![name.into()]).unwrap()
+    }
+
     #[test]
-    fn https_is_refused_for_now() {
-        let c = connector("https://ntfy.example", "alerts", None);
-        let error = send(&c, State::Firing).unwrap_err();
-        assert!(error.to_string().contains("https is not supported yet"));
+    fn https_delivers_over_tls_with_a_verified_certificate() {
+        let cert = self_signed("127.0.0.1");
+        let (addr, thread) = serve_tls(Some(200), &cert);
+        let c = connector(&format!("https://{addr}"), "alerts", Some("NTFY_TOKEN"));
+        block_on(trusting(&cert).send(&c, &notification(State::Firing))).unwrap();
+        let request = thread.join().unwrap();
+        assert!(request.starts_with("post /alerts http/1.1"));
+        assert!(request.contains("priority: high"));
+        assert!(request.contains("title: hot firing: host=a"));
+        assert!(request.contains("tags: rotating_light"));
+        assert!(request.contains("authorization: bearer secret"));
+        assert!(request.contains(&format!("host: {addr}")));
+    }
+
+    #[test]
+    fn an_untrusted_certificate_fails_and_names_the_error() {
+        let cert = self_signed("127.0.0.1");
+        let (addr, thread) = serve_tls(Some(200), &cert);
+        let c = connector(&format!("https://{addr}"), "alerts", None);
+        let notifier = NtfyNotifier::new(env).with_timeout(Duration::from_secs(5));
+        let error = block_on(notifier.send(&c, &notification(State::Firing))).unwrap_err();
+        assert!(matches!(&error, Error::Send(t) if t.contains("UnknownIssuer")));
+        assert!(!error.to_string().contains("timed out"));
+        assert!(thread.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_certificate_for_another_name_fails() {
+        let cert = self_signed("localhost");
+        let (addr, thread) = serve_tls(Some(200), &cert);
+        let c = connector(&format!("https://{addr}"), "alerts", None);
+        let error = block_on(trusting(&cert).send(&c, &notification(State::Firing))).unwrap_err();
+        thread.join().unwrap();
+        assert!(matches!(&error, Error::Send(t) if t.contains("not valid for name")));
+    }
+
+    #[test]
+    fn https_defaults_to_port_443() {
+        assert_eq!(port(&"https://ntfy.sh".parse().unwrap()), 443);
+        assert_eq!(port(&"http://ntfy.lan".parse().unwrap()), 80);
+        assert_eq!(port(&"https://h:8443".parse().unwrap()), 8443);
     }
 }
