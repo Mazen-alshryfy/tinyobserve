@@ -40,6 +40,8 @@ pub struct Change {
     pub from: Option<State>,
     pub to: State,
     pub at_unix_nano: u64,
+    pub connectors: Vec<String>,
+    pub labels: String,
 }
 
 #[derive(Debug, thiserror::Error)]

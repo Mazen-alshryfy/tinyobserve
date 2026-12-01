@@ -162,6 +162,8 @@ mod tests {
             from,
             to,
             at_unix_nano: at,
+            connectors: Vec::new(),
+            labels: String::new(),
         }
     }
 
