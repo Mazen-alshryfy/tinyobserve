@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::days::{day, day_index, day_name};
 use tinyobserve_telemetry::{
     self as telemetry, Aggregator, AnyValue, Cursor, KeyValue, LogRecord, MetricKind, MetricLimits,
     MetricQuery, MetricResult, Number, Page, Point, PointValue, Query, QueryError, Signal, Span,
@@ -75,6 +76,7 @@ pub const DEFAULT_BUDGET: Budget = Budget {
 };
 
 // Stored blobs use the OTLP wire layout, so the tags here must never change.
+mod days;
 mod wire;
 
 // Rows are only appended and files never vacuumed, so rowids stay stable
@@ -2102,60 +2104,6 @@ fn read_record(row: &rusqlite::Row<'_>) -> Result<LogRecord, Error> {
         span_id: row.get(10)?,
         flags: u32::try_from(row.get::<_, i64>(11)?)?,
     })
-}
-
-fn day(time_unix_nano: u64) -> String {
-    day_name(time_unix_nano / NANOS_PER_DAY)
-}
-
-fn day_name(days_since_epoch: u64) -> String {
-    let (year, month, day) = civil_from_days(days_since_epoch.cast_signed());
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// Day number of a `YYYY-MM-DD` file stem, `None` for anything `day_name` would not write.
-fn day_index(stem: &str) -> Option<u64> {
-    let bytes = stem.as_bytes();
-    let shaped = bytes.len() == 10
-        && bytes.iter().enumerate().all(|(i, byte)| match i {
-            4 | 7 => *byte == b'-',
-            _ => byte.is_ascii_digit(),
-        });
-    if !shaped {
-        return None;
-    }
-    let part = |range: Range<usize>| stem[range].parse::<i64>().ok();
-    let days = days_from_civil(part(0..4)?, part(5..7)?, part(8..10)?);
-    let index = u64::try_from(days).ok()?;
-    (day_name(index) == stem).then_some(index)
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let year_of_era = year.rem_euclid(400);
-    let shifted_month = (month + 9) % 12;
-    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
 }
 
 #[cfg(test)]
