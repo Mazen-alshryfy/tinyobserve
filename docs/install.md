@@ -473,7 +473,7 @@ Then run `sudo systemctl restart tinyobserve`.
 
 ### Monitors and Connectors
 
-The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve loads and validates them, but it does not evaluate Monitors yet (that comes with story #89) and it sends no notification yet. A config without `[alerting]` is valid.
+The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts, but it sends no notification yet. A config without `[alerting]` is valid.
 
 ```toml
 [[alerting.connectors]]
@@ -512,7 +512,7 @@ A Monitor has these keys:
 - `name`: unique name.
 - `interval_secs`: how often to evaluate, at least 1.
 - `for`: how many consecutive evaluations must match before it fires. At least 1, 1 by default.
-- `no_data`: `true` by default. Meant for windows with no data. It has no effect yet, because Monitors are not evaluated.
+- `no_data`: `true` by default. Meant for windows with no data. It has no effect yet.
 - `connectors`: names of Connectors to notify. The list may be empty, and it is empty by default.
 - `condition`: a `comparison` (`>`, `>=`, `<` or `<=`) and a finite number `threshold`.
 - `query.metric`: the metric name.
@@ -522,6 +522,19 @@ A Monitor has these keys:
 - `query.attributes`: optional table of attributes that a point must have. Values are strings, booleans or numbers.
 
 An invalid `[alerting]` section stops startup. The message starts with `alerting.` and names the setting, for example `alerting.monitors[0].connectors[0] "phone" is not a configured connector`.
+
+#### How Monitors are evaluated
+
+A Monitor is evaluated every `interval_secs`. Each evaluation reads one Step: the last complete Step, aligned to the Unix epoch, so a 60 second Step ends on a minute boundary. The Monitor produces one Alert per group of `query.by` labels, and a Monitor without `query.by` has one Alert. An Alert is `ok` or `firing`.
+
+- A group whose value matches the condition counts one evaluation. `for` counts distinct Steps, so several evaluations inside the same Step count once.
+- An Alert goes from `ok` to `firing` after `for` matching Steps in a row. It goes back to `ok` at the first Step that does not match. A group with no data in the Step keeps its state.
+- Alert states are stored in `alerting.sqlite` in `storage.data_dir`. Retention and the disk cap never delete this file, so include it in your backups. The count of matching Steps is kept in memory only, so after a restart a firing Alert stays firing, and an Alert that was about to fire can fire up to `for` minus 1 Steps later.
+- Removing or renaming a Monitor deletes its Alerts without notice. Changing its `query` does the same. Changing only the `condition`, `for`, `interval_secs` or `connectors` keeps the Alerts and restarts the count. A change of `query` made together with a restart is not detected, and the old Alerts stay.
+- A failed query or store write leaves the Alert unchanged and is retried at the next interval.
+- Evaluations queue behind searches, and a metric query that runs longer than 10 seconds is stopped.
+
+Each state change is logged. The line is `alert {monitor} {group} {from} -> {to}`, for example `alert hot {"host":{"s":"a"}} ok -> firing`. The group is an encoded form of the label values and is stable but not meant for display. A failed evaluation logs `monitor {name} evaluation failed: {error}`.
 
 #### Set a Connector token
 
