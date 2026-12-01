@@ -722,8 +722,11 @@ sed -i \
   -e "s/replace-with-api-token/$API_TOKEN/" \
   config.toml
 chmod 0644 config.toml
+echo "TINYOBSERVE_IMAGE=ghcr.io/jdrouet/tinyobserve:${VERSION#v}" > .env
 docker compose up -d
 ```
+
+The `.env` file pins the image to the release whose files you downloaded.
 
 tinyobserve refuses to start while a token still has its example value or when the two tokens are equal. The container user (uid 10001) must read `config.toml`, so the file is mode 0644 and the 0700 directory keeps other host users out. To keep mode 0600 instead, run `sudo chown 10001:10001 config.toml`.
 
@@ -743,7 +746,10 @@ After you edit `config.toml`, run `docker compose restart`. The single-file moun
 
 ### Upgrade
 
+Set `VERSION` to the new release. Download `compose.yaml` again as above. Download `config.container.toml` to a new name, not over `config.toml`, because that file holds your tokens. Compare the two and copy over any change. Then update the image and restart:
+
 ```sh
+echo "TINYOBSERVE_IMAGE=ghcr.io/jdrouet/tinyobserve:${VERSION#v}" > .env
 docker compose pull && docker compose up -d
 ```
 
