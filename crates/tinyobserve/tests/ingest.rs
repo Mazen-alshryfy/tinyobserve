@@ -1677,3 +1677,25 @@ fn expired_day_files_are_deleted_by_the_periodic_retention() {
     assert!(logs.join(today).exists());
     server.expect_ok();
 }
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn ingest_resumes_when_disk_space_is_freed() {
+    const TEST: &str = "disk_space_freed";
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
+    let _ = fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let fake = data.join(tinyobserve_telemetry_sqlite::FAKE_DISK_USAGE);
+    fs::write(&fake, "99 1").unwrap();
+    let server = Server::launch_with_env(TEST, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
+
+    let id = unique_id();
+    assert_disk_full(&server.post_valid(&timonier_batch(&[&id])));
+
+    let staged = data.join("staged");
+    fs::write(&staged, "1 99").unwrap();
+    fs::rename(&staged, &fake).unwrap();
+    eventually(|| (server.post_valid(&timonier_batch(&[&id])).status == 200).then_some(()));
+    assert_eq!(correlation_ids(&server.stored()), [id]);
+}
