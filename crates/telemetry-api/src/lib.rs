@@ -234,7 +234,11 @@ fn encode_page(page: Page, max_bytes: usize) -> Vec<u8> {
         cursors,
         mut next,
     } = page;
-    debug_assert_eq!(records.len(), cursors.len());
+    assert_eq!(
+        records.len(),
+        cursors.len(),
+        "a store must give one cursor per record"
+    );
     let mut out = HEAD.to_vec();
     for (i, (record, cursor)) in records.iter().zip(&cursors).enumerate() {
         let mark = out.len();
@@ -567,6 +571,21 @@ mod tests {
         assert_eq!(
             encode_capped(records.clone(), None, full.len() - 1),
             previous_encoding(&records[..1], Some(cursors[0]))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "one cursor per record")]
+    fn mismatched_cursors_are_refused() {
+        let records = vec![record(), record()];
+        let cursors = cursors_of(&records[..1]);
+        encode_page(
+            Page {
+                records,
+                cursors,
+                next: None,
+            },
+            usize::MAX,
         );
     }
 
