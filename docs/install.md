@@ -618,7 +618,7 @@ Run:
 sudo systemctl reload tinyobserve
 ```
 
-This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors and Connectors stay in place.
+This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section. The whole file is checked, so an error in any section fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors and Connectors stay in place.
 
 Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
 
