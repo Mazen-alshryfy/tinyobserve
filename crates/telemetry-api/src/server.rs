@@ -49,6 +49,25 @@ pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
     run(listener, config, search, assets, alerts).await
 }
 
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+// Running out of file descriptors fails every accept, so wait instead of spinning.
+async fn accept_with_backoff<T, F, Fut>(mut accept: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(accepted) => return accepted,
+            Err(err) => {
+                eprintln!("accept failed: {err}");
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+            }
+        }
+    }
+}
+
 pub async fn run<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
     listener: TcpListener,
     config: Config,
@@ -65,13 +84,7 @@ pub async fn run<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
     });
     let alerts = Arc::new(alerts);
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(err) => {
-                eprintln!("accept failed: {err}");
-                continue;
-            }
-        };
+        let (stream, _) = accept_with_backoff(|| listener.accept()).await;
         let state = Arc::clone(&state);
         let alerts = Arc::clone(&alerts);
         tokio::spawn(async move {
@@ -424,4 +437,41 @@ fn unauthorized() -> Reply {
         .headers_mut()
         .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_backs_off_then_recovers() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let accepted = listener.accept().await.unwrap();
+            let mut pending = Some(accepted);
+            let mut calls = 0;
+            let start = std::time::Instant::now();
+            let (stream, _) = accept_with_backoff(|| {
+                calls += 1;
+                let result = if calls <= 2 {
+                    Err(std::io::Error::other("too many open files"))
+                } else {
+                    Ok(pending.take().unwrap())
+                };
+                std::future::ready(result)
+            })
+            .await;
+            assert_eq!(stream.peer_addr().unwrap(), client.local_addr().unwrap());
+            assert_eq!(calls, 3);
+            assert!(start.elapsed() >= 2 * ACCEPT_BACKOFF);
+        });
+    }
 }
