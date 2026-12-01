@@ -2035,9 +2035,8 @@ impl Work {
     }
 }
 
-/// Exact summary of a trace over every day file. `None` when it has no span or the read
-/// was cancelled. A trace is incomplete without a root, or when a span names a parent that
-/// no day file holds.
+/// Exact summary of a trace over every day file, `None` if it has no span or the read was
+/// cancelled. Incomplete without a root, or when a span's parent is in no day file.
 fn summarize(
     conns: &[Connection],
     trace_id: &[u8],
