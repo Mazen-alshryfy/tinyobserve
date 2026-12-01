@@ -1657,6 +1657,34 @@ fn panicking_writer_stops_the_process() {
 
 #[cfg(feature = "fault-injection")]
 #[test]
+fn panicking_retention_task_stops_the_process() {
+    let mut server = Server::launch_with_env(
+        "panicking_retention_task",
+        LONG_TIMEOUT_SECS,
+        TEST_DISK_CAP_PERCENT,
+        &[FAST_TICKS, ("TINYOBSERVE_FAULT_PANIC_TASK", "retention")],
+    );
+
+    assert_eq!(wait_for_exit(&mut server), 1);
+    assert!(exit_log(&mut server).contains("error: retention task stopped"));
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn panicking_disk_cap_task_stops_the_process() {
+    let mut server = Server::launch_with_env(
+        "panicking_disk_cap_task",
+        LONG_TIMEOUT_SECS,
+        TEST_DISK_CAP_PERCENT,
+        &[FAST_TICKS, ("TINYOBSERVE_FAULT_PANIC_TASK", "disk-cap")],
+    );
+
+    assert_eq!(wait_for_exit(&mut server), 1);
+    assert!(exit_log(&mut server).contains("error: disk cap task stopped"));
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
 fn expired_day_files_are_deleted_by_the_periodic_retention() {
     const TEST: &str = "periodic_retention";
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);

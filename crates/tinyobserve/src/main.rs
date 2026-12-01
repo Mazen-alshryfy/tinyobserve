@@ -33,6 +33,16 @@ fn interval(default: Duration) -> Duration {
     default
 }
 
+// Test-only: panic the named task after its first tick.
+#[cfg(all(feature = "fault-injection", debug_assertions))]
+fn fault_panic(task: &str) {
+    let armed = std::env::var("TINYOBSERVE_FAULT_PANIC_TASK").is_ok_and(|name| name == task);
+    assert!(!armed, "injected {task} task panic");
+}
+
+#[cfg(not(all(feature = "fault-injection", debug_assertions)))]
+fn fault_panic(_task: &str) {}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let [_, flag, path] = args.as_slice() else {
@@ -88,11 +98,12 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     let cap_percent = config.telemetry.disk_cap_percent;
     let retention = Retention::new(store.clone(), config.telemetry);
     runtime.block_on(apply_retention(&retention));
-    runtime.spawn(async move {
+    let mut retention_task = runtime.spawn(async move {
         let period = interval(RETENTION_INTERVAL);
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             ticks.tick().await;
+            fault_panic("retention");
             apply_retention(&retention).await;
         }
     });
@@ -100,11 +111,12 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     let gate = cap.gate();
     let mut was_full = false;
     runtime.block_on(enforce_cap(&cap, &mut was_full));
-    runtime.spawn(async move {
+    let mut disk_cap_task = runtime.spawn(async move {
         let period = interval(DISK_CAP_INTERVAL);
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             ticks.tick().await;
+            fault_panic("disk-cap");
             enforce_cap(&cap, &mut was_full).await;
         }
     });
@@ -198,6 +210,8 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             result = servers => result,
             () = watched.writer_stopped() => Err(anyhow::anyhow!("storage writer stopped")),
             () = watched.reader_stopped() => Err(anyhow::anyhow!("storage reader stopped")),
+            _ = &mut retention_task => Err(anyhow::anyhow!("retention task stopped")),
+            _ = &mut disk_cap_task => Err(anyhow::anyhow!("disk cap task stopped")),
         }
     })?;
     Ok(())
