@@ -62,6 +62,10 @@ _Avoid_: template variable, parameter
 
 ### Metrics
 
+**Self-metric**:
+A metric that tinyobserve records about itself, under the service `tinyobserve`. It is written straight to the metrics store and never goes through ingest, so it is never set aside or refused itself.
+_Avoid_: internal metric, meta-metric, own telemetry
+
 **Series**:
 One metric name together with one exact set of resource and data-point attributes. Every metric point belongs to exactly one Series.
 _Avoid_: time series, stream, metric (when the labelled instance is meant)
