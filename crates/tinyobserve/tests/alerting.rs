@@ -560,3 +560,42 @@ fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
         "judged before a full Step"
     );
 }
+
+fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(found) = attempt() {
+            return found;
+        }
+        assert!(Instant::now() < end, "condition never became true");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn count(db: &Path, sql: &str) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn a_query_changed_on_sighup_forgets_the_firing_alert() {
+    let server = start_firing("alerting_query_change");
+    let reader = [("authorization", "Bearer reader")];
+    let (_, body) = server.alerts(&reader);
+    assert_eq!(body["monitors"][0]["alerts"][0]["state"], "firing");
+
+    let line = server.reload(|c| c.replace("metric = \"temp\"", "metric = \"temp2\""));
+    assert_eq!(line, "config reloaded (monitors: 1, connectors: 1)");
+
+    eventually(|| {
+        let (status, body) = server.alerts(&reader);
+        (status == 200 && body["monitors"][0]["alerts"] == serde_json::json!([])).then_some(())
+    });
+    let db = server.dir.join("data").join("alerting.sqlite");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM alerts WHERE monitor = 'hot'"),
+        0
+    );
+}
