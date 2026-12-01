@@ -33,10 +33,12 @@ impl Default for DiskGate {
 
 impl DiskGate {
     #[cfg(test)]
+    #[must_use]
     pub fn open() -> Self {
         Self(Arc::new(AtomicBool::new(false)))
     }
 
+    #[must_use]
     pub fn is_full(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }

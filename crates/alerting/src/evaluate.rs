@@ -14,19 +14,21 @@ pub enum State {
 }
 
 impl State {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            State::Ok => "ok",
-            State::Firing => "firing",
-            State::NoData => "no_data",
+            Self::Ok => "ok",
+            Self::Firing => "firing",
+            Self::NoData => "no_data",
         }
     }
 
-    pub fn parse(text: &str) -> Option<State> {
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
         match text {
-            "ok" => Some(State::Ok),
-            "firing" => Some(State::Firing),
-            "no_data" => Some(State::NoData),
+            "ok" => Some(Self::Ok),
+            "firing" => Some(Self::Firing),
+            "no_data" => Some(Self::NoData),
             _ => None,
         }
     }
@@ -44,22 +46,24 @@ pub struct Alert {
 }
 
 // Epoch nanoseconds exceed JS safe integers, so the API sends them as decimal strings.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde serialize_with passes a reference
 fn decimal<S: serde::Serializer>(nanos: &u64, out: S) -> Result<S::Ok, S::Error> {
     out.collect_str(nanos)
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct MonitorAlerts {
     pub name: String,
     pub alerts: Vec<Alert>,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Overview {
     pub monitors: Vec<MonitorAlerts>,
 }
 
 /// Monitors in config order, their Alerts sorted by group; Alerts of removed Monitors are dropped.
+#[must_use]
 pub fn overview(config: &Config, alerts: Vec<Alert>) -> Overview {
     let monitors = config
         .monitors
@@ -110,7 +114,7 @@ pub trait AlertStore: Send + Sync {
     /// Drops the Alerts of a Monitor and keeps its changes.
     fn forget(&self, monitor: String) -> impl Future<Output = Result<(), Error>> + Send;
 
-    /// Drops the named Alerts only while they are still no_data, keeps their changes.
+    /// Drops the named Alerts only while they are still `no_data`, keeps their changes.
     fn forget_alerts(
         &self,
         monitor: String,

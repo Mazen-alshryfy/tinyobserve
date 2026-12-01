@@ -14,10 +14,10 @@ use tinyobserve_telemetry_sqlite::SqliteLogStore;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
+const RETENTION_INTERVAL: Duration = Duration::from_hours(1);
 const DISK_CAP_INTERVAL: Duration = Duration::from_secs(10);
 const EVALUATION_INTERVAL: Duration = Duration::from_secs(1);
-const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
+const PRUNE_INTERVAL: Duration = Duration::from_hours(1);
 
 // Test-only tick override.
 #[cfg(all(feature = "fault-injection", debug_assertions))]

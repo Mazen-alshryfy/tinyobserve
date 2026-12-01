@@ -43,7 +43,7 @@ impl Config {
                 anyhow::bail!("`{old}` moved: set `{new}` in the [{section}] section");
             }
         }
-        let config: Config = toml::from_str(text)?;
+        let config: Self = toml::from_str(text)?;
         config.ingest.validate()?;
         config.telemetry.validate()?;
         config.alerting.validate(env)?;

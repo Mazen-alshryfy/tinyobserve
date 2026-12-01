@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -38,23 +39,23 @@ struct Server {
 }
 
 impl Server {
-    fn start(test: &str) -> Server {
-        Server::start_with_timeout(test, LONG_TIMEOUT_SECS)
+    fn start(test: &str) -> Self {
+        Self::start_with_timeout(test, LONG_TIMEOUT_SECS)
     }
 
-    fn start_with_timeout(test: &str, read_timeout_secs: u64) -> Server {
+    fn start_with_timeout(test: &str, read_timeout_secs: u64) -> Self {
         let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
-        Server::launch(test, read_timeout_secs, TEST_DISK_CAP_PERCENT)
+        Self::launch(test, read_timeout_secs, TEST_DISK_CAP_PERCENT)
     }
 
-    fn restart(self, test: &str) -> Server {
+    fn restart(self, test: &str) -> Self {
         self.restart_with_cap(test, TEST_DISK_CAP_PERCENT)
     }
 
-    fn restart_with_cap(mut self, test: &str, disk_cap_percent: u8) -> Server {
+    fn restart_with_cap(mut self, test: &str, disk_cap_percent: u8) -> Self {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        Server::launch(test, LONG_TIMEOUT_SECS, disk_cap_percent)
+        Self::launch(test, LONG_TIMEOUT_SECS, disk_cap_percent)
     }
 
     fn day_files(&self, signal: &str) -> Vec<String> {
@@ -67,8 +68,8 @@ impl Server {
         names
     }
 
-    fn launch(test: &str, read_timeout_secs: u64, disk_cap_percent: u8) -> Server {
-        Server::launch_with_env(test, read_timeout_secs, disk_cap_percent, &[])
+    fn launch(test: &str, read_timeout_secs: u64, disk_cap_percent: u8) -> Self {
+        Self::launch_with_env(test, read_timeout_secs, disk_cap_percent, &[])
     }
 
     fn launch_with_env(
@@ -76,7 +77,7 @@ impl Server {
         read_timeout_secs: u64,
         disk_cap_percent: u8,
         env: &[(&str, &str)],
-    ) -> Server {
+    ) -> Self {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
         fs::create_dir_all(&dir).unwrap();
         let data_dir = dir.join("data");
@@ -112,7 +113,7 @@ impl Server {
             let _ = stderr.read_to_string(&mut rest);
             rest
         });
-        Server {
+        Self {
             child,
             addr,
             data_dir,
@@ -208,7 +209,7 @@ fn post_raw(server: &Server, body: &[u8]) -> Vec<u8> {
             )
             .as_bytes(),
         )
-        .and_then(|_| stream.write_all(body));
+        .and_then(|()| stream.write_all(body));
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
     raw
@@ -257,7 +258,7 @@ fn head(method: &str, path: &str, headers: &[(&str, &str)]) -> String {
     let mut head =
         format!("{method} {path} HTTP/1.1\r\nhost: tinyobserve\r\nconnection: close\r\n");
     for (name, value) in headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        write!(head, "{name}: {value}\r\n").unwrap();
     }
     head.push_str("\r\n");
     head
@@ -276,7 +277,7 @@ fn exchange(
         .unwrap();
     let _ = stream
         .write_all(head(method, path, headers).as_bytes())
-        .and_then(|_| stream.write_all(body));
+        .and_then(|()| stream.write_all(body));
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
     parse(&raw)

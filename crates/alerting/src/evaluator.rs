@@ -260,7 +260,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
 }
 
 impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
-    /// Moves the groups without a value to no_data, and drops the grouped ones kept there too long.
+    /// Moves the groups without a value to `no_data`, and drops the grouped ones kept there too long.
     fn judge_no_data(
         &self,
         monitor: &Monitor,
@@ -389,6 +389,7 @@ fn labels_of(key: &str) -> Vec<(String, Option<AnyValue>)> {
         .unwrap_or_default()
 }
 
+#[allow(clippy::option_option)] // None: untaggable, Some(None): JSON null
 fn untag(value: &Value) -> Option<Option<AnyValue>> {
     if value.is_null() {
         return Some(None);

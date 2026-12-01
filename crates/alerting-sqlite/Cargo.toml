@@ -5,8 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 rusqlite = { workspace = true }
 tinyobserve-alerting = { workspace = true }
+tinyobserve-telemetry = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true

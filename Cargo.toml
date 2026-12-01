@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/jdrouet/tinyobserve"
+publish = false
 
 [workspace.dependencies]
 anyhow = "1"
@@ -36,6 +37,25 @@ tokio = { version = "1.54", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = { version = "1.2", default-features = false }
 webpki-roots = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+enum_glob_use = "allow"
+format_collect = "allow"
+match_same_arms = "allow"
+missing_errors_doc = "allow"
+needless_pass_by_value = "allow"
+single_match_else = "allow"
+too_many_lines = "allow"
+unnecessary_wraps = "allow"
+unreadable_literal = "allow"
+use_self = "warn"
+derive_partial_eq_without_eq = "warn"
 
 [profile.release]
 lto = true

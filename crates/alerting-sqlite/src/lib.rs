@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, params};
 use tinyobserve_alerting::{Alert, AlertStore, Change, Error, Notification, Outbox, State};
+use tinyobserve_telemetry::{nanos_from_sql, nanos_to_sql};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS alerts (
@@ -92,7 +93,7 @@ impl AlertStore for SqliteAlertStore {
                     monitor,
                     group,
                     state,
-                    since_unix_nano: since as u64,
+                    since_unix_nano: nanos_from_sql(since).map_err(store)?,
                     notification_failed: failed,
                 });
             }
@@ -105,7 +106,7 @@ impl AlertStore for SqliteAlertStore {
         self.run(move |conn| {
             let tx = conn.transaction().map_err(store)?;
             for c in &changes {
-                let at = c.at_unix_nano as i64;
+                let at = nanos_to_sql(c.at_unix_nano).map_err(store)?;
                 let rows = match c.from {
                     None => tx.execute(
                         "INSERT INTO alerts (monitor, group_labels, state, since) \
@@ -194,7 +195,7 @@ impl Outbox for SqliteAlertStore {
                 )
                 .map_err(store)?;
             let rows = statement
-                .query_map([limit as i64], |r| {
+                .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -218,8 +219,8 @@ impl Outbox for SqliteAlertStore {
                     monitor,
                     labels,
                     to,
-                    created_unix_nano: created as u64,
-                    next_unix_nano: next as u64,
+                    created_unix_nano: nanos_from_sql(created).map_err(store)?,
+                    next_unix_nano: nanos_from_sql(next).map_err(store)?,
                 });
             }
             Ok(pending)
@@ -240,7 +241,7 @@ impl Outbox for SqliteAlertStore {
         self.run(move |conn| {
             conn.execute(
                 "UPDATE notifications SET next_at = ?2 WHERE id = ?1",
-                params![id, next_unix_nano as i64],
+                params![id, nanos_to_sql(next_unix_nano).map_err(store)?],
             )
             .map(drop)
             .map_err(store)
@@ -253,7 +254,7 @@ impl Outbox for SqliteAlertStore {
         self.run(move |conn| {
             conn.execute(
                 "UPDATE notifications SET failed = 1, next_at = ?2 WHERE id = ?1",
-                params![id, at_unix_nano as i64],
+                params![id, nanos_to_sql(at_unix_nano).map_err(store)?],
             )
             .map(drop)
             .map_err(store)
@@ -263,7 +264,7 @@ impl Outbox for SqliteAlertStore {
 
     async fn prune(&self, before_unix_nano: u64) -> Result<(), Error> {
         self.run(move |conn| {
-            let before = before_unix_nano as i64;
+            let before = nanos_to_sql(before_unix_nano).map_err(store)?;
             let tx = conn.transaction().map_err(store)?;
             // ponytail: unindexed scan of changes, hourly on a small table; index changes.time if it grows.
             tx.execute("DELETE FROM changes WHERE time < ?1", [before])
@@ -356,6 +357,49 @@ mod tests {
             .execute_batch("DROP TABLE notifications")
             .unwrap();
         assert_sqlite_source(block_on(store.pending(10)).unwrap_err());
+    }
+
+    #[test]
+    fn timestamps_round_trip_at_the_i64_boundary() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        let max = i64::MAX.cast_unsigned();
+        block_on(store.record(vec![change("zero", None, State::Firing, 0)])).unwrap();
+        block_on(store.record(vec![change("max", None, State::Firing, max)])).unwrap();
+        let mut alerts = block_on(store.alerts()).unwrap();
+        alerts.sort_by(|a, b| a.group.cmp(&b.group));
+        assert_eq!(alerts[0].since_unix_nano, max);
+        assert_eq!(alerts[1].since_unix_nano, 0);
+    }
+
+    #[test]
+    fn a_timestamp_above_i64_max_is_a_store_error_and_writes_nothing() {
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
+        let too_big = i64::MAX.cast_unsigned() + 1;
+        let batch = vec![
+            change("a", None, State::Firing, 5),
+            change("b", None, State::Firing, too_big),
+        ];
+        assert!(matches!(
+            block_on(store.record(batch)),
+            Err(Error::Store(_))
+        ));
+        assert!(block_on(store.alerts()).unwrap().is_empty());
+        assert!(changes(&path).is_empty());
+    }
+
+    #[test]
+    fn a_negative_stored_since_is_a_store_error() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        block_on(store.record(vec![change("a", None, State::Firing, 5)])).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("UPDATE alerts SET since = -1")
+            .unwrap();
+        assert!(matches!(block_on(store.alerts()), Err(Error::Store(_))));
     }
 
     #[test]
@@ -460,7 +504,7 @@ mod tests {
     }
 
     fn with_connectors(mut c: Change, names: &[&str]) -> Change {
-        c.connectors = names.iter().map(|n| n.to_string()).collect();
+        c.connectors = names.iter().map(std::string::ToString::to_string).collect();
         c.labels = "host=a".into();
         c
     }

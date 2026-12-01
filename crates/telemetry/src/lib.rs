@@ -11,7 +11,18 @@ pub use tokens::*;
 mod traces;
 pub use traces::*;
 
+use std::num::TryFromIntError;
 use std::sync::Arc;
+
+/// `SQLite` integers are signed, so a nanosecond timestamp above `i64::MAX` is an error.
+pub fn nanos_to_sql(nanos: u64) -> Result<i64, TryFromIntError> {
+    i64::try_from(nanos)
+}
+
+/// The inverse of [`nanos_to_sql`]: a negative stored value is an error.
+pub fn nanos_from_sql(stored: i64) -> Result<u64, TryFromIntError> {
+    u64::try_from(stored)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Signal {
@@ -21,13 +32,14 @@ pub enum Signal {
 }
 
 impl Signal {
-    pub const ALL: [Signal; 3] = [Signal::Logs, Signal::Metrics, Signal::Traces];
+    pub const ALL: [Self; 3] = [Self::Logs, Self::Metrics, Self::Traces];
 
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Signal::Logs => "logs",
-            Signal::Metrics => "metrics",
-            Signal::Traces => "traces",
+            Self::Logs => "logs",
+            Self::Metrics => "metrics",
+            Self::Traces => "traces",
         }
     }
 }
@@ -39,7 +51,7 @@ pub enum AnyValue {
     Bool(bool),
     Int(i64),
     Double(f64),
-    Array(Vec<AnyValue>),
+    Array(Vec<Self>),
     KeyValueList(Vec<KeyValue>),
     Bytes(Vec<u8>),
 }
@@ -328,6 +340,19 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
+
+    #[test]
+    fn nanos_convert_at_the_boundaries() {
+        assert_eq!(nanos_to_sql(0), Ok(0));
+        assert_eq!(nanos_to_sql(i64::MAX.cast_unsigned()), Ok(i64::MAX));
+        assert!(nanos_to_sql(i64::MAX.cast_unsigned() + 1).is_err());
+        assert_eq!(nanos_from_sql(0), Ok(0));
+        assert!(nanos_from_sql(-1).is_err());
+        assert_eq!(
+            nanos_from_sql(nanos_to_sql(i64::MAX.cast_unsigned()).unwrap()),
+            Ok(i64::MAX.cast_unsigned())
+        );
+    }
 
     type Scan = (Query, usize, Option<Cursor>);
     type Scans = Arc<Mutex<Vec<Scan>>>;

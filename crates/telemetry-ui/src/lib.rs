@@ -9,6 +9,7 @@ const TRACES_CSS: &[u8] = include_bytes!("../assets/traces.css");
 const UPLOT: &[u8] = include_bytes!("../assets/uplot.js");
 
 /// Returns the body and content type for an allowed path, `None` otherwise.
+#[must_use]
 pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     match path {
         "/" | "/metrics" | "/traces" => Some((INDEX, "text/html; charset=utf-8")),

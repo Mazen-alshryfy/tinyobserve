@@ -66,12 +66,12 @@ enum Severity {
 impl Severity {
     fn number(&self) -> i32 {
         match self {
-            Severity::Trace => 1,
-            Severity::Debug => 5,
-            Severity::Info => 9,
-            Severity::Warn => 13,
-            Severity::Error => 17,
-            Severity::Fatal => 21,
+            Self::Trace => 1,
+            Self::Debug => 5,
+            Self::Info => 9,
+            Self::Warn => 13,
+            Self::Error => 17,
+            Self::Fatal => 21,
         }
     }
 }
