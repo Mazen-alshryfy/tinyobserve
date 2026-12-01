@@ -1,0 +1,540 @@
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Deserializer};
+use tinyobserve_telemetry::{Aggregation, AnyValue, MetricQuery};
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub monitors: Vec<Monitor>,
+    pub connectors: Vec<Connector>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Monitor {
+    pub name: String,
+    pub query: MonitorQuery,
+    pub condition: Condition,
+    pub interval_secs: u64,
+    #[serde(rename = "for", default = "one")]
+    pub for_evaluations: u32,
+    #[serde(default = "yes")]
+    pub no_data: bool,
+    #[serde(default)]
+    pub connectors: Vec<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorQuery {
+    pub metric: String,
+    #[serde(default, deserialize_with = "attributes")]
+    pub attributes: Vec<(String, AnyValue)>,
+    #[serde(default)]
+    pub by: Vec<String>,
+    pub aggregation: Aggregation,
+    pub step_secs: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Scalar {
+    Bool(bool),
+    Int(i64),
+    Double(f64),
+    String(String),
+}
+
+// A sorted map keeps the attribute order stable.
+fn attributes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, AnyValue)>, D::Error> {
+    let map = BTreeMap::<String, Scalar>::deserialize(d)?;
+    Ok(map
+        .into_iter()
+        .map(|(key, scalar)| {
+            let value = match scalar {
+                Scalar::Bool(v) => AnyValue::Bool(v),
+                Scalar::Int(v) => AnyValue::Int(v),
+                Scalar::Double(v) => AnyValue::Double(v),
+                Scalar::String(v) => AnyValue::String(v),
+            };
+            (key, value)
+        })
+        .collect())
+}
+
+impl MonitorQuery {
+    pub fn to_metric_query(&self, start_unix_nano: u64, end_unix_nano: u64) -> MetricQuery {
+        MetricQuery {
+            name: self.metric.clone(),
+            start_unix_nano,
+            end_unix_nano,
+            step_nanos: self.step_secs.saturating_mul(1_000_000_000),
+            attributes: self.attributes.clone(),
+            by: self.by.clone(),
+            aggregation: self.aggregation,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Comparison {
+    #[serde(rename = ">")]
+    Gt,
+    #[serde(rename = ">=")]
+    Ge,
+    #[serde(rename = "<")]
+    Lt,
+    #[serde(rename = "<=")]
+    Le,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    pub comparison: Comparison,
+    pub threshold: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connector {
+    pub name: String,
+    pub server: String,
+    pub topic: String,
+    #[serde(default)]
+    pub token_env: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("alerting.{setting} {problem}")]
+pub struct ConfigError {
+    setting: String,
+    problem: String,
+}
+
+fn refuse(setting: String, problem: impl Into<String>) -> ConfigError {
+    ConfigError {
+        setting,
+        problem: problem.into(),
+    }
+}
+
+impl Config {
+    pub fn validate(&self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
+        let mut names = HashSet::new();
+        for (i, c) in self.connectors.iter().enumerate() {
+            let at = |field: &str| format!("connectors[{i}].{field}");
+            if c.name.is_empty() {
+                return Err(refuse(at("name"), "must not be empty"));
+            }
+            if !names.insert(c.name.as_str()) {
+                return Err(refuse(at("name"), format!("{:?} is duplicated", c.name)));
+            }
+            let server_ok = c.server.parse::<http::Uri>().is_ok_and(|u| {
+                matches!(u.scheme_str(), Some("http" | "https"))
+                    && u.host().is_some_and(|h| !h.is_empty())
+                    && u.authority().is_some_and(|a| {
+                        !a.as_str().contains('@') &&
+                        // Uri accepts a non-numeric port, so check it here.
+                        match a.as_str().rsplit_once(':') {
+                            Some((_, port)) if !port.contains(']') => port.parse::<u16>().is_ok(),
+                            _ => true,
+                        }
+                    })
+            });
+            if !server_ok {
+                return Err(refuse(
+                    at("server"),
+                    "must be an http:// or https:// URL with a host, a valid port and no credentials",
+                ));
+            }
+            if c.topic.is_empty() {
+                return Err(refuse(at("topic"), "must not be empty"));
+            }
+            if let Some(var) = &c.token_env {
+                if var.is_empty() {
+                    return Err(refuse(at("token_env"), "must not be empty"));
+                }
+                if env(var).is_none_or(|v| v.is_empty()) {
+                    return Err(refuse(
+                        at("token_env"),
+                        format!("names {var:?}, which is unset or empty"),
+                    ));
+                }
+            }
+        }
+        let mut monitors = HashSet::new();
+        for (i, m) in self.monitors.iter().enumerate() {
+            let at = |field: &str| format!("monitors[{i}].{field}");
+            if m.name.is_empty() {
+                return Err(refuse(at("name"), "must not be empty"));
+            }
+            if !monitors.insert(m.name.as_str()) {
+                return Err(refuse(at("name"), format!("{:?} is duplicated", m.name)));
+            }
+            if m.interval_secs == 0 {
+                return Err(refuse(at("interval_secs"), "must be at least 1"));
+            }
+            if m.for_evaluations == 0 {
+                return Err(refuse(at("for"), "must be at least 1"));
+            }
+            if m.query.step_secs == 0 {
+                return Err(refuse(at("query.step_secs"), "must be at least 1"));
+            }
+            if m.query.step_secs.checked_mul(1_000_000_000).is_none() {
+                return Err(refuse(at("query.step_secs"), "is too large"));
+            }
+            if m.query.metric.is_empty() {
+                return Err(refuse(at("query.metric"), "must not be empty"));
+            }
+            let mut labels = HashSet::new();
+            for (j, label) in m.query.by.iter().enumerate() {
+                if !labels.insert(label.as_str()) {
+                    return Err(refuse(
+                        at(&format!("query.by[{j}]")),
+                        format!("{label:?} is repeated"),
+                    ));
+                }
+            }
+            if !m.condition.threshold.is_finite() {
+                return Err(refuse(at("condition.threshold"), "must be finite"));
+            }
+            for (j, name) in m.connectors.iter().enumerate() {
+                if !names.contains(name.as_str()) {
+                    return Err(refuse(
+                        at(&format!("connectors[{j}]")),
+                        format!("{name:?} is not a configured connector"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: &str = r#"
+[[connectors]]
+name = "phone"
+server = "https://ntfy.sh"
+topic = "alerts"
+token_env = "NTFY_TOKEN"
+
+[[monitors]]
+name = "cpu"
+interval_secs = 60
+for = 3
+no_data = false
+connectors = ["phone"]
+
+[monitors.query]
+metric = "system.cpu"
+by = ["host"]
+aggregation = "avg"
+step_secs = 30
+
+[monitors.query.attributes]
+state = "user"
+ok = true
+core = 2
+ratio = 0.5
+
+[monitors.condition]
+comparison = ">="
+threshold = 90
+"#;
+
+    const MINIMAL: &str = r#"
+[[monitors]]
+name = "cpu"
+interval_secs = 60
+
+[monitors.query]
+metric = "system.cpu"
+aggregation = "max"
+step_secs = 10
+
+[monitors.condition]
+comparison = "<"
+threshold = 1.5
+"#;
+
+    fn env_ok(_: &str) -> Option<String> {
+        Some("secret".into())
+    }
+
+    fn full() -> Config {
+        toml::from_str(FULL).unwrap()
+    }
+
+    #[test]
+    fn parses_full_config() {
+        let config = full();
+        let m = &config.monitors[0];
+        assert_eq!(m.for_evaluations, 3);
+        assert!(!m.no_data);
+        assert_eq!(m.connectors, ["phone"]);
+        assert_eq!(m.condition.comparison, Comparison::Ge);
+        assert_eq!(m.condition.threshold, 90.0);
+        assert_eq!(m.query.aggregation, Aggregation::Avg);
+        assert_eq!(
+            config.connectors[0].token_env.as_deref(),
+            Some("NTFY_TOKEN")
+        );
+        config.validate(env_ok).unwrap();
+    }
+
+    #[test]
+    fn applies_defaults() {
+        let config: Config = toml::from_str(MINIMAL).unwrap();
+        let m = &config.monitors[0];
+        assert_eq!(m.for_evaluations, 1);
+        assert!(m.no_data);
+        assert!(m.connectors.is_empty());
+        assert!(m.query.by.is_empty());
+        assert!(m.query.attributes.is_empty());
+        assert_eq!(m.condition.comparison, Comparison::Lt);
+        config.validate(env_ok).unwrap();
+    }
+
+    #[test]
+    fn maps_attribute_scalars() {
+        assert_eq!(
+            full().monitors[0].query.attributes,
+            [
+                ("core".to_string(), AnyValue::Int(2)),
+                ("ok".to_string(), AnyValue::Bool(true)),
+                ("ratio".to_string(), AnyValue::Double(0.5)),
+                ("state".to_string(), AnyValue::String("user".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_array_attribute() {
+        let text = FULL.replace("core = 2", "core = [1, 2]");
+        assert!(toml::from_str::<Config>(&text).is_err());
+    }
+
+    #[test]
+    fn refuses_token_key() {
+        let text = FULL.replace("token_env = \"NTFY_TOKEN\"", "token = \"abc\"");
+        assert!(toml::from_str::<Config>(&text).is_err());
+    }
+
+    #[test]
+    fn refuses_invalid_settings() {
+        type Case = (&'static str, fn(&mut Config), &'static str);
+        let cases: [Case; 25] = [
+            (
+                "monitor name",
+                |c| c.monitors[0].name.clear(),
+                "monitors[0].name",
+            ),
+            (
+                "duplicate monitor",
+                |c| {
+                    let m = c.monitors[0].clone();
+                    c.monitors.push(m);
+                },
+                "monitors[1].name",
+            ),
+            (
+                "interval",
+                |c| c.monitors[0].interval_secs = 0,
+                "monitors[0].interval_secs",
+            ),
+            (
+                "for",
+                |c| c.monitors[0].for_evaluations = 0,
+                "monitors[0].for",
+            ),
+            (
+                "step",
+                |c| c.monitors[0].query.step_secs = 0,
+                "monitors[0].query.step_secs",
+            ),
+            (
+                "metric",
+                |c| c.monitors[0].query.metric.clear(),
+                "monitors[0].query.metric",
+            ),
+            (
+                "by",
+                |c| c.monitors[0].query.by = vec!["a".into(), "a".into()],
+                "monitors[0].query.by[1]",
+            ),
+            (
+                "threshold",
+                |c| c.monitors[0].condition.threshold = f64::NAN,
+                "monitors[0].condition.threshold",
+            ),
+            (
+                "unknown connector",
+                |c| c.monitors[0].connectors.push("nope".into()),
+                "monitors[0].connectors[1]",
+            ),
+            (
+                "connector name",
+                |c| c.connectors[0].name.clear(),
+                "connectors[0].name",
+            ),
+            (
+                "duplicate connector",
+                |c| {
+                    let k = c.connectors[0].clone();
+                    c.connectors.push(k);
+                },
+                "connectors[1].name",
+            ),
+            (
+                "server",
+                |c| c.connectors[0].server = "ntfy.sh".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server without host",
+                |c| c.connectors[0].server = "https://".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with path only",
+                |c| c.connectors[0].server = "http:///x".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with port and no scheme",
+                |c| c.connectors[0].server = "example.com:8080".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with non-http scheme",
+                |c| c.connectors[0].server = "ftp://x.com".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with non-numeric port",
+                |c| c.connectors[0].server = "https://example.com:bad-port".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with port out of range",
+                |c| c.connectors[0].server = "https://example.com:99999".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with user and password",
+                |c| c.connectors[0].server = "https://user:secret@example.com:8080".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with user",
+                |c| c.connectors[0].server = "https://user@example.com".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with userinfo only",
+                |c| c.connectors[0].server = "https://user@".into(),
+                "connectors[0].server",
+            ),
+            (
+                "step overflow",
+                |c| c.monitors[0].query.step_secs = u64::MAX,
+                "monitors[0].query.step_secs",
+            ),
+            (
+                "topic",
+                |c| c.connectors[0].topic.clear(),
+                "connectors[0].topic",
+            ),
+            (
+                "empty token_env",
+                |c| c.connectors[0].token_env = Some(String::new()),
+                "connectors[0].token_env",
+            ),
+            (
+                "unset token_env",
+                |c| c.connectors[0].token_env = Some("MISSING".into()),
+                "connectors[0].token_env",
+            ),
+        ];
+        for (label, change, setting) in cases {
+            let mut config = full();
+            change(&mut config);
+            let env = |name: &str| (name == "NTFY_TOKEN").then(|| "secret".to_string());
+            let message = config.validate(env).unwrap_err().to_string();
+            assert!(
+                message.starts_with(&format!("alerting.{setting} ")),
+                "{label}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_http_and_https_servers() {
+        for server in [
+            "https://ntfy.sh",
+            "http://localhost:8080",
+            "https://ntfy.sh/base",
+        ] {
+            let mut config = full();
+            config.connectors[0].server = server.into();
+            assert!(config.validate(env_ok).is_ok(), "{server}");
+        }
+    }
+
+    #[test]
+    fn token_env_must_be_set_and_not_empty() {
+        let config = full();
+        config.validate(env_ok).unwrap();
+        let unset = config.validate(|_| None).unwrap_err().to_string();
+        assert!(unset.contains("\"NTFY_TOKEN\""), "{unset}");
+        assert!(config.validate(|_| Some(String::new())).is_err());
+    }
+
+    #[test]
+    fn unknown_connector_message_quotes_the_name() {
+        let mut config = full();
+        config.monitors[0].connectors.push("nope".into());
+        let message = config.validate(env_ok).unwrap_err().to_string();
+        assert!(message.contains("\"nope\""), "{message}");
+    }
+
+    #[test]
+    fn accepts_monitor_without_connectors() {
+        let mut config = full();
+        config.monitors[0].connectors.clear();
+        config.validate(env_ok).unwrap();
+    }
+
+    #[test]
+    fn projects_to_metric_query() {
+        let q = &full().monitors[0].query;
+        let metric = q.to_metric_query(1, 1_000_000_000_000);
+        assert_eq!(
+            metric,
+            MetricQuery {
+                name: "system.cpu".into(),
+                start_unix_nano: 1,
+                end_unix_nano: 1_000_000_000_000,
+                step_nanos: 30_000_000_000,
+                attributes: q.attributes.clone(),
+                by: vec!["host".into()],
+                aggregation: Aggregation::Avg,
+            }
+        );
+        assert_eq!(metric.steps().unwrap(), 34);
+    }
+}

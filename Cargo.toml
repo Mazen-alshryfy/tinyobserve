@@ -12,6 +12,7 @@ repository = "https://github.com/jdrouet/tinyobserve"
 [workspace.dependencies]
 anyhow = "1"
 flate2 = "1.1.11"
+http = "1"
 http-body-util = "0.1.5"
 hyper = "1.13"
 hyper-util = "0.1.21"
@@ -21,6 +22,7 @@ rusqlite = { version = "0.43", default-features = false, features = ["bundled", 
 serde = "1"
 serde_json = "1"
 subtle = "2.6.1"
+tinyobserve-alerting = { path = "crates/alerting" }
 tinyobserve-telemetry = { path = "crates/telemetry" }
 tinyobserve-telemetry-api = { path = "crates/telemetry-api" }
 tinyobserve-telemetry-otlp = { path = "crates/telemetry-otlp" }

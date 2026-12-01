@@ -264,6 +264,31 @@ jobs:
             --header 'Content-Type: application/json' \
             --data "{\"start_unix_nano\": \"$(( (now - 3600) * 1000000000 ))\", \"end_unix_nano\": \"$(( (now + 60) * 1000000000 ))\", \"limit\": 5}")" = 200
 
+          # Reload applies [alerting] without a restart
+          id="$(systemctl show -p InvocationID --value tinyobserve)"
+          since="$(date '+%F %T')"
+          printf '%s\n' '[[alerting.monitors]]' 'name = "smoke"' 'interval_secs = 60' \
+            'condition = { comparison = ">", threshold = 1 }' \
+            '[alerting.monitors.query]' 'metric = "smoke"' 'aggregation = "max"' 'step_secs = 60' \
+            | sudo tee -a "$conf" > /dev/null
+          sudo systemctl reload tinyobserve
+          reloaded=
+          for _ in $(seq 10); do
+            if sudo journalctl -u tinyobserve --since "$since" --no-pager \
+              | grep -qF 'config reloaded (monitors: 1, connectors: 0)'; then
+              reloaded=yes
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$reloaded" ]; then
+            echo "reload was not applied" >&2
+            sudo journalctl -u tinyobserve --since "$since" --no-pager >&2
+            exit 1
+          fi
+          test "$(systemctl show -p InvocationID --value tinyobserve)" = "$id"
+          test "$(systemctl is-active tinyobserve)" = active
+
           # Upgrade keeps the edited config and restarts the service
           echo '# local edit' | sudo tee -a "$conf" > /dev/null
           before="$(systemctl show -p InvocationID --value tinyobserve)"

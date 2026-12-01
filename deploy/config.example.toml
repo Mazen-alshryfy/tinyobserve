@@ -23,3 +23,29 @@ metrics_retention_days = 30
 traces_retention_days = 7
 # Share of the data directory's filesystem that may be used, from 1 to 99, measured like df.
 disk_cap_percent = 80
+
+# Optional. Monitors and the ntfy connectors that receive their alerts.
+# A connector reads its token from the environment variable named by token_env.
+# The token is never written in this file.
+#[[alerting.connectors]]
+#name = "phone"
+#server = "https://ntfy.sh"
+#topic = "replace-with-your-topic"
+#token_env = "NTFY_TOKEN"
+#
+#[[alerting.monitors]]
+#name = "high-cpu"
+#interval_secs = 60
+#for = 3
+#no_data = true
+#connectors = ["phone"]
+#condition = { comparison = ">", threshold = 90 }
+#
+#[alerting.monitors.query]
+#metric = "system.cpu.utilization"
+#aggregation = "avg"
+#step_secs = 60
+#by = ["host"]
+#
+#[alerting.monitors.query.attributes]
+#state = "user"
