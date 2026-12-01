@@ -40,6 +40,10 @@ fn page() -> Page {
             span_id: Vec::new(),
             flags: 0,
         }],
+        cursors: vec![Cursor {
+            time_unix_nano: 9007199254740993,
+            sequence: 1,
+        }],
         next: Some(Cursor {
             time_unix_nano: 5,
             sequence: 7,

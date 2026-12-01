@@ -356,7 +356,20 @@ mod tests {
     }
 
     fn encode(records: Vec<LogRecord>, next: Option<Cursor>) -> Value {
-        serde_json::from_slice(&encode_page(Page { records, next })).unwrap()
+        let cursors = records
+            .iter()
+            .zip(0..)
+            .map(|(r, sequence)| Cursor {
+                time_unix_nano: r.time_unix_nano,
+                sequence,
+            })
+            .collect();
+        serde_json::from_slice(&encode_page(Page {
+            records,
+            cursors,
+            next,
+        }))
+        .unwrap()
     }
 
     #[test]
