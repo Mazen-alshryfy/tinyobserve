@@ -4,9 +4,7 @@ use serde_json::Value;
 use tinyobserve_telemetry::{Cursor, Span, Trace, TracePage, TraceQuery, TraceSummary};
 
 use crate::session::unhex;
-use crate::{hex, key_values_json, nanos, parse_cursor};
-
-const BAD_TRACE_ID: &str = "trace_id must be 32 hex characters";
+use crate::{BadRequest, hex, key_values_json, nanos, parse_cursor};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,11 +29,11 @@ struct TraceRequest {
 
 pub(crate) fn parse_traces_request(
     body: &[u8],
-) -> Result<(TraceQuery, Option<usize>, Option<Cursor>), String> {
-    let request: TracesRequest = serde_json::from_slice(body).map_err(|err| err.to_string())?;
+) -> Result<(TraceQuery, Option<usize>, Option<Cursor>), BadRequest> {
+    let request: TracesRequest = serde_json::from_slice(body)?;
     let after = request
         .cursor
-        .map(|text| parse_cursor(&text).ok_or_else(|| "cursor is malformed".to_owned()))
+        .map(|text| parse_cursor(&text).ok_or(BadRequest::Cursor))
         .transpose()?;
     let query = TraceQuery {
         start_unix_nano: nanos(&request.start_unix_nano, "start_unix_nano")?,
@@ -51,14 +49,14 @@ pub(crate) fn parse_traces_request(
     Ok((query, request.limit, after))
 }
 
-pub(crate) fn parse_trace_request(body: &[u8]) -> Result<Vec<u8>, String> {
-    let request: TraceRequest = serde_json::from_slice(body).map_err(|err| err.to_string())?;
+pub(crate) fn parse_trace_request(body: &[u8]) -> Result<Vec<u8>, BadRequest> {
+    let request: TraceRequest = serde_json::from_slice(body)?;
     request
         .trace_id
         .as_str()
         .filter(|text| text.len() == 32)
         .and_then(unhex)
-        .ok_or_else(|| BAD_TRACE_ID.to_owned())
+        .ok_or(BadRequest::TraceId)
 }
 
 fn summary_json(summary: &TraceSummary, incomplete: bool) -> serde_json::Map<String, Value> {
@@ -157,7 +155,7 @@ mod tests {
 
     use super::*;
 
-    fn parse(body: &str) -> Result<(TraceQuery, Option<usize>, Option<Cursor>), String> {
+    fn parse(body: &str) -> Result<(TraceQuery, Option<usize>, Option<Cursor>), BadRequest> {
         parse_traces_request(body.as_bytes())
     }
 
@@ -210,7 +208,7 @@ mod tests {
         assert!(parse("not json").is_err());
     }
 
-    fn id(body: &str) -> Result<Vec<u8>, String> {
+    fn id(body: &str) -> Result<Vec<u8>, BadRequest> {
         parse_trace_request(body.as_bytes())
     }
 
@@ -231,7 +229,7 @@ mod tests {
             r#"{"trace_id":null}"#.to_owned(),
             "{}".to_owned(),
         ] {
-            assert_eq!(id(&body).unwrap_err(), BAD_TRACE_ID, "{body}");
+            assert!(matches!(id(&body), Err(BadRequest::TraceId)), "{body}");
         }
         assert!(id(r#"{"trace_id":"00000000000000000000000000000000","x":1}"#).is_err());
         assert!(id("not json").is_err());

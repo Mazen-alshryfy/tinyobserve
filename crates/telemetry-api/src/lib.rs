@@ -12,6 +12,20 @@ mod session;
 mod traces;
 
 pub use config::{Config, ConfigError};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BadRequest {
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("{0} must be an integer or a decimal string")]
+    Timestamp(&'static str),
+    #[error("attribute {0} must be a string, a boolean or a number")]
+    Attribute(String),
+    #[error("cursor is malformed")]
+    Cursor,
+    #[error("trace_id must be 32 hex characters")]
+    TraceId,
+}
 pub use server::{run, serve};
 
 /// Looks up a static asset by exact path: its body and content type.
@@ -69,16 +83,16 @@ fn decimal(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-fn nanos(value: &Value, name: &str) -> Result<u64, String> {
+fn nanos(value: &Value, name: &'static str) -> Result<u64, BadRequest> {
     match value {
         Value::Number(number) => number.as_u64(),
         Value::String(text) => decimal(text),
         _ => None,
     }
-    .ok_or_else(|| format!("{name} must be an integer or a decimal string"))
+    .ok_or(BadRequest::Timestamp(name))
 }
 
-fn attribute(key: &str, value: Value) -> Result<AnyValue, String> {
+fn attribute(key: &str, value: Value) -> Result<AnyValue, BadRequest> {
     match value {
         Value::String(text) => Ok(AnyValue::String(text)),
         Value::Bool(flag) => Ok(AnyValue::Bool(flag)),
@@ -86,9 +100,7 @@ fn attribute(key: &str, value: Value) -> Result<AnyValue, String> {
             || AnyValue::Double(number.as_f64().unwrap_or_default()),
             AnyValue::Int,
         )),
-        _ => Err(format!(
-            "attribute {key} must be a string, a boolean or a number"
-        )),
+        _ => Err(BadRequest::Attribute(key.to_owned())),
     }
 }
 
@@ -102,8 +114,8 @@ fn parse_cursor(text: &str) -> Option<Cursor> {
     })
 }
 
-fn parse_request(body: &[u8]) -> Result<(Query, Option<usize>, Option<Cursor>), String> {
-    let request: SearchRequest = serde_json::from_slice(body).map_err(|err| err.to_string())?;
+fn parse_request(body: &[u8]) -> Result<(Query, Option<usize>, Option<Cursor>), BadRequest> {
+    let request: SearchRequest = serde_json::from_slice(body)?;
     let attributes = request
         .attributes
         .into_iter()
@@ -111,7 +123,7 @@ fn parse_request(body: &[u8]) -> Result<(Query, Option<usize>, Option<Cursor>), 
         .collect::<Result<Vec<_>, _>>()?;
     let after = request
         .cursor
-        .map(|text| parse_cursor(&text).ok_or_else(|| "cursor is malformed".to_owned()))
+        .map(|text| parse_cursor(&text).ok_or(BadRequest::Cursor))
         .transpose()?;
     let query = Query {
         start_unix_nano: nanos(&request.start_unix_nano, "start_unix_nano")?,
@@ -191,7 +203,7 @@ mod tests {
 
     use super::*;
 
-    fn parse(body: &str) -> Result<(Query, Option<usize>, Option<Cursor>), String> {
+    fn parse(body: &str) -> Result<(Query, Option<usize>, Option<Cursor>), BadRequest> {
         parse_request(body.as_bytes())
     }
 
@@ -266,7 +278,7 @@ mod tests {
         ] {
             assert!(parse(&format!("{{{rest},{extra}}}")).is_err(), "{extra}");
         }
-        assert!(parse("not json").is_err());
+        assert!(matches!(parse("not json"), Err(BadRequest::Json(_))));
         assert!(parse(r#"{"end_unix_nano":2}"#).is_err());
     }
 
@@ -303,7 +315,10 @@ mod tests {
         ] {
             let body = format!(r#"{{"start_unix_nano":{value},"end_unix_nano":2}}"#);
             let err = parse(&body).unwrap_err();
-            assert!(err.contains("start_unix_nano"), "{value}: {err}");
+            assert!(
+                err.to_string().contains("start_unix_nano"),
+                "{value}: {err}"
+            );
         }
     }
 

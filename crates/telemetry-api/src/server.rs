@@ -256,7 +256,7 @@ async fn search<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
     };
     let (query, limit, after) = match parse_request(&body) {
         Ok(parsed) => parsed,
-        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
     drop(body);
     answer(
@@ -275,7 +275,7 @@ async fn metrics_query<S: MetricStore>(state: &State<S>, request: Request<Incomi
     };
     let query = match parse_metrics_request(&body) {
         Ok(query) => query,
-        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
     drop(body);
     answer(
@@ -294,7 +294,7 @@ async fn metrics_names<S: MetricStore>(state: &State<S>, request: Request<Incomi
     };
     let (start, end) = match parse_names_request(&body) {
         Ok(range) => range,
-        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
     drop(body);
     answer(
@@ -313,7 +313,7 @@ async fn traces_search<S: TraceStore>(state: &State<S>, request: Request<Incomin
     };
     let (query, limit, after) = match parse_traces_request(&body) {
         Ok(parsed) => parsed,
-        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
     drop(body);
     answer(
@@ -332,7 +332,7 @@ async fn traces_get<S: TraceStore>(state: &State<S>, request: Request<Incoming>)
     };
     let trace_id = match parse_trace_request(&body) {
         Ok(trace_id) => trace_id,
-        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
     drop(body);
     answer(
