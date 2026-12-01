@@ -143,6 +143,7 @@ impl Config {
                 matches!(u.scheme_str(), Some("http" | "https"))
                     && u.host().is_some_and(|h| !h.is_empty())
                     && u.authority().is_some_and(|a| {
+                        !a.as_str().contains('@') &&
                         // Uri accepts a non-numeric port, so check it here.
                         match a.as_str().rsplit_once(':') {
                             Some((_, port)) if !port.contains(']') => port.parse::<u16>().is_ok(),
@@ -153,7 +154,7 @@ impl Config {
             if !server_ok {
                 return Err(refuse(
                     at("server"),
-                    "must be an http:// or https:// URL with a host and a valid port",
+                    "must be an http:// or https:// URL with a host, a valid port and no credentials",
                 ));
             }
             if c.topic.is_empty() {
@@ -336,7 +337,7 @@ threshold = 1.5
     #[test]
     fn refuses_invalid_settings() {
         type Case = (&'static str, fn(&mut Config), &'static str);
-        let cases: [Case; 23] = [
+        let cases: [Case; 25] = [
             (
                 "monitor name",
                 |c| c.monitors[0].name.clear(),
@@ -431,6 +432,16 @@ threshold = 1.5
             (
                 "server with port out of range",
                 |c| c.connectors[0].server = "https://example.com:99999".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with user and password",
+                |c| c.connectors[0].server = "https://user:secret@example.com:8080".into(),
+                "connectors[0].server",
+            ),
+            (
+                "server with user",
+                |c| c.connectors[0].server = "https://user@example.com".into(),
                 "connectors[0].server",
             ),
             (
