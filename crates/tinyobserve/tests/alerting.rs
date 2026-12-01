@@ -22,6 +22,7 @@ mod common;
 
 use common::eventually;
 
+const NTFY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SEC: u64 = 1_000_000_000;
 
 struct Server {
@@ -283,9 +284,7 @@ impl FakeNtfy {
         let (status, posts) = (Arc::clone(&fake.status), Arc::clone(&fake.posts));
         thread::spawn(move || {
             for mut stream in listener.incoming().map_while(Result::ok) {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
+                stream.set_read_timeout(Some(NTFY_READ_TIMEOUT)).unwrap();
                 let mut seen = Vec::new();
                 let mut buf = [0u8; 1024];
                 loop {
@@ -306,9 +305,9 @@ impl FakeNtfy {
                 let code = status.load(Ordering::SeqCst);
                 let reply =
                     format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-                let _ = stream.write_all(reply.as_bytes());
                 let text = String::from_utf8_lossy(&seen).to_lowercase();
                 posts.lock().unwrap().push((text, code));
+                let _ = stream.write_all(reply.as_bytes());
             }
         });
         fake
