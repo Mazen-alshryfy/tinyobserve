@@ -473,12 +473,12 @@ Then run `sudo systemctl restart tinyobserve`.
 
 ### Monitors and Connectors
 
-The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid. A Connector `server` must be a plain `http` endpoint for now, because `https` Connectors are not supported yet.
+The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid.
 
 ```toml
 [[alerting.connectors]]
 name = "phone"
-server = "http://ntfy.lan:2586"
+server = "https://ntfy.sh"
 topic = "your-topic"
 token_env = "NTFY_TOKEN"
 
@@ -545,7 +545,7 @@ Each Alert change writes one Notification per Connector of the Monitor. The Noti
 - A Notification that still fails 24 hours after it was created is dropped and logged.
 - Delivery is at least once. If tinyobserve stops after ntfy accepted a Notification and before it recorded that, the Notification is sent again after the restart.
 - Alert changes and failed Notifications are kept for 30 days, then deleted.
-- `https` Connectors are not supported yet. Point the Connector at a plain `http` endpoint or at a local TLS proxy.
+- An `https` server certificate is checked against the Mozilla root certificates built into tinyobserve. The system store (for example `/etc/ssl/certs`) is not read, so self-signed certificates and private CAs are not supported. A failed check is retried like any other failure, and the log names the error, for example `invalid peer certificate: UnknownIssuer`. The default `https` port is 443.
 
 Each outcome is logged:
 
