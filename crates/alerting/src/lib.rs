@@ -11,24 +11,35 @@ pub use evaluate::*;
 pub use evaluator::*;
 pub use notify::*;
 
+/// The `alerting` config section: monitors and the connectors they notify.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Alert rules, each evaluated on its own schedule.
     pub monitors: Vec<Monitor>,
+    /// Notification targets, referenced by name from monitors.
     pub connectors: Vec<Connector>,
 }
 
+/// An alert rule: a metric query, a condition on its value and who to notify.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Monitor {
+    /// Unique name; identifies the monitor and its alerts.
     pub name: String,
+    /// Metric aggregated on each evaluation.
     pub query: MonitorQuery,
+    /// Fires when this holds for the evaluated value.
     pub condition: Condition,
+    /// Seconds between evaluations, at least 1.
     pub interval_secs: u64,
+    /// Consecutive evaluations the condition must hold before firing, at least 1. Set as `for`.
     #[serde(rename = "for", default = "one")]
     pub for_evaluations: u32,
+    /// Whether a group without data moves to `no_data`.
     #[serde(default = "yes")]
     pub no_data: bool,
+    /// Names of the connectors notified on a state change.
     #[serde(default)]
     pub connectors: Vec<String>,
 }
@@ -41,15 +52,21 @@ fn yes() -> bool {
     true
 }
 
+/// Metric query of a monitor, run over the last complete step.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MonitorQuery {
+    /// Metric name.
     pub metric: String,
+    /// Filters as scalar key-value pairs, kept sorted by key.
     #[serde(default, deserialize_with = "attributes")]
     pub attributes: Vec<(String, AnyValue)>,
+    /// Attribute keys that split the metric into groups, each with its own alert.
     #[serde(default)]
     pub by: Vec<String>,
+    /// How the points of a step are combined.
     pub aggregation: Aggregation,
+    /// Step width in seconds, at least 1.
     pub step_secs: u64,
 }
 
@@ -80,6 +97,7 @@ fn attributes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, AnyValue)>
 }
 
 impl MonitorQuery {
+    /// Builds the telemetry query for `[start_unix_nano, end_unix_nano)`, with `step_secs` converted to nanoseconds.
     #[must_use]
     pub fn to_metric_query(&self, start_unix_nano: u64, end_unix_nano: u64) -> MetricQuery {
         MetricQuery {
@@ -94,26 +112,35 @@ impl MonitorQuery {
     }
 }
 
+/// How an aggregated value is compared to the threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Comparison {
+    /// Greater than.
     #[serde(rename = ">")]
     Gt,
+    /// Greater than or equal.
     #[serde(rename = ">=")]
     Ge,
+    /// Less than.
     #[serde(rename = "<")]
     Lt,
+    /// Less than or equal.
     #[serde(rename = "<=")]
     Le,
 }
 
+/// Threshold test on an aggregated value.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Condition {
+    /// Operator applied as `value <op> threshold`.
     pub comparison: Comparison,
+    /// Finite value to compare against.
     pub threshold: f64,
 }
 
 impl Condition {
+    /// Whether `value` satisfies the comparison; never true for NaN.
     #[must_use]
     pub fn holds(&self, value: f64) -> bool {
         match self.comparison {
@@ -125,16 +152,22 @@ impl Condition {
     }
 }
 
+/// An ntfy topic that receives notifications.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connector {
+    /// Unique name that monitors refer to.
     pub name: String,
+    /// Base `http` or `https` URL of the ntfy server, without credentials.
     pub server: String,
+    /// Topic to publish to.
     pub topic: String,
+    /// Name of the environment variable that holds an access token, if one is needed.
     #[serde(default)]
     pub token_env: Option<String>,
 }
 
+/// A config setting that failed validation, naming the setting and the problem.
 #[derive(Debug, thiserror::Error)]
 #[error("alerting.{setting} {problem}")]
 pub struct ConfigError {
@@ -150,6 +183,7 @@ fn refuse(setting: String, problem: impl Into<String>) -> ConfigError {
 }
 
 impl Config {
+    /// Checks names, URLs, intervals and references between monitors and connectors. `env` looks up the variables named by `token_env`.
     pub fn validate(&self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
         let mut names = HashSet::new();
         for (i, c) in self.connectors.iter().enumerate() {

@@ -29,12 +29,16 @@ struct Evaluation {
     forgotten: Vec<String>,
 }
 
+/// Outcome of one `Evaluator::tick`.
 #[derive(Debug, Default)]
 pub struct Ticked {
+    /// State changes recorded during the tick.
     pub changes: Vec<Change>,
+    /// Monitor names with the error that stopped them.
     pub failures: Vec<(String, Error)>,
 }
 
+/// Evaluates monitors against metrics on each tick and records alert state changes.
 pub struct Evaluator<M, A> {
     search: Search<M>,
     alerts: A,
@@ -43,6 +47,7 @@ pub struct Evaluator<M, A> {
 }
 
 impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
+    /// Loads the stored alerts so evaluation resumes from the saved states.
     pub async fn start(metrics: M, alerts: A) -> Result<Self, Error> {
         let mut groups: HashMap<String, HashMap<String, Group>> = HashMap::new();
         for Alert {
@@ -70,6 +75,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
         })
     }
 
+    /// Applies the config, then evaluates each monitor that is due. Errors are collected per monitor in `failures`.
     pub async fn tick(&mut self, config: &Config, now_unix_nano: u64) -> Ticked {
         let mut out = Ticked::default();
         let wanted: HashSet<&str> = config.monitors.iter().map(|m| m.name.as_str()).collect();
