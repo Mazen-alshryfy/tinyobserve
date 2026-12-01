@@ -1072,4 +1072,88 @@ mod tests {
         assert!(labels_of(r#"{"k":{"zz":1}}"#).is_empty());
         assert!(labels_of("{}").is_empty());
     }
+
+    #[test]
+    fn going_no_data_restarts_the_seven_day_clock() {
+        let (mut ev, _, alerts) = start(stored(State::Ok, 1, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        let at = 245 * S;
+        tick(&mut ev, &cfg, at);
+        tick(&mut ev, &cfg, at + FORGET_AFTER - 60 * S);
+        assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
+        tick(&mut ev, &cfg, at + FORGET_AFTER);
+        assert_eq!(alerts.forgotten_groups.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recovering_and_vanishing_again_restarts_the_clock() {
+        let (mut ev, metrics, alerts) = start(stored(State::Ok, 1, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        tick(&mut ev, &cfg, 245 * S);
+        *metrics.groups.lock().unwrap() = vec![group("a", 10.0)];
+        tick(&mut ev, &cfg, 305 * S);
+        *metrics.groups.lock().unwrap() = Vec::new();
+        let again = 365 * S;
+        tick(&mut ev, &cfg, again);
+        tick(&mut ev, &cfg, again + FORGET_AFTER - 60 * S);
+        assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
+        tick(&mut ev, &cfg, again + FORGET_AFTER);
+        assert_eq!(alerts.forgotten_groups.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn for_does_not_delay_no_data_but_applies_to_recovery_firing() {
+        let (mut ev, _, _) = start(stored(State::Ok, 1, key("a")));
+        tick(&mut ev, &config(vec![monitor(3)]), 125 * S);
+        let ticked = tick(&mut ev, &config(vec![monitor(3)]), 245 * S);
+        assert_eq!(
+            ticked.changes,
+            [change("a", Some(State::Ok), State::NoData, 245 * S)]
+        );
+
+        let (mut ev, metrics, _) = start(stored(State::NoData, 1, key("a")));
+        let cfg = config(vec![monitor(3)]);
+        *metrics.groups.lock().unwrap() = vec![group("a", 90.0)];
+        let first = tick(&mut ev, &cfg, 125 * S);
+        assert_eq!(
+            first.changes,
+            [change("a", Some(State::NoData), State::Ok, 125 * S)]
+        );
+        assert!(tick(&mut ev, &cfg, 185 * S).changes.is_empty());
+        let third = tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            third.changes,
+            [change("a", Some(State::Ok), State::Firing, 245 * S)]
+        );
+    }
+
+    #[test]
+    fn a_firing_alert_goes_no_data() {
+        let (mut ev, _, _) = start(stored(State::Firing, 1, key("a")));
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        let ticked = tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            ticked.changes,
+            [change("a", Some(State::Firing), State::NoData, 245 * S)]
+        );
+    }
+
+    #[test]
+    fn a_group_with_a_null_value_counts_as_no_data() {
+        let (mut ev, metrics, _) = start(stored(State::Ok, 1, key("a")));
+        *metrics.groups.lock().unwrap() = vec![MetricGroup {
+            labels: labels("a"),
+            values: vec![None],
+        }];
+        let cfg = config(vec![monitor(1)]);
+        tick(&mut ev, &cfg, 125 * S);
+        let ticked = tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            ticked.changes,
+            [change("a", Some(State::Ok), State::NoData, 245 * S)]
+        );
+    }
 }
