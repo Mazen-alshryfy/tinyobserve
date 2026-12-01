@@ -2,7 +2,6 @@ use crate::{AnyValue, Cursor, KeyValue, Span, query::has};
 
 pub const DEFAULT_TRACE_LIMIT: usize = 20;
 pub const MAX_TRACE_LIMIT: usize = 100;
-pub const STATUS_CODE_ERROR: i32 = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraceQuery {
