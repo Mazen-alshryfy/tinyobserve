@@ -18,4 +18,4 @@ Consequences:
 ## Considered Options
 
 - **Keep running and answer 503**: rejected. The process would keep refusing every Batch until someone restarted it.
-- **`sd_notify` with `WatchdogSec`**: rejected. It needs `Type=notify`, a notify client and ping jobs through the writer queue. It would only add detection of a hung but live writer, which has no known mode here.
+- **`sd_notify` with `WatchdogSec`**: rejected. It needs `Type=notify`, a notify client and ping jobs through the writer queue. It would only add detection of a hung but live writer.
