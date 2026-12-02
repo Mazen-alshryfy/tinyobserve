@@ -4,28 +4,31 @@ This page describes a repeatable test that runs tinyobserve in a container limit
 
 ## 1. Results
 
-The values below are filled in after the one-hour run. Until then they read `TBD`. Do not read a `TBD` as a result.
+The table shows the one-hour run of commit `4baa519`. It is the output of `scripts/memory-proof.sh` with the default duration. Both verdicts passed.
 
 | Item | Value |
 | --- | --- |
-| Date | TBD |
-| Commit | TBD |
-| Host and Docker runtime | TBD |
-| Duration | TBD |
-| `memory.peak` | TBD |
-| Max anon | TBD |
-| Max file (page cache) | TBD |
-| `docker stats` memory, max | TBD |
-| Average CPU cores | TBD |
-| Throttled periods | TBD |
-| Achieved rates (logs/s, points/s, spans/s) | TBD |
-| Logs: sent, stored distinct, duplicates, `send_failed` | TBD |
-| Metric points: sent, stored distinct, duplicates, `send_failed` | TBD |
-| Spans: sent, stored distinct, duplicates, `send_failed` | TBD |
-| Series named `gen` | TBD |
-| Volume footprint (`du`) and `tinyobserve.storage.size` | TBD |
-| Memory verdict | TBD |
-| Data verdict | TBD |
+| Date | 2026-12-02 |
+| Commit | `4baa5196b052c69613534e0ee46359977ca258a9` |
+| Host and Docker runtime | Apple silicon Mac (arm64), 10 CPUs, 16 GB, OrbStack with Docker Engine 29.8.2, kernel 7.2.12, cgroup v2 (cgroupfs) |
+| Duration | 3600 s of load, plus drain and a 70 s flush wait |
+| `memory.peak` | 85.1 MiB (budget 200 MiB), `oom_kill` 0 |
+| Max anon | 7.4 MiB |
+| Max file (page cache) | 21.1 MiB in the 10 s samples, 67.2 MiB at the final read |
+| `docker stats` memory, max | 8.9 MiB (collector: 103.7 MiB, outside the limit) |
+| Average CPU cores | 0.0154 of the 0.125 allowed, peak 6.2% in `docker stats` |
+| Throttled periods | 358 of 32950 (1.09%), 15.1 s throttled in the hour |
+| Achieved rates (logs/s, points/s, spans/s) | 100.0, 166.7, 50.0 |
+| Logs: sent, stored distinct, duplicates, `send_failed` | 360033, 360033, 0, 0 |
+| Metric points: sent, stored distinct, duplicates, `send_failed` | 600020, 600020, 0, 0 |
+| Spans: sent, stored distinct, duplicates, `send_failed` | 180040, 180040, 0, 0 |
+| Series named `gen` | 10034 |
+| Volume footprint (`du`) and `tinyobserve.storage.size` | 126508 KiB (about 123.5 MiB); logs 42.7 MB, metrics 40.7 MB, traces 46.0 MB |
+| Self-metrics: refused, set aside | all 0 |
+| Memory verdict | PASS, clean stop with exit code 0 and `OOMKilled` false |
+| Data verdict | PASS |
+
+Two notes on the numbers. The 85.1 MiB peak is mostly page cache, not process memory: anon stayed at 7.4 MiB or less. The peak is higher than the largest value in the 10 second samples (29.4 MiB), so it was reached between two samples, and the final read shows 67.2 MiB of file cache. Both figures are far below the budget. Second, the machine ran other workloads during the hour (other builds and test runs), so the CPU numbers include contention. tinyobserve is capped at 1/8 CPU in any case, and it was throttled in 1.09% of the periods.
 
 ## 2. The load
 
