@@ -31,9 +31,18 @@ pub use server::{run, serve};
 /// Looks up a static asset by exact path: its body and content type.
 pub type Assets = fn(&str) -> Option<(&'static [u8], &'static str)>;
 
-/// Lists the Monitors with their Alert states: Ok is the JSON body, Err a message to log.
+/// Why listing the Alert states failed.
+#[derive(Debug, thiserror::Error)]
+pub enum AlertsError {
+    #[error("alert store failed: {0}")]
+    Store(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("alerts encoding failed: {0}")]
+    Encode(#[source] serde_json::Error),
+}
+
+/// Lists the Monitors with their Alert states: Ok is the JSON body.
 pub trait Alerts: Send + Sync + 'static {
-    fn list(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
+    fn list(&self) -> impl Future<Output = Result<Vec<u8>, AlertsError>> + Send;
 }
 
 pub const MAX_BODY_BYTES: usize = 64 << 10;
@@ -272,6 +281,14 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn alerts_store_error_keeps_its_cause() {
+        use std::error::Error;
+        let err = AlertsError::Store("disk full".into());
+        assert_eq!(err.to_string(), "alert store failed: disk full");
+        assert_eq!(err.source().unwrap().to_string(), "disk full");
+    }
 
     fn parse(body: &str) -> Result<(Query, Option<usize>, Option<Cursor>), BadRequest> {
         parse_request(body.as_bytes())
