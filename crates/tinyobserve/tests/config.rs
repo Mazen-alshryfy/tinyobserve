@@ -87,6 +87,17 @@ fn invalid_toml_stops_startup() {
     assert!(out.stderr.starts_with("error: "), "{}", out.stderr);
 }
 
+#[test]
+fn malformed_line_does_not_echo_the_token() {
+    let dir = tmp("config_malformed_token");
+    let config = dir.join("config.toml");
+    fs::write(&config, "[ingest]\ntokens = [\"secret-abc\" \"x\"]\n").unwrap();
+    let out = run(&config);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("line 2"), "{}", out.stderr);
+    assert!(!out.stderr.contains("secret-abc"), "{}", out.stderr);
+}
+
 fn write_config(dir: &Path, ingest_listen: &str, data_dir: &Path, extra: &str) -> PathBuf {
     let config = dir.join("config.toml");
     fs::write(
@@ -301,8 +312,8 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
             line.contains("keeping monitors: 2, connectors: 1"),
             "{line}"
         );
-        // toml prints the setting on a later line of its multi-line error
-        next_line_containing(&lines, "alerting.connectors[0]");
+        assert!(line.contains("`alerting.connectors[0]`"), "{line}");
+        assert!(!line.contains("slack"), "{line}");
     }
 
     for bad in [
