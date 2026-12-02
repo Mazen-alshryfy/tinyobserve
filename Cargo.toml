@@ -45,7 +45,6 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
-cast_possible_truncation = "allow"
 cast_precision_loss = "allow"
 enum_glob_use = "allow"
 format_collect = "allow"

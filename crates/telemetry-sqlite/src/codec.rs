@@ -147,7 +147,8 @@ pub(crate) fn series_parts(value: &PointValue) -> (i64, bool, i64) {
 #[allow(clippy::cast_sign_loss)] // the discriminants are small and non-negative
 pub(crate) fn series_id(point: &Point, resource: &[u8], attributes: &[u8]) -> i64 {
     let (kind, monotonic, temporality) = series_parts(&point.value);
-    let labels = [kind as u8, u8::from(monotonic), temporality as u8];
+    let small = |n: i64| u8::try_from(n).expect("series discriminants fit in a byte");
+    let labels = [small(kind), u8::from(monotonic), small(temporality)];
     let fields: [&[u8]; 5] = [
         point.name.as_bytes(),
         point.unit.as_bytes(),

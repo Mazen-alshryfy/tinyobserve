@@ -217,7 +217,9 @@ fn now_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_nanos() as u64
+        .as_nanos()
+        .try_into()
+        .unwrap()
 }
 
 fn string(value: &str) -> Option<AnyValue> {

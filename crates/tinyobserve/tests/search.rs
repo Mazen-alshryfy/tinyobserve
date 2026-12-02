@@ -205,7 +205,9 @@ fn now_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_nanos() as u64
+        .as_nanos()
+        .try_into()
+        .unwrap()
 }
 
 fn string(value: &str) -> Option<AnyValue> {
@@ -1232,7 +1234,7 @@ fn a_very_large_trace_stays_under_the_response_cap() {
         .map(|span| span["span_id"].as_str().unwrap())
         .collect();
     assert!((1..=5).contains(&ids.len()), "{} spans", ids.len());
-    let expected: Vec<String> = (1..=ids.len() as u8)
+    let expected: Vec<String> = (1..=u8::try_from(ids.len()).unwrap())
         .map(|id| format!("{id:02x}").repeat(8))
         .collect();
     assert_eq!(ids, expected);
