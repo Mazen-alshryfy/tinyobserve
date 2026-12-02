@@ -181,6 +181,10 @@ impl TraceStore for Fake {
             Some("timeout") => Err(QueryError::TimedOut),
             _ => Ok(TracePage {
                 traces: vec![summary(0xaa)],
+                cursors: vec![Cursor {
+                    time_unix_nano: 5,
+                    sequence: 7,
+                }],
                 next: Some(Cursor {
                     time_unix_nano: 5,
                     sequence: 7,

@@ -47,8 +47,8 @@ pub trait Alerts: Send + Sync + 'static {
 
 pub const MAX_BODY_BYTES: usize = 64 << 10;
 
-/// Most bytes of a log search response body. A single record that does not fit alone is
-/// still returned alone.
+/// Most bytes of a log search, trace search or trace get response body. A single first search
+/// item that does not fit alone is still returned alone; a trace get may keep no span.
 pub const MAX_RESPONSE_BYTES: usize = 4 << 20;
 
 #[derive(Deserialize)]
@@ -177,7 +177,7 @@ fn log_json(record: &LogRecord) -> Value {
     })
 }
 
-const HEAD: &[u8] = br#"{"logs":["#;
+const LOGS_HEAD: &[u8] = br#"{"logs":["#;
 const TAIL_HEAD: &[u8] = br#"],"next_cursor":"#;
 
 fn cursor_text(cursor: Cursor) -> String {
@@ -214,23 +214,36 @@ impl std::io::Write for Bounded<'_> {
 /// Cuts the page before the record that would pass `max_bytes`, except the first record,
 /// which is always kept so a search progresses.
 fn encode_page(page: Page, max_bytes: usize) -> Vec<u8> {
-    let Page {
-        records,
-        cursors,
-        mut next,
-    } = page;
+    encode_capped(
+        LOGS_HEAD,
+        &page.records,
+        &page.cursors,
+        page.next,
+        max_bytes,
+        log_json,
+    )
+}
+
+fn encode_capped<T>(
+    head: &[u8],
+    items: &[T],
+    cursors: &[Cursor],
+    mut next: Option<Cursor>,
+    max_bytes: usize,
+    json: impl Fn(&T) -> Value,
+) -> Vec<u8> {
     assert_eq!(
-        records.len(),
+        items.len(),
         cursors.len(),
         "a store must give one cursor per record"
     );
-    let mut out = HEAD.to_vec();
-    for (i, (record, cursor)) in records.iter().zip(&cursors).enumerate() {
+    let mut out = head.to_vec();
+    for (i, (item, cursor)) in items.iter().zip(cursors).enumerate() {
         let mark = out.len();
         if i > 0 {
             out.push(b',');
         }
-        let tail = tail_len(if i + 1 == records.len() {
+        let tail = tail_len(if i + 1 == items.len() {
             next
         } else {
             Some(*cursor)
@@ -244,7 +257,7 @@ fn encode_page(page: Page, max_bytes: usize) -> Vec<u8> {
             out: &mut out,
             limit,
         };
-        if serde_json::to_writer(&mut writer, &log_json(record)).is_err() {
+        if serde_json::to_writer(&mut writer, &json(item)).is_err() {
             out.truncate(mark);
             next = i.checked_sub(1).map(|kept| cursors[kept]).or(next);
             break;
