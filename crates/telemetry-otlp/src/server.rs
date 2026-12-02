@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -24,11 +25,13 @@ use tinyobserve_telemetry::{
 use crate::config::Config;
 use crate::{
     DecodeError, ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
-    ExportTracePartialSuccess, ExportTraceServiceResponse, MAX_BODY_BYTES, Status,
+    ExportTracePartialSuccess, ExportTraceServiceResponse, MAX_BODY_BYTES, MAX_NAMED_SET_ASIDE,
+    SetAsideMetric, Status,
 };
 
 const MAX_IN_FLIGHT: usize = 4;
 const PROTOBUF: &str = "application/x-protobuf";
+const SET_ASIDE_LOG_EVERY: Duration = Duration::from_mins(1);
 
 type Reply = Response<Full<Bytes>>;
 
@@ -36,7 +39,10 @@ struct State<S> {
     config: Config,
     ingest: Ingest<S>,
     permits: Arc<Semaphore>,
+    set_aside_logged: Mutex<SetAsideLogged>,
 }
+
+type SetAsideLogged = HashMap<(String, String, &'static str), Instant>;
 
 fn read_timeout<S>(state: &State<S>) -> Duration {
     Duration::from_secs(state.config.read_timeout_secs)
@@ -71,6 +77,7 @@ pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static>(
         config,
         ingest,
         permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+        set_aside_logged: Mutex::default(),
     });
     loop {
         let (stream, _) = accept_with_backoff(|| listener.accept()).await;
@@ -158,10 +165,23 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
     };
     match batch {
         Batch::Logs(records) => ingest_reply(state.ingest.logs(records, received).await),
-        Batch::Metrics(points, set_aside) => metrics_reply(
-            state.ingest.metrics(points, set_aside, received).await,
-            set_aside,
-        ),
+        Batch::Metrics(points, set_aside, named) => {
+            let result = state.ingest.metrics(points, set_aside, received).await;
+            if result.is_ok() {
+                let lines = set_aside_lines(
+                    &mut state
+                        .set_aside_logged
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                    named,
+                    Instant::now(),
+                );
+                for line in lines {
+                    eprintln!("{line}");
+                }
+            }
+            metrics_reply(result, set_aside)
+        }
         Batch::Traces(spans, set_aside) => traces_reply(
             state.ingest.traces(spans, set_aside, received).await,
             set_aside,
@@ -171,7 +191,7 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
 
 enum Batch {
     Logs(Vec<LogRecord>),
-    Metrics(Vec<Point>, u64),
+    Metrics(Vec<Point>, u64, Vec<SetAsideMetric>),
     Traces(Vec<Span>, u64),
 }
 
@@ -181,8 +201,8 @@ fn decode_batch(signal: Signal, body: Bytes, gzip: bool) -> Result<Batch, Decode
         Signal::Metrics => {
             let decoded = crate::decode_metrics(&body, gzip)?;
             drop(body);
-            let (points, set_aside, _named) = crate::into_points(decoded)?;
-            Ok(Batch::Metrics(points, set_aside))
+            let (points, set_aside, named) = crate::into_points(decoded)?;
+            Ok(Batch::Metrics(points, set_aside, named))
         }
         Signal::Traces => {
             let decoded = crate::decode_traces(&body, gzip)?;
@@ -214,6 +234,41 @@ fn traces_reply(result: Result<(), IngestError>, set_aside: u64) -> Reply {
     protobuf_response(StatusCode::OK, body.encode_to_vec())
 }
 
+fn set_aside_lines(
+    logged: &mut SetAsideLogged,
+    metrics: Vec<SetAsideMetric>,
+    now: Instant,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for SetAsideMetric {
+        service,
+        name,
+        kind,
+        points,
+    } in metrics
+    {
+        let key = (service, name, kind);
+        match logged.get(&key) {
+            Some(last) if now.saturating_duration_since(*last) < SET_ASIDE_LOG_EVERY => continue,
+            Some(_) => {}
+            None if logged.len() >= MAX_NAMED_SET_ASIDE => {
+                logged.retain(|_, last| now.saturating_duration_since(*last) < SET_ASIDE_LOG_EVERY);
+                // ponytail: a full map drops names until entries expire, the set_aside self-metric still counts them
+                if logged.len() >= MAX_NAMED_SET_ASIDE {
+                    continue;
+                }
+            }
+            None => {}
+        }
+        let (service, name, kind) = &key;
+        lines.push(format!(
+            "set aside {points} data points of {kind} {name:?} from service {service:?}: not supported"
+        ));
+        logged.insert(key, now);
+    }
+    lines
+}
+
 // Only called after the commit, so the client never hears about a partial success that was lost.
 fn metrics_reply(result: Result<(), IngestError>, set_aside: u64) -> Reply {
     if result.is_err() || set_aside == 0 {
@@ -222,7 +277,6 @@ fn metrics_reply(result: Result<(), IngestError>, set_aside: u64) -> Reply {
     let message = format!(
         "set aside {set_aside} data points: exponential histograms and summaries are not supported"
     );
-    eprintln!("{message}");
     let body = ExportMetricsServiceResponse {
         partial_success: Some(ExportMetricsPartialSuccess {
             rejected_data_points: i64::try_from(set_aside).unwrap_or(i64::MAX),
@@ -326,6 +380,68 @@ mod tests {
             panic!("body was not ready");
         };
         collected.unwrap().to_bytes().to_vec()
+    }
+
+    fn metric(service: &str, name: &str, kind: &'static str) -> SetAsideMetric {
+        SetAsideMetric {
+            service: service.into(),
+            name: name.into(),
+            kind,
+            points: 3,
+        }
+    }
+
+    #[test]
+    fn a_set_aside_metric_is_logged_once_a_minute() {
+        let (mut logged, t0) = (HashMap::new(), Instant::now());
+        let lines = set_aside_lines(&mut logged, vec![metric("svc", "m", "summary")], t0);
+        assert_eq!(
+            lines,
+            [r#"set aside 3 data points of summary "m" from service "svc": not supported"#]
+        );
+        let again = |logged: &mut SetAsideLogged, secs| {
+            let at = t0 + Duration::from_secs(secs);
+            set_aside_lines(logged, vec![metric("svc", "m", "summary")], at).len()
+        };
+        assert_eq!(again(&mut logged, 59), 0);
+        assert_eq!(again(&mut logged, 60), 1);
+        let other = vec![
+            metric("svc", "m", "exponential histogram"),
+            metric("other", "m", "summary"),
+        ];
+        let at = t0 + Duration::from_secs(61);
+        assert_eq!(set_aside_lines(&mut logged, other, at).len(), 2);
+    }
+
+    #[test]
+    fn a_set_aside_line_escapes_control_characters() {
+        let name = "a\nb\u{1b}[31m";
+        let lines = set_aside_lines(
+            &mut HashMap::new(),
+            vec![metric("svc", name, "summary")],
+            Instant::now(),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains(['\n', '\u{1b}']));
+    }
+
+    #[test]
+    fn the_set_aside_log_memory_is_bounded() {
+        let (mut logged, t0) = (HashMap::new(), Instant::now());
+        let many = (0..MAX_NAMED_SET_ASIDE)
+            .map(|i| metric("svc", &format!("m{i}"), "summary"))
+            .collect();
+        assert_eq!(
+            set_aside_lines(&mut logged, many, t0).len(),
+            MAX_NAMED_SET_ASIDE
+        );
+        let new = || vec![metric("svc", "new", "summary")];
+        let at = t0 + Duration::from_secs(1);
+        assert!(set_aside_lines(&mut logged, new(), at).is_empty());
+        assert_eq!(logged.len(), MAX_NAMED_SET_ASIDE);
+        let at = t0 + Duration::from_mins(1);
+        assert_eq!(set_aside_lines(&mut logged, new(), at).len(), 1);
+        assert!(logged.len() <= MAX_NAMED_SET_ASIDE);
     }
 
     #[test]
