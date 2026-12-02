@@ -818,6 +818,36 @@ fn confirmed_logs_survive_kill_and_restart() {
 }
 
 #[test]
+fn a_full_disk_refuses_a_batch_before_reading_it() {
+    const TEST: &str = "disk_full_early";
+    let server = Server::start(TEST).restart_with_cap(TEST, 1);
+
+    let promised = [AUTH, PROTO, ("content-length", "1000")];
+    assert_disk_full(&exchange(server.addr, "POST", "/v1/logs", &promised, &[]));
+    assert_disk_full(&server.post_valid(&[0xFF; 8]));
+    assert_disk_full(&server.post_valid(&[]));
+}
+
+#[test]
+fn a_refused_unread_body_does_not_poison_a_persistent_connection() {
+    const TEST: &str = "disk_full_persistent";
+    let server = Server::start(TEST).restart_with_cap(TEST, 1);
+    let mut stream = TcpStream::connect(server.addr).unwrap();
+    stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
+    let request = "POST /v1/logs HTTP/1.1\r\nhost: tinyobserve\r\nauthorization: Bearer secret\r\n\
+                   content-type: application/x-protobuf\r\ncontent-length: 10\r\n\r\nabcd";
+    stream.write_all(request.as_bytes()).unwrap();
+
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    assert_disk_full(&parse(&raw));
+    assert!(
+        !String::from_utf8_lossy(&raw).contains("400 Bad Request"),
+        "body bytes were parsed as a request"
+    );
+}
+
+#[test]
 fn disk_above_cap_keeps_today_and_refuses_ingest() {
     const TEST: &str = "disk_cap";
     let server = Server::start(TEST);
@@ -1290,7 +1320,7 @@ fn disk_above_cap_covers_metrics() {
 }
 
 #[test]
-fn all_set_aside_batch_is_acknowledged_when_disk_is_full() {
+fn all_set_aside_batch_is_refused_when_disk_is_full() {
     const TEST: &str = "metrics_set_aside_full";
     let server = Server::start(TEST).restart_with_cap(TEST, 1);
     let kept = export_metrics(vec![resource_metrics(
@@ -1299,11 +1329,9 @@ fn all_set_aside_batch_is_acknowledged_when_disk_is_full() {
     )]);
     assert_disk_full(&server.post_metrics(&kept));
 
-    // A batch with no storable points never touches storage, so the closed gate does not apply.
     let only_set_aside =
         export_metrics(vec![resource_metrics("timonier", set_aside_metrics(2, 1))]);
-    let (rejected, _) = partial_success(&server.post_metrics(&only_set_aside));
-    assert_eq!(rejected, 3);
+    assert_disk_full(&server.post_metrics(&only_set_aside));
     assert!(server.stored_points().is_empty());
 }
 
@@ -1591,7 +1619,7 @@ fn disk_above_cap_covers_traces() {
 }
 
 #[test]
-fn all_invalid_span_batch_is_acknowledged_when_disk_is_full() {
+fn all_invalid_span_batch_is_refused_when_disk_is_full() {
     const TEST: &str = "traces_set_aside_full";
     let server = Server::start(TEST).restart_with_cap(TEST, 1);
     assert_disk_full(&server.post_traces(&one_span_batch(1, 1, now_nanos())));
@@ -1601,8 +1629,7 @@ fn all_invalid_span_batch_is_acknowledged_when_disk_is_full() {
         ..span(1, 1, 0, now_nanos())
     };
     let body = export_traces(vec![resource_spans("timonier", vec![invalid])]);
-    let (rejected, _) = trace_partial_success(&server.post_traces(&body));
-    assert_eq!(rejected, 1);
+    assert_disk_full(&server.post_traces(&body));
     assert!(server.stored_spans(&[1; 16]).is_empty());
 }
 
