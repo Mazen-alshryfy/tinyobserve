@@ -64,3 +64,11 @@ disk_cap_percent = 80
 #metric = "http.server.request.duration"
 #aggregation = "p95"
 #by = ["http.route"]
+#
+#[[dashboards.panels]]
+#kind = "logs"
+#title = "timonier errors"
+#
+#[dashboards.panels.query]
+#service = "timonier"
+#min_severity = "error"

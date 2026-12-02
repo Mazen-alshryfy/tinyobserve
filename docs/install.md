@@ -785,7 +785,11 @@ On a manual install, fetch the new unit file from the release when you upgrade, 
 
 ### Dashboards
 
-A Dashboard is a named list of Panels that you define in the config file. Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. For now the only `kind` is `timeseries`. The query has a `metric` and an `aggregation` (the values of a metric Monitor), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
+A Dashboard is a named list of Panels that you define in the config file. Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. The `kind` is `timeseries` or `logs`.
+
+A `timeseries` query has a `metric` and an `aggregation` (the values of a metric Monitor), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
+
+A `logs` query has only optional settings: `service`, `min_severity` (one of `trace`, `debug`, `info`, `warn`, `error` or `fatal`), `text` and `attributes`. It has no `by` and no step. The Panel shows the 20 newest matching lines and links to the Logs page.
 
 ```toml
 [[dashboards]]
@@ -801,6 +805,14 @@ title = "Latency p95"
 metric = "http.server.request.duration"
 aggregation = "p95"
 by = ["http.route"]
+
+[[dashboards.panels]]
+kind = "logs"
+title = "timonier errors"
+
+[dashboards.panels.query]
+service = "timonier"
+min_severity = "error"
 ```
 
 An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. A change to a Dashboard needs `sudo systemctl restart tinyobserve`, because a reload does not apply it.
