@@ -12,7 +12,7 @@
   --color-sev-info: #1d4ed8;
   --color-sev-warn: #8a4b00;
   --color-sev-error: #b3261e;
---color-ok: #17753a;
+  --color-ok: #17753a;
   --color-on-sev-error: #ffffff;
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
@@ -63,7 +63,7 @@
     --color-sev-info: #93b4ff;
     --color-sev-warn: #f0b45a;
     --color-sev-error: #ff8a80;
---color-ok: #6dd58c;
+    --color-ok: #6dd58c;
     --color-on-sev-error: #121418;
     --color-series-1: #8ab4f8;
     --color-series-2: #f0b45a;
