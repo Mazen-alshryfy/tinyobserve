@@ -502,13 +502,13 @@ h2 {
   gap: var(--space-3);
 }
 
-#chart-region {
+.chart-box {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
 }
 
-#chart {
+.chart {
   height: var(--chart-height);
   overflow: hidden;
   background: var(--color-bg);

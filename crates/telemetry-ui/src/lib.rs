@@ -6,6 +6,7 @@ const JS: &[u8] = include_bytes!("../assets/app.js");
 const FAVICON: &[u8] = include_bytes!("../assets/favicon.svg");
 const TRACES_JS: &[u8] = include_bytes!("../assets/traces.js");
 const TRACES_CSS: &[u8] = include_bytes!("../assets/traces.css");
+const CHARTS_JS: &[u8] = include_bytes!("../assets/charts.js");
 const UPLOT: &[u8] = include_bytes!("../assets/uplot.js");
 
 /// Returns the body and content type for an allowed path, `None` otherwise.
@@ -17,6 +18,7 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/app.js" => Some((JS, "text/javascript; charset=utf-8")),
         "/traces.js" => Some((TRACES_JS, "text/javascript; charset=utf-8")),
         "/traces.css" => Some((TRACES_CSS, "text/css; charset=utf-8")),
+        "/charts.js" => Some((CHARTS_JS, "text/javascript; charset=utf-8")),
         "/uplot.js" => Some((UPLOT, "text/javascript; charset=utf-8")),
         "/favicon.svg" => Some((FAVICON, "image/svg+xml")),
         _ => None,
@@ -37,6 +39,7 @@ mod tests {
             ("/app.js", "text/javascript; charset=utf-8"),
             ("/traces.js", "text/javascript; charset=utf-8"),
             ("/traces.css", "text/css; charset=utf-8"),
+            ("/charts.js", "text/javascript; charset=utf-8"),
             ("/uplot.js", "text/javascript; charset=utf-8"),
             ("/favicon.svg", "image/svg+xml"),
         ] {
@@ -64,7 +67,9 @@ mod tests {
 
     #[test]
     fn assets_reference_no_external_host() {
-        for body in [INDEX, CSS, JS, TRACES_JS, TRACES_CSS, FAVICON, UPLOT] {
+        for body in [
+            INDEX, CSS, JS, CHARTS_JS, TRACES_JS, TRACES_CSS, FAVICON, UPLOT,
+        ] {
             // A standalone SVG needs its xmlns, which is a name and not a request.
             let text = String::from_utf8_lossy(body)
                 .to_lowercase()
@@ -77,14 +82,14 @@ mod tests {
 
     #[test]
     fn assets_have_no_em_dash() {
-        for body in [INDEX, CSS, JS, TRACES_JS, TRACES_CSS, FAVICON] {
+        for body in [INDEX, CSS, JS, CHARTS_JS, TRACES_JS, TRACES_CSS, FAVICON] {
             assert!(!String::from_utf8_lossy(body).contains('\u{2014}'));
         }
     }
 
     #[test]
     fn script_uses_no_html_parsing_sink() {
-        for body in [JS, TRACES_JS, UPLOT] {
+        for body in [JS, CHARTS_JS, TRACES_JS, UPLOT] {
             let script = String::from_utf8_lossy(body);
             for sink in [
                 "innerHTML",
@@ -101,7 +106,7 @@ mod tests {
 
     #[test]
     fn assets_use_no_inline_style() {
-        for body in [INDEX, CSS, JS, TRACES_JS, TRACES_CSS] {
+        for body in [INDEX, CSS, JS, CHARTS_JS, TRACES_JS, TRACES_CSS] {
             let text = String::from_utf8_lossy(body);
             assert!(!text.contains("style=") && !text.contains("setAttribute(\"style\""));
         }
@@ -111,6 +116,7 @@ mod tests {
     fn assets_stay_within_budget() {
         assert!(INDEX.len() + CSS.len() + JS.len() + FAVICON.len() < 60 * 1024);
         assert!(TRACES_JS.len() + TRACES_CSS.len() < 40 * 1024);
+        assert!(CHARTS_JS.len() < 12 * 1024);
         assert!(UPLOT.len() < 56 * 1024);
         assert!(UPLOT.starts_with(b"/*! uPlot 1.6.32"));
     }
