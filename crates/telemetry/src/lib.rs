@@ -1102,6 +1102,7 @@ mod tests {
             self.searches.lock().unwrap().push((query, limit, after));
             std::future::ready(Ok(TracePage {
                 traces: Vec::new(),
+                cursors: Vec::new(),
                 next: None,
             }))
         }

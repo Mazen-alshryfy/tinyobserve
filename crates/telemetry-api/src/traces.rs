@@ -276,6 +276,16 @@ mod tests {
         };
         let json: Value = serde_json::from_slice(&encode_trace_page(TracePage {
             traces: vec![summary(Some(root), false), summary(None, true)],
+            cursors: vec![
+                Cursor {
+                    time_unix_nano: 5,
+                    sequence: 7,
+                },
+                Cursor {
+                    time_unix_nano: 4,
+                    sequence: 6,
+                },
+            ],
             next: Some(Cursor {
                 time_unix_nano: 5,
                 sequence: 7,
@@ -299,6 +309,7 @@ mod tests {
         assert_eq!(json["traces"][1]["incomplete"], true);
         let last: Value = serde_json::from_slice(&encode_trace_page(TracePage {
             traces: Vec::new(),
+            cursors: Vec::new(),
             next: None,
         }))
         .unwrap();
