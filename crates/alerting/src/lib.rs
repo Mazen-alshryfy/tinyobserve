@@ -35,7 +35,7 @@ pub struct Monitor {
     /// Unique name; identifies the monitor and its alerts.
     pub name: String,
     /// Metric aggregated on each evaluation.
-    pub query: MonitorQuery,
+    pub query: MetricMonitorQuery,
     /// Fires when this holds for the evaluated value.
     pub condition: Condition,
     /// Seconds between evaluations, at least 1.
@@ -62,7 +62,7 @@ fn yes() -> bool {
 /// Metric query of a monitor, run over the last complete step.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MonitorQuery {
+pub struct MetricMonitorQuery {
     /// Metric name.
     pub metric: String,
     /// Filters as scalar key-value pairs, kept sorted by key.
@@ -103,7 +103,7 @@ fn attributes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, AnyValue)>
         .collect())
 }
 
-impl MonitorQuery {
+impl MetricMonitorQuery {
     /// Builds the telemetry query for `[start_unix_nano, end_unix_nano)`, with `step_secs` converted to nanoseconds.
     #[must_use]
     pub fn to_metric_query(&self, start_unix_nano: u64, end_unix_nano: u64) -> MetricQuery {

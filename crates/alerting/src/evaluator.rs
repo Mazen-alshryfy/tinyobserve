@@ -460,7 +460,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{Comparison, Condition, MonitorQuery};
+    use crate::{Comparison, Condition, MetricMonitorQuery};
 
     const S: u64 = NANOS;
 
@@ -567,7 +567,7 @@ mod tests {
     fn monitor(for_evaluations: u32) -> Monitor {
         Monitor {
             name: "hot".into(),
-            query: MonitorQuery {
+            query: MetricMonitorQuery {
                 metric: "temp".into(),
                 attributes: Vec::new(),
                 by: vec!["host".into()],
