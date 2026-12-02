@@ -133,6 +133,7 @@ window.makeChart = (() => {
       const { query } = view;
       const span = query.when ?? "between " + between(nanos(query.span[0]), nanos(query.span[1]));
       const summary = `${query.title ? query.title + ". " : ""}Chart of ${query.name}, ${query.aggText}${query.by.length ? ", by " + query.by.join(", ") : ""}, ${span}, ${drawn.length} ${drawn.length === 1 ? "line" : "lines"}.`;
+      tableBox.setAttribute("aria-label", query.title ? query.title + ", data table" : "Data table");
       chart.setAttribute("aria-label", summary + " Values are in the data table below.");
       const range = (u, min, max) => {
         if (min === null) return [0, 1];

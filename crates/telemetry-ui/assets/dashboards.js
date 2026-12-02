@@ -2,6 +2,7 @@ window.routeDashboards = (() => {
   "use strict";
 
   const PARALLEL = 2;
+  const UNITS_WAIT_MS = 1500;
   let built = false;
   let controller = null;
   let dashboards = null;
@@ -89,7 +90,7 @@ window.routeDashboards = (() => {
   }
 
   function buildCard(panel, i) {
-    const title = Object.assign(el("h2", "", heading(panel)), { id: `panel-${i}-title` });
+    const title = Object.assign(el("h2", "", heading(panel)), { id: `panel-${i}-title`, tabIndex: -1 });
     const card = el("section", "panel");
     card.setAttribute("aria-labelledby", title.id);
     const loading = el("p", "status", "Loading chart…");
@@ -149,7 +150,7 @@ window.routeDashboards = (() => {
         return "failed";
       }
       const data = await response.json();
-      const metrics = await win.units;
+      const metrics = await Promise.race([win.units, new Promise((done) => setTimeout(() => done([]), UNITS_WAIT_MS))]);
       if (data.groups.length) await libs();
       if (signal.aborted) return "aborted";
       if (!data.groups.length) {
@@ -202,7 +203,9 @@ window.routeDashboards = (() => {
   async function rerun(p) {
     const { signal } = current;
     setState(p, "loading");
-    if ((await runPanel(p, signal)) !== "aborted") summarize();
+    if ((await runPanel(p, signal)) === "aborted") return;
+    p.card.querySelector("h2").focus();
+    summarize();
   }
 
   async function runAll(signal) {
