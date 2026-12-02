@@ -154,12 +154,27 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
                     .chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
         });
+    // A header line is never split on '=', so a value inside it cannot leak.
+    let section = line
+        .and_then(|line| text.lines().nth(line))
+        .map(str::trim)
+        .and_then(|source| source.strip_prefix('['))
+        .and_then(|header| header.trim_start_matches('[').split(']').next())
+        .map(str::trim)
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        });
     let mut message = match line {
         Some(line) => format!("invalid config at line {}: {reason}", line + 1),
         None => format!("invalid config: {reason}"),
     };
     if let Some(setting) = path.or(key) {
         let _ = write!(message, " (setting `{setting}`)");
+    } else if let Some(section) = section {
+        let _ = write!(message, " (section `{section}`)");
     }
     anyhow::anyhow!(message)
 }
@@ -214,6 +229,25 @@ mod tests {
         let err = parse_err("# caf\u{e9}\r\n[ingest]\r\ntokens = [\"secret\" \"x\"]\r\n");
         assert!(err.contains("line 3") && err.contains("`tokens`"), "{err}");
         assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn unknown_section_names_the_section_and_hides_values() {
+        let base = "[ingest]\ntokens = [\"a\"]\n[storage]\ndata_dir = \"/d\"\n";
+        let err = parse_err(&format!("{base}[extra]\nsecret = \"secret-abc\""));
+        assert!(
+            err.starts_with("invalid config at line 5: unknown setting (section `extra`)"),
+            "{err}"
+        );
+        assert!(!err.contains("secret"), "{err}");
+        let err = parse_err(&format!("{base}[a = secret-abc]"));
+        assert!(err.contains("line 5"), "{err}");
+        assert!(!err.contains("secret-abc"), "{err}");
+        let err = parse_err("[ingest.extra]\ntokens = [\"a\"]");
+        assert!(
+            err.contains("`ingest.extra`") || err.contains("`extra`"),
+            "{err}"
+        );
     }
 
     #[test]
