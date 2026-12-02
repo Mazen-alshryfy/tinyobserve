@@ -168,6 +168,22 @@ window.routeDashboards = (() => {
     setState(p, "failed");
   }
 
+  async function fetchPanel(p, path, request, signal, noun) {
+    const response = await post(path, request, signal);
+    if (response.status === 401) {
+      controller.abort();
+      showSignin(flag() ? SESSION_ENDED : "");
+      return "aborted";
+    }
+    if (!response.ok) {
+      const text = await sentence(response, noun);
+      if (signal.aborted) return "aborted";
+      fail(p, text);
+      return "failed";
+    }
+    return response;
+  }
+
   async function metricData(p, win, from, stepMs, signal) {
     const q = p.panel.query;
     const request = {
@@ -179,18 +195,8 @@ window.routeDashboards = (() => {
     };
     if (Object.keys(q.attributes).length) request.attributes = q.attributes;
     if (q.by.length) request.by = q.by;
-    const response = await post("/api/metrics/query", request, signal);
-    if (response.status === 401) {
-      controller.abort();
-      showSignin(flag() ? SESSION_ENDED : "");
-      return "aborted";
-    }
-    if (!response.ok) {
-      const text = await sentence(response);
-      if (signal.aborted) return "aborted";
-      fail(p, text);
-      return "failed";
-    }
+    const response = await fetchPanel(p, "/api/metrics/query", request, signal, "query");
+    if (typeof response === "string") return response;
     const data = await response.json();
     const metrics = await Promise.race([win.units, new Promise((done) => setTimeout(() => done([]), UNITS_WAIT_MS))]);
     if (signal.aborted) return "aborted";
@@ -263,18 +269,8 @@ window.routeDashboards = (() => {
     if (q.min_severity) request.min_severity = q.min_severity;
     if (q.text) request.text = q.text;
     if (Object.keys(q.attributes ?? {}).length) request.attributes = q.attributes;
-    const response = await post("/api/logs/search", request, signal);
-    if (response.status === 401) {
-      controller.abort();
-      showSignin(flag() ? SESSION_ENDED : "");
-      return "aborted";
-    }
-    if (!response.ok) {
-      const text = await sentence(response, "search");
-      if (signal.aborted) return "aborted";
-      fail(p, text);
-      return "failed";
-    }
+    const response = await fetchPanel(p, "/api/logs/search", request, signal, "search");
+    if (typeof response === "string") return response;
     const data = await response.json();
     if (signal.aborted) return "aborted";
     if (!data.logs.length) {
