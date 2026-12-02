@@ -1571,10 +1571,12 @@ fn searches_never_see_half_a_dropped_day() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let store = SqliteLogStore::start(&temp_dir("drop_stress")).unwrap();
-    let now = std::time::SystemTime::now()
+    let now: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_nanos() as u64;
+        .as_nanos()
+        .try_into()
+        .unwrap();
     let end = now + DAY;
     let resource = attrs("svc");
     block_on(telemetry::LogStore::append(
@@ -2880,7 +2882,11 @@ fn one_step_matches_the_wide_query(
     for k in [0, 1, 3, 5, 9] {
         let one = metric_query(start + k * step, start + (k + 1) * step, step, aggregation);
         let one = values(&aggregate(&dir, &one, 1000).unwrap());
-        assert_eq!(one, vec![wide[k as usize]], "{aggregation:?} step {k}");
+        assert_eq!(
+            one,
+            vec![wide[usize::try_from(k).unwrap()]],
+            "{aggregation:?} step {k}"
+        );
     }
 }
 
@@ -3541,7 +3547,7 @@ fn count_logs_cost() {
         .to_vec();
     let records: Vec<_> = (0..360_000u64)
         .map(|n| {
-            let mut r = record(DAY + n * STEP, &resources[n as usize % 3]);
+            let mut r = record(DAY + n * STEP, &resources[usize::try_from(n).unwrap() % 3]);
             r.severity_number = if n % 20 == 0 { 17 } else { 9 };
             r.body = Some(AnyValue::String(format!("{n:0>8} {}", "x".repeat(111))));
             r.attributes = vec![
