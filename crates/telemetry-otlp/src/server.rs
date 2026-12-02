@@ -149,6 +149,9 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
     if declared.is_some_and(|length: usize| length > MAX_BODY_BYTES) {
         return too_large();
     }
+    if let Err(err) = state.ingest.refuse_if_full() {
+        return ingest_reply(Err(err));
+    }
     let Ok(_permit) = Arc::clone(&state.permits).try_acquire_owned() else {
         return unavailable(14, "too many requests in flight", "1");
     };
@@ -167,6 +170,18 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
             Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
         }
     };
+    let line = empty_batch_line(
+        &mut state
+            .set_aside_logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        signal,
+        &batch,
+        Instant::now(),
+    );
+    if let Some(line) = line {
+        eprintln!("{line}");
+    }
     match batch {
         Batch::Logs(records) => {
             let result = state.ingest.logs(records, received).await;
@@ -334,6 +349,36 @@ fn traces_reply(result: Result<u64, IngestError>, invalid: u64) -> Reply {
     protobuf_response(StatusCode::OK, body.encode_to_vec())
 }
 
+fn empty_batch_line(
+    logged: &mut SetAsideLogged,
+    signal: Signal,
+    batch: &Batch,
+    now: Instant,
+) -> Option<String> {
+    let (empty, noun) = match batch {
+        Batch::Logs(records) => (records.is_empty(), "log records"),
+        Batch::Metrics(points, set_aside, _) => {
+            (points.is_empty() && *set_aside == 0, "data points")
+        }
+        Batch::Traces(spans, set_aside) => (spans.is_empty() && *set_aside == 0, "spans"),
+    };
+    if !empty {
+        return None;
+    }
+    let key = (String::new(), String::new(), signal.as_str());
+    if logged
+        .get(&key)
+        .is_some_and(|last| now.saturating_duration_since(*last) < SET_ASIDE_LOG_EVERY)
+    {
+        return None;
+    }
+    logged.insert(key, now);
+    Some(format!(
+        "empty {} batch: the request decoded to no {noun}, check the exporter payload",
+        signal.as_str()
+    ))
+}
+
 fn set_aside_lines(
     logged: &mut SetAsideLogged,
     metrics: Vec<SetAsideMetric>,
@@ -468,6 +513,11 @@ fn unauthorized() -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest, Gauge,
+        Metric, NumberDataPoint, ResourceLogs, ResourceMetrics, ScopeLogs, ScopeMetrics, metric,
+        number_data_point,
+    };
 
     fn retry_after(reply: &Reply) -> &str {
         reply.headers()[RETRY_AFTER].to_str().unwrap()
@@ -491,6 +541,129 @@ mod tests {
             kind,
             points: 3,
         }
+    }
+
+    fn decoded(signal: Signal, body: Vec<u8>) -> Batch {
+        decode_batch(signal, Bytes::from(body), false).unwrap()
+    }
+
+    #[test]
+    fn wrongly_nested_metrics_log_an_empty_batch() {
+        let scope = ScopeMetrics::default().encode_to_vec();
+        let mut resource = vec![0x9A, 0x06, u8::try_from(scope.len()).unwrap()];
+        resource.extend(scope);
+        let mut body = vec![0x0A, u8::try_from(resource.len()).unwrap()];
+        body.extend(resource);
+        let batch = decoded(Signal::Metrics, body);
+        assert!(matches!(&batch, Batch::Metrics(points, 0, _) if points.is_empty()));
+        assert_eq!(
+            empty_batch_line(&mut HashMap::new(), Signal::Metrics, &batch, Instant::now())
+                .as_deref(),
+            Some(
+                "empty metrics batch: the request decoded to no data points, check the exporter payload"
+            )
+        );
+    }
+
+    #[test]
+    fn empty_logs_and_traces_requests_log_an_empty_batch() {
+        let logs = decoded(
+            Signal::Logs,
+            ExportLogsServiceRequest::default().encode_to_vec(),
+        );
+        assert_eq!(
+            empty_batch_line(&mut HashMap::new(), Signal::Logs, &logs, Instant::now()).as_deref(),
+            Some(
+                "empty logs batch: the request decoded to no log records, check the exporter payload"
+            )
+        );
+        let traces = decoded(
+            Signal::Traces,
+            ExportTraceServiceRequest::default().encode_to_vec(),
+        );
+        assert_eq!(
+            empty_batch_line(&mut HashMap::new(), Signal::Traces, &traces, Instant::now())
+                .as_deref(),
+            Some("empty traces batch: the request decoded to no spans, check the exporter payload")
+        );
+    }
+
+    #[test]
+    fn non_empty_batches_log_nothing() {
+        let logs = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: None,
+                scope_logs: vec![ScopeLogs {
+                    scope: None,
+                    log_records: vec![crate::LogRecord::default()],
+                }],
+            }],
+        };
+        let batch = decoded(Signal::Logs, logs.encode_to_vec());
+        assert_eq!(
+            empty_batch_line(&mut HashMap::new(), Signal::Logs, &batch, Instant::now()),
+            None
+        );
+
+        let gauge = Metric {
+            name: "m".into(),
+            unit: String::new(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![NumberDataPoint {
+                    start_time_unix_nano: 0,
+                    time_unix_nano: 1,
+                    value: Some(number_data_point::Value::AsInt(1)),
+                    attributes: vec![],
+                    flags: 0,
+                }],
+            })),
+        };
+        let metrics = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: None,
+                scope_metrics: vec![ScopeMetrics {
+                    scope: None,
+                    metrics: vec![gauge],
+                }],
+            }],
+        };
+        let batch = decoded(Signal::Metrics, metrics.encode_to_vec());
+        assert_eq!(
+            empty_batch_line(&mut HashMap::new(), Signal::Metrics, &batch, Instant::now()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_batch_with_set_aside_items_logs_no_empty_line() {
+        let metrics = Batch::Metrics(vec![], 1, vec![]);
+        assert_eq!(
+            empty_batch_line(
+                &mut HashMap::new(),
+                Signal::Metrics,
+                &metrics,
+                Instant::now()
+            ),
+            None
+        );
+        let traces = Batch::Traces(vec![], 1);
+        assert_eq!(
+            empty_batch_line(&mut HashMap::new(), Signal::Traces, &traces, Instant::now()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_empty_batch_is_logged_once_a_minute_per_signal() {
+        let (mut logged, t0) = (HashMap::new(), Instant::now());
+        let batch = Batch::Traces(vec![], 0);
+        let mut line = |signal, batch: &Batch, secs| {
+            empty_batch_line(&mut logged, signal, batch, t0 + Duration::from_secs(secs))
+        };
+        assert!(line(Signal::Traces, &batch, 0).is_some());
+        assert_eq!(line(Signal::Traces, &batch, 59), None);
+        assert!(line(Signal::Logs, &Batch::Logs(vec![]), 59).is_some());
+        assert!(line(Signal::Traces, &batch, 60).is_some());
     }
 
     #[test]

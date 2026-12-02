@@ -392,6 +392,15 @@ impl<S> Ingest<S> {
                 .saturating_add(MAX_AHEAD_NANOS)
                 .min(i64::MAX as u64)
     }
+
+    /// Refuses with `Error::DiskFull`, counted, while the gate is full, so a caller can skip reading a Batch.
+    pub fn refuse_if_full(&self) -> Result<(), Error> {
+        if self.gate.is_full() {
+            self.counts.refused(&Error::DiskFull);
+            return Err(Error::DiskFull);
+        }
+        Ok(())
+    }
 }
 
 impl<S: MetricStore> Ingest<S> {
@@ -426,6 +435,9 @@ impl<S: MetricStore> Ingest<S> {
         if points.is_empty() {
             return Ok(0);
         }
+        if self.gate.is_full() {
+            return Err(Error::DiskFull);
+        }
         for point in &mut points {
             if point.time_unix_nano == 0 {
                 point.time_unix_nano = received_unix_nano;
@@ -440,9 +452,6 @@ impl<S: MetricStore> Ingest<S> {
         let out = (before - points.len()) as u64;
         if points.is_empty() {
             return Ok(out);
-        }
-        if self.gate.is_full() {
-            return Err(Error::DiskFull);
         }
         self.store.append(points).await?;
         Ok(out)
@@ -480,6 +489,9 @@ impl<S: TraceStore> Ingest<S> {
         if spans.is_empty() {
             return Ok(0);
         }
+        if self.gate.is_full() {
+            return Err(Error::DiskFull);
+        }
         for span in &mut spans {
             if span.start_time_unix_nano == 0 {
                 span.start_time_unix_nano = if span.end_time_unix_nano != 0 {
@@ -498,9 +510,6 @@ impl<S: TraceStore> Ingest<S> {
         let out = (before - spans.len()) as u64;
         if spans.is_empty() {
             return Ok(out);
-        }
-        if self.gate.is_full() {
-            return Err(Error::DiskFull);
         }
         self.store.append(spans).await?;
         Ok(out)
@@ -532,6 +541,9 @@ impl<S: LogStore> Ingest<S> {
         if records.is_empty() {
             return Ok(0);
         }
+        if self.gate.is_full() {
+            return Err(Error::DiskFull);
+        }
         for record in &mut records {
             record.time_unix_nano = [record.time_unix_nano, record.observed_time_unix_nano]
                 .into_iter()
@@ -547,9 +559,6 @@ impl<S: LogStore> Ingest<S> {
         let out = (before - records.len()) as u64;
         if records.is_empty() {
             return Ok(out);
-        }
-        if self.gate.is_full() {
-            return Err(Error::DiskFull);
         }
         self.store.append(records).await?;
         Ok(out)
@@ -793,14 +802,6 @@ mod tests {
     fn closed_gate_accepts_an_empty_batch() {
         let (result, _) = ingest_with(DiskGate::default(), Vec::new(), 9);
         result.unwrap();
-    }
-
-    #[test]
-    fn closed_gate_acknowledges_a_batch_with_only_out_of_window_records() {
-        let records = vec![log(i64::MAX as u64 + 1, 0)];
-        let (result, stored) = ingest_with(DiskGate::default(), records, 9);
-        assert_eq!(result.unwrap(), 1);
-        assert!(stored.is_empty());
     }
 
     const HOUR: u64 = 3_600_000_000_000;
@@ -1170,14 +1171,6 @@ mod tests {
         assert!(stored.is_empty());
     }
 
-    #[test]
-    fn closed_gate_acknowledges_a_batch_with_only_out_of_window_points() {
-        let points = vec![point(i64::MAX as u64 + 1, 0)];
-        let (result, stored) = ingest_points(DiskGate::default(), points, 9);
-        assert_eq!(result.unwrap(), 1);
-        assert!(stored.is_empty());
-    }
-
     type TraceCall = (TraceQuery, usize, Option<Cursor>);
 
     #[derive(Default)]
@@ -1450,14 +1443,6 @@ mod tests {
         assert!(stored.is_empty());
     }
 
-    #[test]
-    fn closed_gate_acknowledges_a_batch_with_only_out_of_window_spans() {
-        let spans = vec![span(1, i64::MAX as u64 + 1)];
-        let (result, stored) = ingest_spans(DiskGate::default(), spans, 9);
-        assert_eq!(result.unwrap(), 1);
-        assert!(stored.is_empty());
-    }
-
     struct FailingMetrics(fn() -> Error);
 
     impl MetricStore for FailingMetrics {
@@ -1516,6 +1501,22 @@ mod tests {
         let _ = poll_ready(failed.metrics(vec![point(1, 0)], 0, 9));
         let _ = poll_ready(failed.metrics(vec![point(1, 0)], 0, 9));
         assert_eq!(refused_counts(&failed.counts()), [0, 0, 2]);
+    }
+
+    #[test]
+    fn refusing_early_counts_a_disk_full_batch() {
+        let closed = Ingest::new(
+            MetricFake::default(),
+            DiskGate::default(),
+            Config::default(),
+        );
+        assert!(matches!(closed.refuse_if_full(), Err(Error::DiskFull)));
+        assert!(matches!(closed.refuse_if_full(), Err(Error::DiskFull)));
+        assert_eq!(refused_counts(&closed.counts()), [2, 0, 0]);
+
+        let open = Ingest::new(MetricFake::default(), DiskGate::open(), Config::default());
+        assert!(open.refuse_if_full().is_ok());
+        assert_eq!(refused_counts(&open.counts()), [0; 3]);
     }
 
     #[test]
