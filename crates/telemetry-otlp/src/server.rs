@@ -24,9 +24,9 @@ use tinyobserve_telemetry::{
 
 use crate::config::Config;
 use crate::{
-    DecodeError, ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
-    ExportTracePartialSuccess, ExportTraceServiceResponse, MAX_BODY_BYTES, MAX_NAMED_SET_ASIDE,
-    SetAsideMetric, Status,
+    DecodeError, ExportLogsPartialSuccess, ExportLogsServiceResponse, ExportMetricsPartialSuccess,
+    ExportMetricsServiceResponse, ExportTracePartialSuccess, ExportTraceServiceResponse,
+    MAX_BODY_BYTES, MAX_NAMED_SET_ASIDE, SetAsideMetric, Status,
 };
 
 const MAX_IN_FLIGHT: usize = 4;
@@ -40,6 +40,7 @@ struct State<S> {
     ingest: Ingest<S>,
     permits: Arc<Semaphore>,
     set_aside_logged: Mutex<SetAsideLogged>,
+    out_of_window_logged: Mutex<HashMap<Signal, Instant>>,
 }
 
 type SetAsideLogged = HashMap<(String, String, &'static str), Instant>;
@@ -78,6 +79,7 @@ pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static>(
         ingest,
         permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         set_aside_logged: Mutex::default(),
+        out_of_window_logged: Mutex::default(),
     });
     loop {
         let (stream, _) = accept_with_backoff(|| listener.accept()).await;
@@ -181,9 +183,14 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
         eprintln!("{line}");
     }
     match batch {
-        Batch::Logs(records) => ingest_reply(state.ingest.logs(records, received).await),
+        Batch::Logs(records) => {
+            let result = state.ingest.logs(records, received).await;
+            log_out_of_window(state, signal, &result);
+            logs_reply(result)
+        }
         Batch::Metrics(points, set_aside, named) => {
             let result = state.ingest.metrics(points, set_aside, received).await;
+            log_out_of_window(state, signal, &result);
             if result.is_ok() {
                 let lines = set_aside_lines(
                     &mut state
@@ -199,11 +206,94 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
             }
             metrics_reply(result, set_aside)
         }
-        Batch::Traces(spans, set_aside) => traces_reply(
-            state.ingest.traces(spans, set_aside, received).await,
-            set_aside,
-        ),
+        Batch::Traces(spans, set_aside) => {
+            let result = state.ingest.traces(spans, set_aside, received).await;
+            log_out_of_window(state, signal, &result);
+            traces_reply(result, set_aside)
+        }
     }
+}
+
+fn log_out_of_window<S>(state: &State<S>, signal: Signal, result: &Result<u64, IngestError>) {
+    let Ok(records) = result else { return };
+    let line = out_of_window_line(
+        &mut state
+            .out_of_window_logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        signal,
+        *records,
+        Instant::now(),
+    );
+    if let Some(line) = line {
+        eprintln!("{line}");
+    }
+}
+
+fn noun(signal: Signal) -> &'static str {
+    match signal {
+        Signal::Logs => "log records",
+        Signal::Metrics => "data points",
+        Signal::Traces => "spans",
+    }
+}
+
+fn out_of_window_line(
+    logged: &mut HashMap<Signal, Instant>,
+    signal: Signal,
+    records: u64,
+    now: Instant,
+) -> Option<String> {
+    if records == 0 {
+        return None;
+    }
+    if logged
+        .get(&signal)
+        .is_some_and(|last| now.saturating_duration_since(*last) < SET_ASIDE_LOG_EVERY)
+    {
+        return None;
+    }
+    logged.insert(signal, now);
+    Some(format!(
+        "set aside {records} {}: timestamp is older than the retention or more than 1h in the future",
+        noun(signal)
+    ))
+}
+
+const OUT_OF_WINDOW_REASON: &str =
+    "have a timestamp older than the retention or more than 1h in the future";
+
+/// The rejected total and message of a partial success, or `None` when nothing was set aside.
+fn partial_success(signal: Signal, parts: &[(u64, &str)]) -> Option<(i64, String)> {
+    let total: u64 = parts.iter().map(|(n, _)| n).sum();
+    if total == 0 {
+        return None;
+    }
+    let reasons: Vec<String> = parts
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, reason)| format!("{n} {reason}"))
+        .collect();
+    let message = format!("set aside {total} {}: {}", noun(signal), reasons.join("; "));
+    Some((i64::try_from(total).unwrap_or(i64::MAX), message))
+}
+
+// Only called after the commit, so the client never hears about a partial success that was lost.
+fn logs_reply(result: Result<u64, IngestError>) -> Reply {
+    let Ok(out) = result else {
+        return ingest_reply(result);
+    };
+    let Some((rejected, message)) = partial_success(Signal::Logs, &[(out, OUT_OF_WINDOW_REASON)])
+    else {
+        return ingest_reply(result);
+    };
+    let body = ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: rejected,
+            error_message: message,
+        }),
+    };
+    protobuf_response(StatusCode::OK, body.encode_to_vec())
 }
 
 enum Batch {
@@ -236,16 +326,24 @@ fn decode_batch(signal: Signal, body: Bytes, gzip: bool) -> Result<Batch, Decode
 }
 
 // Only called after the commit, so the client never hears about a partial success that was lost.
-fn traces_reply(result: Result<(), IngestError>, set_aside: u64) -> Reply {
-    if result.is_err() || set_aside == 0 {
+fn traces_reply(result: Result<u64, IngestError>, invalid: u64) -> Reply {
+    let Ok(out) = result else {
         return ingest_reply(result);
+    };
+    let parts = [
+        (invalid, "have a missing or invalid trace or span ID"),
+        (out, OUT_OF_WINDOW_REASON),
+    ];
+    let Some((rejected, error_message)) = partial_success(Signal::Traces, &parts) else {
+        return ingest_reply(result);
+    };
+    if invalid > 0 {
+        eprintln!("set aside {invalid} spans: trace or span ID is missing or invalid");
     }
-    let message = format!("set aside {set_aside} spans: trace or span ID is missing or invalid");
-    eprintln!("{message}");
     let body = ExportTraceServiceResponse {
         partial_success: Some(ExportTracePartialSuccess {
-            rejected_spans: i64::try_from(set_aside).unwrap_or(i64::MAX),
-            error_message: message,
+            rejected_spans: rejected,
+            error_message,
         }),
     };
     protobuf_response(StatusCode::OK, body.encode_to_vec())
@@ -317,30 +415,32 @@ fn set_aside_lines(
 }
 
 // Only called after the commit, so the client never hears about a partial success that was lost.
-fn metrics_reply(result: Result<(), IngestError>, set_aside: u64) -> Reply {
-    if result.is_err() || set_aside == 0 {
+fn metrics_reply(result: Result<u64, IngestError>, unsupported: u64) -> Reply {
+    let Ok(out) = result else {
         return ingest_reply(result);
-    }
-    let message = format!(
-        "set aside {set_aside} data points: exponential histograms and summaries are not supported"
-    );
+    };
+    let parts = [
+        (
+            unsupported,
+            "are exponential histograms or summaries, which are not supported",
+        ),
+        (out, OUT_OF_WINDOW_REASON),
+    ];
+    let Some((rejected, error_message)) = partial_success(Signal::Metrics, &parts) else {
+        return ingest_reply(result);
+    };
     let body = ExportMetricsServiceResponse {
         partial_success: Some(ExportMetricsPartialSuccess {
-            rejected_data_points: i64::try_from(set_aside).unwrap_or(i64::MAX),
-            error_message: message,
+            rejected_data_points: rejected,
+            error_message,
         }),
     };
     protobuf_response(StatusCode::OK, body.encode_to_vec())
 }
 
-fn ingest_reply(result: Result<(), IngestError>) -> Reply {
+fn ingest_reply(result: Result<u64, IngestError>) -> Reply {
     match result {
-        Ok(()) => accepted(),
-        Err(IngestError::TimestampOutOfRange) => refusal(
-            StatusCode::BAD_REQUEST,
-            3,
-            "malformed payload: timestamp out of range",
-        ),
+        Ok(_) => accepted(),
         Err(IngestError::StorageUnavailable) => unavailable(14, "writer is not available", "1"),
         Err(IngestError::WriteFailed(_)) => unavailable(14, "write failed", "1"),
         Err(IngestError::DiskFull) => unavailable(14, "disk is above its cap", "10"),
@@ -621,7 +721,7 @@ mod tests {
 
     #[test]
     fn set_aside_points_are_reported_as_a_partial_success() {
-        let reply = metrics_reply(Ok(()), 3);
+        let reply = metrics_reply(Ok(0), 3);
         assert_eq!(reply.status(), StatusCode::OK);
         assert_eq!(reply.headers()[CONTENT_TYPE], PROTOBUF);
         let response = ExportMetricsServiceResponse::decode(body_of(reply).as_slice()).unwrap();
@@ -632,7 +732,7 @@ mod tests {
 
     #[test]
     fn nothing_set_aside_is_an_empty_ok() {
-        let reply = metrics_reply(Ok(()), 0);
+        let reply = metrics_reply(Ok(0), 0);
         assert_eq!(reply.status(), StatusCode::OK);
         assert!(body_of(reply).is_empty());
     }
@@ -646,7 +746,7 @@ mod tests {
 
     #[test]
     fn set_aside_spans_are_reported_as_a_partial_success() {
-        let reply = traces_reply(Ok(()), 3);
+        let reply = traces_reply(Ok(0), 3);
         assert_eq!(reply.status(), StatusCode::OK);
         assert_eq!(reply.headers()[CONTENT_TYPE], PROTOBUF);
         let response = ExportTraceServiceResponse::decode(body_of(reply).as_slice()).unwrap();
@@ -657,7 +757,7 @@ mod tests {
 
     #[test]
     fn no_spans_set_aside_is_an_empty_ok() {
-        let reply = traces_reply(Ok(()), 0);
+        let reply = traces_reply(Ok(0), 0);
         assert_eq!(reply.status(), StatusCode::OK);
         assert!(body_of(reply).is_empty());
     }
@@ -709,5 +809,60 @@ mod tests {
             assert_eq!(accepted, 3);
             assert!(start.elapsed() >= 2 * ACCEPT_BACKOFF);
         });
+    }
+
+    #[test]
+    fn the_message_names_every_non_zero_reason() {
+        let reply = metrics_reply(Ok(2), 3);
+        let response = ExportMetricsServiceResponse::decode(body_of(reply).as_slice()).unwrap();
+        let partial = response.partial_success.unwrap();
+        assert_eq!(partial.rejected_data_points, 5);
+        assert_eq!(
+            partial.error_message,
+            "set aside 5 data points: 3 are exponential histograms or summaries, which are not \
+             supported; 2 have a timestamp older than the retention or more than 1h in the future"
+        );
+    }
+
+    #[test]
+    fn a_zero_reason_is_left_out_of_the_message() {
+        let reply = traces_reply(Ok(2), 0);
+        let response = ExportTraceServiceResponse::decode(body_of(reply).as_slice()).unwrap();
+        let partial = response.partial_success.unwrap();
+        assert_eq!(partial.rejected_spans, 2);
+        assert_eq!(
+            partial.error_message,
+            "set aside 2 spans: 2 have a timestamp older than the retention or more than 1h in the future"
+        );
+    }
+
+    #[test]
+    fn out_of_window_logs_are_reported_as_a_partial_success() {
+        let reply = logs_reply(Ok(4));
+        assert_eq!(reply.status(), StatusCode::OK);
+        let response = ExportLogsServiceResponse::decode(body_of(reply).as_slice()).unwrap();
+        assert_eq!(response.partial_success.unwrap().rejected_log_records, 4);
+        let reply = logs_reply(Ok(0));
+        assert!(body_of(reply).is_empty());
+        let reply = logs_reply(Err(IngestError::DiskFull));
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn out_of_window_is_logged_once_a_minute_per_signal() {
+        let (mut logged, t0) = (HashMap::new(), Instant::now());
+        let line = out_of_window_line(&mut logged, Signal::Logs, 2, t0);
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "set aside 2 log records: timestamp is older than the retention or more than 1h in the future"
+            )
+        );
+        let at = t0 + Duration::from_secs(59);
+        assert!(out_of_window_line(&mut logged, Signal::Logs, 2, at).is_none());
+        assert!(out_of_window_line(&mut logged, Signal::Traces, 1, at).is_some());
+        let at = t0 + Duration::from_mins(1);
+        assert!(out_of_window_line(&mut logged, Signal::Logs, 2, at).is_some());
+        assert!(out_of_window_line(&mut logged, Signal::Metrics, 0, at).is_none());
     }
 }

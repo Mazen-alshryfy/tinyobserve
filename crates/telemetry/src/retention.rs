@@ -40,6 +40,12 @@ impl Config {
         }
     }
 
+    /// Oldest unix nanosecond kept for `signal` at `now_unix_nano`.
+    pub(crate) fn cutoff(&self, signal: Signal, now_unix_nano: u64) -> u64 {
+        let days = u64::from(self.retention_days(signal).max(1));
+        now_unix_nano.saturating_sub(days.saturating_mul(NANOS_PER_DAY))
+    }
+
     /// Errors on a zero retention or a disk cap outside 1 to 99.
     pub fn validate(&self) -> Result<(), ConfigError> {
         for signal in Signal::ALL {
@@ -81,8 +87,7 @@ impl<S: PartitionStore> Retention<S> {
     pub async fn run(&self, now_unix_nano: u64) -> Result<(), Error> {
         let mut first = None;
         for signal in Signal::ALL {
-            let days = u64::from(self.config.retention_days(signal).max(1));
-            let cutoff = now_unix_nano.saturating_sub(days.saturating_mul(NANOS_PER_DAY));
+            let cutoff = self.config.cutoff(signal, now_unix_nano);
             if let Err(err) = self
                 .store
                 .drop_partitions_before(signal, cutoff, now_unix_nano)
