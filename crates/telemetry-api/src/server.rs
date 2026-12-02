@@ -343,7 +343,7 @@ async fn traces_search<S: TraceStore>(state: &State<S>, request: Request<Incomin
         state.config.search_timeout_secs,
         "search timed out",
         state.search.traces(query, limit, after),
-        encode_trace_page,
+        |page| encode_trace_page(page, MAX_RESPONSE_BYTES),
     )
     .await
 }

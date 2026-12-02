@@ -38,8 +38,8 @@ pub trait Alerts: Send + Sync + 'static {
 
 pub const MAX_BODY_BYTES: usize = 64 << 10;
 
-/// Most bytes of a log search response body. A single record that does not fit alone is
-/// still returned alone.
+/// Most bytes of a log search or trace search response body. A single first item that does not
+/// fit alone is still returned alone.
 pub const MAX_RESPONSE_BYTES: usize = 4 << 20;
 
 #[derive(Deserialize)]

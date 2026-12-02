@@ -132,17 +132,15 @@ fn span_json(span: &Span) -> Value {
     })
 }
 
-pub(crate) fn encode_trace_page(page: TracePage) -> Vec<u8> {
-    let traces: Vec<Value> = page
-        .traces
-        .iter()
-        .map(|summary| Value::Object(summary_json(summary, summary.incomplete)))
-        .collect();
-    let next_cursor = page
-        .next
-        .map(|cursor| format!("{}.{}", cursor.time_unix_nano, cursor.sequence));
-    serde_json::to_vec(&serde_json::json!({ "traces": traces, "next_cursor": next_cursor }))
-        .unwrap_or_default()
+pub(crate) fn encode_trace_page(page: TracePage, max_bytes: usize) -> Vec<u8> {
+    crate::encode_capped(
+        br#"{"traces":["#,
+        &page.traces,
+        &page.cursors,
+        page.next,
+        max_bytes,
+        |summary| Value::Object(summary_json(summary, summary.incomplete)),
+    )
 }
 
 pub(crate) fn encode_trace(trace: Trace) -> Vec<u8> {
@@ -274,23 +272,26 @@ mod tests {
             service: None,
             name: "GET /".into(),
         };
-        let json: Value = serde_json::from_slice(&encode_trace_page(TracePage {
-            traces: vec![summary(Some(root), false), summary(None, true)],
-            cursors: vec![
-                Cursor {
+        let json: Value = serde_json::from_slice(&encode_trace_page(
+            TracePage {
+                traces: vec![summary(Some(root), false), summary(None, true)],
+                cursors: vec![
+                    Cursor {
+                        time_unix_nano: 5,
+                        sequence: 7,
+                    },
+                    Cursor {
+                        time_unix_nano: 4,
+                        sequence: 6,
+                    },
+                ],
+                next: Some(Cursor {
                     time_unix_nano: 5,
                     sequence: 7,
-                },
-                Cursor {
-                    time_unix_nano: 4,
-                    sequence: 6,
-                },
-            ],
-            next: Some(Cursor {
-                time_unix_nano: 5,
-                sequence: 7,
-            }),
-        }))
+                }),
+            },
+            usize::MAX,
+        ))
         .unwrap();
         assert_eq!(json["next_cursor"], "5.7");
         assert_eq!(
@@ -307,13 +308,96 @@ mod tests {
         );
         assert_eq!(json["traces"][1]["root"], Value::Null);
         assert_eq!(json["traces"][1]["incomplete"], true);
-        let last: Value = serde_json::from_slice(&encode_trace_page(TracePage {
-            traces: Vec::new(),
-            cursors: Vec::new(),
-            next: None,
-        }))
+        let last: Value = serde_json::from_slice(&encode_trace_page(
+            TracePage {
+                traces: Vec::new(),
+                cursors: Vec::new(),
+                next: None,
+            },
+            usize::MAX,
+        ))
         .unwrap();
         assert_eq!(last, serde_json::json!({"traces": [], "next_cursor": null}));
+    }
+
+    fn cursor(n: u64) -> Cursor {
+        Cursor {
+            time_unix_nano: n,
+            sequence: n,
+        }
+    }
+
+    fn named(name: &str) -> TraceSummary {
+        summary(
+            Some(TraceRoot {
+                service: None,
+                name: name.into(),
+            }),
+            false,
+        )
+    }
+
+    fn encoded(traces: &[TraceSummary], next: Option<Cursor>, max_bytes: usize) -> Vec<u8> {
+        let cursors = (1..=traces.len() as u64).map(cursor).collect();
+        encode_trace_page(
+            TracePage {
+                traces: traces.to_vec(),
+                cursors,
+                next,
+            },
+            max_bytes,
+        )
+    }
+
+    fn parsed(body: &[u8]) -> Value {
+        serde_json::from_slice(body).unwrap()
+    }
+
+    #[test]
+    fn page_under_the_cap_is_encoded_whole() {
+        let traces = [named("a"), named("b")];
+        for next in [None, Some(cursor(9))] {
+            let expected = serde_json::json!({
+                "traces": traces.iter().map(|s| Value::Object(summary_json(s, s.incomplete))).collect::<Vec<_>>(),
+                "next_cursor": next.map(|c| format!("{}.{}", c.time_unix_nano, c.sequence)),
+            });
+            assert_eq!(parsed(&encoded(&traces, next, 1 << 20)), expected);
+        }
+    }
+
+    #[test]
+    fn cap_counts_the_trailing_cursor_exactly() {
+        let long = "x".repeat(200);
+        let traces = [named(&long), named(&long), named(&long)];
+        let two = encoded(&traces[..2], Some(cursor(2)), usize::MAX);
+
+        assert_eq!(parsed(&encoded(&traces, None, two.len())), parsed(&two));
+        let short = parsed(&encoded(&traces, None, two.len() - 1));
+        assert_eq!(short["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(short["next_cursor"], "1.1");
+    }
+
+    #[test]
+    fn last_item_uses_the_store_cursor() {
+        let long = "x".repeat(200);
+        let traces = [named(&long), named(&long)];
+        let full = encoded(&traces, None, usize::MAX);
+
+        let kept = parsed(&encoded(&traces, None, full.len()));
+        assert_eq!(kept["traces"].as_array().unwrap().len(), 2);
+        assert_eq!(kept["next_cursor"], Value::Null);
+        let cut = parsed(&encoded(&traces, None, full.len() - 1));
+        assert_eq!(cut["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(cut["next_cursor"], "1.1");
+    }
+
+    #[test]
+    fn an_oversized_first_summary_is_sent_alone_with_its_cursor() {
+        // intentional, same as log search: the first item is always kept so paging progresses
+        let traces = [named(&"x".repeat(200)), named("b")];
+        let body = parsed(&encoded(&traces, None, 10));
+        assert_eq!(body["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(body["next_cursor"], "1.1");
     }
 
     fn span() -> Span {
