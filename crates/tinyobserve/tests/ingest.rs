@@ -2048,3 +2048,65 @@ fn disk_cap_keeps_the_newest_day_when_every_day_is_old() {
     eventually(|| (!older.exists()).then_some(()));
     assert_eq!(server.day_files("logs"), ["1970-01-02.sqlite"]);
 }
+
+#[test]
+fn header_read_timeouts_are_not_logged_as_failures() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("header_timeout_log");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[ingest]\nlisten = \"127.0.0.1:0\"\ntokens = [\"secret\"]\nread_timeout_secs = 1\n\n[api]\nlisten = \"127.0.0.1:0\"\ntokens = [\"reader\"]\nread_timeout_secs = 1\n\n[storage]\ndata_dir = {:?}\n\n[telemetry]\ndisk_cap_percent = {TEST_DISK_CAP_PERCENT}\n",
+            dir.join("data").display().to_string()
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
+    command.arg("--config").arg(&config);
+    let (child, lines) = common::spawn(command);
+    let mut child = common::KillOnDrop(child);
+    let (ingest, api) = common::listening(&mut child, &lines, true);
+    let addrs = [ingest, api.unwrap()];
+
+    let idle: Vec<TcpStream> = addrs
+        .iter()
+        .map(|addr| TcpStream::connect(addr).unwrap())
+        .collect();
+    let keep_alive: Vec<TcpStream> = addrs
+        .iter()
+        .map(|addr| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .write_all(b"GET /v1/logs HTTP/1.1\r\nhost: tinyobserve\r\n\r\n")
+                .unwrap();
+            stream
+        })
+        .collect();
+    for stream in idle {
+        assert_closed_by_server(stream);
+    }
+    for mut stream in keep_alive {
+        stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        assert!(raw.starts_with(b"HTTP/1.1 "));
+    }
+
+    for addr in addrs {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(b"\0\r\n\r\n").unwrap();
+    }
+    let mut failures = Vec::new();
+    common::wait_for(&lines, common::TIMEOUT, |line| {
+        if line.starts_with("connection failed:") {
+            failures.push(line.to_string());
+        }
+        (failures.len() == 2).then_some(())
+    })
+    .expect("parse errors are still logged");
+    for line in failures {
+        assert!(!line.contains("timeout"), "{line}");
+    }
+}
