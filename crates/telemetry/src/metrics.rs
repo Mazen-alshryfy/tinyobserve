@@ -373,7 +373,7 @@ impl Aggregator {
         Ok(Self {
             query: query.clone(),
             limits,
-            steps: steps as usize,
+            steps: usize::try_from(steps).unwrap_or(usize::MAX),
             used: 0,
             series: HashMap::new(),
             groups: Vec::new(),
