@@ -1066,6 +1066,7 @@ if (PAGE === "logs") {
   search();
 } else if (PAGE === "traces") {
   readUrl();
+  updateSummary();
   syncRange();
   updateNav();
   showView("traces");
