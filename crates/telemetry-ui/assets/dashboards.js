@@ -244,10 +244,16 @@ window.routeDashboards = (() => {
     const failed = cards.filter((p) => p.state === "failed").length;
     const { win } = current;
     const span = win.when ?? "between " + between(nanos(win.start), nanos(win.end));
+    const count = (level) => document.querySelectorAll(`.tiles:not([hidden]) .tile-${level}`).length;
+    const counts = [[count("critical"), "critical"], [count("warn"), "warning"]]
+      .filter(([n]) => n)
+      .map(([n, word]) => `${n} ${word}`)
+      .join(", ");
+    const tail = counts ? ` ${counts}.` : "";
     setStatus(
       failed
-        ? `${cards.length - failed} of ${plural(cards.length, "panel")} loaded. ${failed} did not load.`
-        : `${plural(cards.length, "panel")}, ${span}. Times are in ${TZ}.`,
+        ? `${cards.length - failed} of ${plural(cards.length, "panel")} loaded. ${failed} did not load.${tail}`
+        : `${plural(cards.length, "panel")}, ${span}.${tail} Times are in ${TZ}.`,
     );
   }
 
