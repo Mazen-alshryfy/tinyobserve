@@ -225,6 +225,7 @@ warn_failed_generators() {
     code="$(docker inspect -f '{{.State.ExitCode}}' "$name")"
     [ "$code" = 0 ] || failed="$failed $name($code)"
   done
+  GEN_FAILED="$failed"
   [ -z "$failed" ] || echo "warning: generators exited non-zero:$failed" >&2
 }
 
@@ -292,19 +293,25 @@ queue_size() {
 
 drain() {
   local deadline=$((SECONDS + DRAIN_TIMEOUT)) prev="" cur
+  DRAIN_OK=1
   while :; do
     cur="$(sent_totals)"
     if [ "$cur" = "$prev" ] && [ "$(queue_size)" = 0 ]; then
       break
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
-      echo "warning: collector queue not drained after ${DRAIN_TIMEOUT}s" >&2
+      echo "collector queue not drained after ${DRAIN_TIMEOUT}s" >&2
+      DRAIN_OK=0
       break
     fi
     prev="$cur"
     sample_for "$SAMPLE_INTERVAL"
   done
   sample_for "$FLUSH_WAIT"
+  if [ "$(sent_totals)" != "$cur" ] || [ "$(queue_size)" != 0 ]; then
+    echo "collector still exporting after the flush wait" >&2
+    DRAIN_OK=0
+  fi
   collector_metrics > "$OUT/collector-metrics.txt"
   save_logs
 }
@@ -414,10 +421,51 @@ stored_sum() {
   echo "$STORED" | awk -v sig="$1" -v col="$2" '$1 == sig {s += $col} END {printf "%.0f", s}'
 }
 
+check_line() {
+  CHECKS="$CHECKS$(printf '%-4s %s' "$1" "$2")
+"
+  [ "$1" = PASS ] || DATA_OK=0
+}
+
+# Passes when $2 records over the whole duration reach 90% of the target rate $3 per second.
+rate_check() {
+  local detail
+  detail="$1 rate $(awk -v n="$2" -v t="$DURATION" 'BEGIN {printf "%.1f", n / t}')/s, target $3/s (at least 90%)"
+  if awk -v n="$2" -v t="$DURATION" -v g="$3" 'BEGIN {exit !(n / t >= 0.9 * g)}'; then
+    check_line PASS "$detail"
+  else
+    check_line FAIL "$detail"
+  fi
+}
+
+workload_checks() {
+  local series
+  if [ "$DRAIN_OK" = 1 ]; then
+    check_line PASS "collector drained: queue empty and counters stable after the flush wait"
+  else
+    check_line FAIL "collector did not drain: queue not empty or counters still moving"
+  fi
+  if [ -z "$GEN_FAILED" ]; then
+    check_line PASS "all generators exited 0"
+  else
+    check_line FAIL "generators exited non-zero:$GEN_FAILED"
+  fi
+  rate_check logs "$SENT_LOGS" "$((SOURCES * LOG_RATE))"
+  rate_check metrics "$SENT_METRICS" "$(awk -v n="$SOURCES" -v r="$METRIC_RATE" 'BEGIN {printf "%.1f", n * r}')"
+  rate_check spans "$SENT_SPANS" "$(awk -v n="$SOURCES" -v r="$TRACE_RATE" 'BEGIN {printf "%.1f", n * r}')"
+  series="$(echo "$STORED" | awk '$1 == "metrics" && $5 > m {m = $5} END {print m + 0}')"
+  if [ "$series" -ge 9000 ] && [ "$series" -le 11000 ]; then
+    check_line PASS "series named gen $series (largest day file), expected 9000 to 11000"
+  else
+    check_line FAIL "series named gen $series (largest day file), expected 9000 to 11000"
+  fi
+}
+
 verdicts() {
   local sig sent distinct
   MEMORY_OK=0
   DATA_OK=1
+  CHECKS=""
   PEAK_VS_ANON=""
   MAX_ANON="$(awk -F, 'NR > 1 && $4 > m {m = $4} END {printf "%.0f", m}' "$OUT/samples.csv")"
   if [ "$FINAL_PEAK" -le 209715200 ] && [ "$FINAL_OOM" = 0 ] && [ "$STOP_EXIT" = 0 ] && [ "$STOP_OOM" = false ]; then
@@ -432,6 +480,7 @@ verdicts() {
     [ "$distinct" -ge "$sent" ] || DATA_OK=0
   done
   [ "$SMOKE_OK" = 1 ] || DATA_OK=0
+  workload_checks
 }
 
 mib() {
@@ -502,6 +551,7 @@ summary() {
   echo "api smoke src-01: $SMOKE"
   echo "volume footprint: ${DU_KB} KiB (du -sk /data)"
   echo "== verdict =="
+  printf '%s' "$CHECKS"
   [ "$(sum_values "$REFUSED")" = 0 ] || echo "WARNING: ingest refused: $(sum_values "$REFUSED") batches"
   [ "$(sum_values "$SET_ASIDE")" = 0 ] || echo "WARNING: ingest set aside: $(sum_values "$SET_ASIDE") records"
   [ "$((FAILED_LOGS + FAILED_METRICS + FAILED_SPANS))" = 0 ] || echo "WARNING: collector send_failed is not 0"

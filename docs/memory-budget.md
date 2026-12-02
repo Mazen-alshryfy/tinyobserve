@@ -57,6 +57,8 @@ Every 10 seconds the script records these values in `samples.csv`:
 - `cpu.stat` gives CPU time (`usage_usec`) and throttling (`nr_periods`, `nr_throttled`, `throttled_usec`).
 - `docker stats` gives memory and CPU of tinyobserve and the collector. Docker subtracts inactive file cache, so its number is lower than `memory.current`.
 
+The script reads the peak just before the graceful stop, because the cgroup disappears when the container stops. It checks the shutdown itself through exit code 0 and `OOMKilled` false.
+
 The memory verdict is strict. It passes only when `memory.peak` is at most 200 MiB, `oom_kill` is 0, and a graceful `docker stop` ends with exit code 0 and `OOMKilled` false. The script prints anon next to the peak. When the peak is above 200 MiB but anon is not, the script says that page cache alone caused it, so the reader can judge that case.
 
 After the load, the script also reads the self-metrics of tinyobserve through `POST /api/metrics/query` (see [ADR 0014](adr/0014-self-metrics-are-written-straight-to-the-metrics-store.md)): `tinyobserve.ingest.refused`, `tinyobserve.ingest.set_aside`, `tinyobserve.storage.size` and `tinyobserve.disk.used`. A metric that is missing counts as 0 and the summary says so.
@@ -77,7 +79,16 @@ Then the helper opens every day file of each signal in read-only mode and counts
 - Metric points: distinct Series and time, for Series named `gen`.
 - Spans: distinct `trace_id` and `span_id`.
 
-The data verdict passes when, for all three signals, the distinct stored count is at least the confirmed count, and the API queries returned data. Delivery is at least once (see [ADR 0010](adr/0010-storage-failures-stop-the-process.md) and the collector retries), so a retry can store a record twice. The script reports duplicates as raw rows minus distinct rows. Duplicates are not a failure, but they can hide a lost record, so the summary prints them next to the counts.
+The data verdict passes only when all of these hold. The script prints each check with its numbers.
+
+- For all three signals, the distinct stored count is at least the confirmed count.
+- The API queries returned data.
+- The collector drained: after the generators stop, its queue is empty and its `sent` counters stop changing within 600 seconds, and both are still true after the 70 second flush wait. A timeout fails the verdict.
+- Every generator container exited with code 0.
+- For each signal, the collector confirmed at least 90% of the target rate over the run duration: 100 logs per second, 166.7 metric points per second and 50 Spans per second. This stops a run with a weak load from passing.
+- The number of Series named `gen` in the largest day file is between 9000 and 11000. A run that crosses UTC midnight splits Series over two files, so the script takes the largest file, not the sum.
+
+Delivery is at least once (see [ADR 0010](adr/0010-storage-failures-stop-the-process.md) and the collector retries), so a retry can store a record twice. The script reports duplicates as raw rows minus distinct rows. Duplicates are not a failure, but they can hide a lost record, so the summary prints them next to the counts.
 
 The summary prints a `WARNING` line when `send_failed` is above 0, when `tinyobserve.ingest.refused` is above 0, or when `tinyobserve.ingest.set_aside` is above 0. None of these is a failure by itself, and none is ignored.
 
@@ -85,10 +96,10 @@ The test has a limit. It counts records in the day files that the API reads, and
 
 ## 5. How this differs from the real VM
 
-- The test ran on Apple silicon (arm64). Memory use carries over to x86_64 in practice, but CPU speed does not. One eighth of a fast core is not one eighth of a vCPU on a small cloud VM.
+- The run records its host and Docker runtime in `run.txt`. On an arm64 host such as Apple silicon, memory use is expected to carry over to x86_64, but CPU speed does not. One eighth of a fast core is not one eighth of a vCPU on a small cloud VM.
 - The generators and the collector run outside the tinyobserve limit. On the real VM, tinyobserve, the collector and the operating system share the 1 GB.
-- Docker runs in a Linux VM on this host, with its own page cache behavior and its own kernel.
-- Other work ran on the machine during the test. This adds CPU contention, but tinyobserve is capped at 1/8 CPU in any case.
+- Docker can run in a Linux VM on the host, with its own page cache behavior and its own kernel.
+- Other workloads on the machine compete for CPU. tinyobserve is capped at 1/8 CPU in any case.
 - Only the cgroup of tinyobserve is limited and measured.
 - Traffic goes over TCP in a Docker network, not over loopback.
 
