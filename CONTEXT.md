@@ -49,7 +49,7 @@ _Avoid_: channel, integration, notifier, sink
 ### Dashboards
 
 **Dashboard**:
-A named, titled, ordered list of Panels with a default time range, defined in the config file and applied at startup. It will get at most one Variable.
+A named, titled, ordered list of Panels with a default time range, defined in the config file and reloaded on SIGHUP. It will get at most one Variable.
 _Avoid_: board, screen, view
 
 **Panel**:

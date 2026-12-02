@@ -168,7 +168,7 @@ A `400` that the metrics page maps to a field (wrong aggregation for the metric 
 |---|---|---|---|
 | Loading definitions | Nothing under the `<h1>` | "Loading dashboards…" | unchanged |
 | List, some Dashboards | The list | "2 dashboards." / "1 dashboard." | unchanged |
-| List, zero Dashboards | Notice "No dashboards yet" / "Dashboards are defined in the tinyobserve config file. See the commented example in deploy/config.example.toml, then restart tinyobserve." | empty | unchanged |
+| List, zero Dashboards | Notice "No dashboards yet" / "Dashboards are defined in the tinyobserve config file. See the commented example in deploy/config.example.toml, then reload tinyobserve." | empty | unchanged |
 | Unknown `name` | Notice "Dashboard not found" / "No dashboard is named {name} in the config. It may have been renamed." plus the "All dashboards" link | empty | unchanged |
 | Definitions failed | Error panel `role="alert"`, heading "Can't load the dashboards", the shared sentence for the response, "Try again" | "The dashboards did not load." | panel heading |
 | Panels loading | Cards as above | "Loading 3 panels…" | unchanged |
