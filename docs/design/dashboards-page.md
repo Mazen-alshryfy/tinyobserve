@@ -111,7 +111,7 @@ wide and narrow:
 - `<h1>` is the Dashboard title, visible, `--text-title`, `--weight-bold`. The nav still marks Dashboards as current.
 - Range form: the existing `.filters` row with the moved `range-field` and `custom-range` (as `moveFields()` does for metrics) and a secondary button "Update charts". There is no primary button: the view has no main action besides reading. Custom From and To take their own row, as on the other pages. The Variable `<select>` of a later story goes in this row, before Time range.
 - Panel grid: `display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4)`. Panels fill row by row in config order; an odd last Panel sits alone on the left.
-- Room for later kinds: a full-width Panel (logs) uses `grid-column: 1 / -1`; a run of value tiles goes in one full-width child with its own flex row. Neither is built now.
+- Room for later kinds: a full-width Panel (logs) uses `grid-column: 1 / -1`; a run of value tiles goes in one full-width child with its own flex row (see "Value tiles"). The logs Panel is not built yet.
 
 ### Dashboard view, narrow (below 48rem)
 
@@ -161,6 +161,121 @@ wide and narrow:
 | `401` | Whole page goes to the sign-in view | token input |
 
 A `400` that the metrics page maps to a field (wrong aggregation for the metric kind) shows in the panel as "The server refused the query: {error}. Fix this Panel in the config file." There is no field to point at.
+
+## Value tiles
+
+Story #183, "Show one number on a Dashboard". A `value` Panel shows one number per Group for the whole time range, with the metric's unit. Everything not said here works as for a `timeseries` Panel: the card, the queue of 2 queries, the units call, the status line, abort on a new range, `401`.
+
+### Job
+
+When I glance at a Dashboard, I want to read the state of my service as a number, so I can tell how it is doing without reading a chart.
+
+### Config and API shape
+
+- A new Panel kind with the same fields as `timeseries`: `{"kind": "value", "title": "Errors", "query": {"metric": "...", "aggregation": "rate", "by": [], "attributes": {}}}`. `title` is optional with the same fallback heading, "{metric}, {aggregation label}". It reads metrics only. #185 adds its thresholds next to `query` in this object.
+- The definitions endpoint returns it in config order, as is. No new endpoint.
+- The query is one `POST /api/metrics/query` with exactly one Step covering the range: `start_unix_nano` is the range start (no `alignStart()`), `end_unix_nano` the range end, `step_nanos` their difference. `autoStep()` is not used. The 31-day range cap keeps this valid.
+- The answer has one value per Group. The API already leaves out Groups with no value, so zero Groups means no data.
+
+### Anatomy
+
+The Panel is the unit of loading, error and retry, because it is one query. The tile is the unit of a value, because #185 colours one value. So one Panel card holds one tile per Group.
+
+```
++-- section.panel.value-panel ------------+
+| Errors                               h2 |
+| +-- li.tile -------+ +-- li.tile -----+ |
+| | route=/orders    | | route=/cart    | |   group label, only with `by`
+| | 1234 requests    | | 42 requests    | |   number, then unit
+| +------------------+ +----------------+ |
++-----------------------------------------+
+```
+
+- Card: the existing `section.panel` (border, `--radius`, `--space-3` padding, `--color-bg`), `<h2>` title, the same loading text, notice and error panel.
+- Tiles: a `<ul class="tiles">` in place of the chart box, `display: flex; flex-wrap: wrap; gap: var(--space-2)`. One `<li class="tile">` per Group, in the order the API returns them: `flex: 1 1 8rem; min-width: 0`, padding `--space-2` `--space-3`, `--radius`, `--color-surface` background, a flex column with gap `--space-1`.
+- Group label, only when `by` is set: the chart legend's group name (`key=value, key=value`, `(none)` for a null) in a `<span class="tile-label">`, `--font-mono`, `--text-small`, `--color-text-muted`, `overflow-wrap: anywhere`. Without `by` there is one tile and no label: the `<h2>` names it.
+- Value: one `<p class="tile-value">` holding the number in `--text-value`, `--weight-bold`, `--color-text`, then a space, then the unit in a `<span>` at `--text-base`, `--color-text-muted`. It is one text run, so it reads as "1234 requests". It may wrap between number and unit; the unit uses `overflow-wrap: anywhere`.
+- All Groups show. The API caps a Query at 100 Groups, and the Panel author chose the `by`.
+
+### Number and unit
+
+- Unit: as in "Units" of `metrics-page.md`: the `/names` unit, `{requests}` shown as `requests`, `1` and empty shown as nothing, `/s` added for `rate` (`per second` when there is no unit). No unit found (names call failed or timed out, or the metric has several units): the number shows alone.
+- Number: the chart format, 3 significant digits, `k`, `M`, `G` from 10,000. One change for tiles: from 1,000 to 9,999 the value is rounded to a whole number, so 1234 shows `1234`, not `1230`.
+- `0` is a real value and shows as `0`. No data never shows as `0` (see states).
+
+### Layout
+
+- A run of consecutive `value` Panels, in config order, goes into one `<div class="tile-row">` grid child with `grid-column: 1 / -1`, `display: flex; flex-wrap: wrap; gap: var(--space-3)`, and `--space-4` from `48rem` up to match the grid gap. A `timeseries` Panel between two runs splits them into two rows.
+- Each value card is a flex item, `flex: 1 1 14rem; min-width: 0`.
+- Wide (48rem and up): cards sit side by side, several per row, and wrap. A lone card stretches to the row width, its number on the left.
+- Narrow (below 48rem): at 320 px each card takes the full width; from about 30rem two fit. Tiles inside a card wrap the same way. 200% zoom gives the narrow layout.
+
+```
+wide:
+| +-- Errors -------+ +-- p95 latency ------------------+ +-- Up ---+ |
+| | [ 42 requests ] | | [route=/orders] [route=/cart]   | | [ 1 ]   | |
+| +-----------------+ | [ 1.18 s      ] [ 0.4 s       ] | +---------+ |
+|                     +---------------------------------+             |
+| +-- Request rate (timeseries) ---+ +-- Latency (timeseries) ---+    |
+```
+
+### States
+
+| State | Inside the card |
+|---|---|
+| Loading, queued | "Loading value…" in `.status` style. On a range change the previous tiles stay at `opacity: 0.6`, and the card has `aria-busy="true"`. |
+| Success | The tiles |
+| No data (zero Groups) | The Panel notice: "No data" / "Nothing recorded for {metric} between {range}. Try a wider time range." No tile, no `0`. |
+| Error | The Panel error panel with the heading "Can't load this value", the same sentences as a chart (including the `400` sentence "Fix this Panel in the config file."), and "Try again" for this Panel only. |
+| A Group value is `null` (not expected from the API) | That tile shows "No data" at `--text-base`, `--color-text-muted`, in place of the number. |
+
+Focus and disabled: a value card has no control except Try again. Nothing is disabled.
+
+### Accessibility
+
+- The card keeps `aria-labelledby` on its `<h2>`. Grouped tiles read as a list ("list, 3 items"), each item as its label then its value: "route=/orders", "1234 requests".
+- Tiles are not live regions. The page status line stays the only announcement, written once per load.
+- Contrast: value `--color-text` on `--color-surface` 15.2 / 13.3; unit and label `--color-text-muted` on `--color-surface` 6.2 / 7.2.
+- Focus order: unchanged, with the Try again of each failed value card in config order.
+- No horizontal scroll at 320 px or 200% zoom with a 100-character title, group name or unit, and a value like `-123 G requests/s`.
+
+### Room for #185 thresholds
+
+- The state belongs to one tile. #185 sets a class on `li.tile` (for example `tile-warn`) and adds a text level label inside the tile, after the group label and before the value, so colour is never the only cue. This story renders neither and reserves no space.
+- Colours come from tokens. There is no green token today, so #185 picks or adds one in `README.md`.
+- A Panel with no data has no tile, so it never has a threshold state.
+
+### Tokens
+
+One new token, added to `README.md`: `--text-value` `2rem`, the tile number. `--text-title` (1.25rem) is too close to the bold 1rem `<h2>` to lead the card. Also used: `--color-bg`, `--color-surface`, `--color-border`, `--color-text`, `--color-text-muted`, `--font-mono`, `--text-base`, `--text-small`, `--weight-bold`, `--space-1` to `--space-4`, `--radius`.
+
+### Copy
+
+| Element | Text |
+|---|---|
+| Loading | Loading value… |
+| Error heading | Can't load this value |
+| No data | No data / Nothing recorded for {metric} between {range}. Try a wider time range. |
+| `null` value in a tile | No data |
+
+### Affected surfaces
+
+Hints for the architect: the `Panel` enum and `validate_dashboards` in `telemetry` (a `Value` kind with the same query checks), the dashboard examples in `deploy/config.example.toml` and `docs/install.md`, `dashboards.js` (a `value` entry in `KINDS`, the tile row when cards are placed, the per-kind loading and error text), `dashboards.css` (tile row, card, tiles), `README.md` (token, done). `fmt` and `unitLabel` live inside `charts.js`. A value Panel needs no uPlot, so the architect decides whether to load `charts.js` alone or move the two helpers. Budget: `dashboards.js` with `dashboards.css` is at 14,220 B of 24 KiB.
+
+### UI acceptance criteria
+
+1. A `value` Panel without `by` shows one tile with one number for the whole range and the metric's unit (`/s` added for `rate`). Its request has `step_nanos` equal to `end_unix_nano - start_unix_nano`.
+2. A `value` Panel with `by` shows one tile per Group, each with its group label.
+3. Consecutive `value` Panels sit side by side in one full-width row at 48rem and up, wrap when they do not fit, and stack at 320 px. A `timeseries` Panel between them splits the row.
+4. No Group in range shows "No data" and the explanation, never `0`. A real `0` shows `0`.
+5. 1234 shows `1234`, 12345 shows `12.3 k`, 0.001234 shows `0.00123`.
+6. A failing value Panel shows "Can't load this value" with Try again, which reruns only that Panel.
+7. No horizontal scroll at 320 px or 200% zoom. The asset tests pass (budget, no `innerHTML`, no inline style, no em dash).
+
+### Open questions
+
+1. Not blocking, but it touches the success signal. "timonier's error count over the range" has no direct aggregation. For a counter, `rate` gives the average per second over the range and `last` gives the running total since the counter started. Neither is "errors in the last 6 hours". Accept `rate` for now, or add an `increase` aggregation in its own story?
+2. Not blocking. All Groups show, up to the API's 100. Cap the tiles (for example at 8, like chart lines) only if a real Dashboard needs it.
 
 ## Page states
 
@@ -248,4 +363,4 @@ Hints for the architect to verify:
 
 ## Out of scope
 
-Reload, `value` and `logs` Panels, thresholds, the Variable, auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels, a value tile row and a Variable control in the range row.
+Reload, `logs` Panels, thresholds (#185, see "Room for #185 thresholds"), the Variable, auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels and a Variable control in the range row.
