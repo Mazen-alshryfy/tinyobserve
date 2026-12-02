@@ -328,10 +328,7 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
             line.contains("keeping monitors: 2, connectors: 1"),
             "{line}"
         );
-        // a parse error names the setting on a later line, a validation error on this one
-        if !line.contains("alerting.connectors[0]") {
-            next_line_containing(&lines, "alerting.connectors[0]");
-        }
+        assert!(line.contains("alerting.connectors[0]"), "{line}");
     }
 
     write(monitor("m", "nope"));
@@ -339,6 +336,10 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     let line = next_line_containing(&lines, "config reload failed");
     assert!(
         line.contains("keeping monitors: 2, connectors: 1"),
+        "{line}"
+    );
+    assert!(
+        line.contains("alerting.monitors[0].connectors[0]"),
         "{line}"
     );
 
@@ -355,9 +356,28 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
         line.contains("keeping monitors: 2, connectors: 1"),
         "{line}"
     );
-    if !line.contains("alerting.monitors[2]") {
-        next_line_containing(&lines, "alerting.monitors[2]");
-    }
+    assert!(line.contains("alerting.monitors[2]"), "{line}");
+
+    let valid = connector("token_env = \"TINYOBSERVE_TEST_TOKEN\"")
+        + &monitor("m", "c")
+        + &monitor("n", "c");
+    fs::write(
+        &config,
+        format!("{base}[telemetry]\nlogs_retention_days = 0\n{valid}"),
+    )
+    .unwrap();
+    hangup();
+    let line = next_line_containing(&lines, "config reload failed");
+    assert!(
+        line.contains("keeping monitors: 2, connectors: 1"),
+        "{line}"
+    );
+    assert!(line.contains("telemetry.logs_retention_days"), "{line}");
+
+    fs::write(&config, format!("bogus = 1\n{base}{valid}")).unwrap();
+    hangup();
+    let line = next_line_containing(&lines, "config reload failed");
+    assert!(line.contains("`bogus`"), "{line}");
 
     let alive = child.try_wait().unwrap().is_none();
     assert!(alive, "the process died on SIGHUP");
