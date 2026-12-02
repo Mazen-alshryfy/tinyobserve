@@ -244,10 +244,7 @@ mod tests {
         assert!(err.contains("line 5"), "{err}");
         assert!(!err.contains("secret-abc"), "{err}");
         let err = parse_err("[ingest.extra]\ntokens = [\"a\"]");
-        assert!(
-            err.contains("`ingest.extra`") || err.contains("`extra`"),
-            "{err}"
-        );
+        assert!(err.contains("(section `ingest.extra`)"), "{err}");
     }
 
     #[test]
