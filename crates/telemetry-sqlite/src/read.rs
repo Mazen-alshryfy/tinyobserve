@@ -604,6 +604,7 @@ impl SqliteStore {
         let _guard = lock(&self.files);
         let empty = TracePage {
             traces: Vec::new(),
+            cursors: Vec::new(),
             next: None,
         };
         if query.start_unix_nano >= query.end_unix_nano {
@@ -620,6 +621,7 @@ impl SqliteStore {
         });
 
         let mut traces = Vec::new();
+        let mut cursors = Vec::new();
         let mut last_returned = None;
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         let mut work = Work::new(self.statement_deadline);
@@ -699,10 +701,12 @@ impl SqliteStore {
                             if traces.len() == limit {
                                 return Ok(TracePage {
                                     traces,
+                                    cursors,
                                     next: last_returned,
                                 });
                             }
                             last_returned = Some(here);
+                            cursors.push(here);
                             traces.push(summary);
                         }
                     }
@@ -711,12 +715,17 @@ impl SqliteStore {
                 if work.rows >= budget.rows || work.bytes >= budget.examined_bytes {
                     return Ok(TracePage {
                         traces,
+                        cursors,
                         next: Some(here),
                     });
                 }
             }
         }
-        Ok(TracePage { traces, next: None })
+        Ok(TracePage {
+            traces,
+            cursors,
+            next: None,
+        })
     }
 }
 

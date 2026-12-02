@@ -83,6 +83,9 @@ pub struct TraceSummary {
 pub struct TracePage {
     /// Traces of this page, newest first.
     pub traces: Vec<TraceSummary>,
+    /// Position of each trace in `traces`, same order and length. A search resumes strictly
+    /// after a cursor.
+    pub cursors: Vec<Cursor>,
     /// Where to resume the search.
     pub next: Option<Cursor>,
 }

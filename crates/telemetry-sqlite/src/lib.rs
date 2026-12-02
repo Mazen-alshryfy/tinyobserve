@@ -75,7 +75,7 @@ pub const MAX_METRIC_ROWS: usize = 2_000_000;
 const BASELINE_DAYS: u64 = 1;
 
 /// Limits per `search` call, counted in stored bytes. They bound reading, not the response:
-/// the API caps the encoded log search response itself.
+/// the API caps each encoded search and trace response itself.
 #[derive(Debug, Clone, Copy)]
 pub struct Budget {
     pub rows: usize,
