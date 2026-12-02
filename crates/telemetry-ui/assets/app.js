@@ -20,8 +20,8 @@ const BUSY_SENTENCES = {
 const $ = (id) => document.getElementById(id);
 const MAX_RANGE = 31 * 86400 * 1000;
 const ROW_CAP = 5000;
-const PAGE = { "/metrics": "metrics", "/traces": "traces" }[location.pathname] || "logs";
-const TITLES = { signin: "Sign in", logs: "Logs", metrics: "Metrics", traces: "Traces" };
+const PAGE = { "/metrics": "metrics", "/traces": "traces", "/dashboards": "dashboards" }[location.pathname] || "logs";
+const TITLES = { signin: "Sign in", logs: "Logs", metrics: "Metrics", traces: "Traces", dashboards: "Dashboards" };
 const state = { names: null, metrics: [], ran: false, controller: null, services: new Set(), query: null, last: null, cursor: null, count: 0, loading: false };
 
 function el(tag, className, text) {
@@ -81,6 +81,7 @@ function showView(name) {
   $("logs-view").hidden = name !== "logs";
   $("metrics-view").hidden = name !== "metrics";
   $("traces-view").hidden = name !== "traces";
+  $("dashboards-view").hidden = name !== "dashboards";
   document.title = TITLES[name] + " · tinyobserve";
 }
 
@@ -88,6 +89,7 @@ function showSignin(notice) {
   state.controller?.abort();
   state.names?.abort();
   window.routeTraces?.reset();
+  window.routeDashboards?.reset();
   showView("signin");
   $("signin-notice").hidden = !notice;
   $("signin-notice").textContent = notice || "";
@@ -137,7 +139,8 @@ async function signIn(event) {
       $(PAGE + "-title").focus();
       if (PAGE === "logs") search();
       else if (PAGE === "metrics") startMetrics();
-      else startTraces();
+      else if (PAGE === "traces") startTraces();
+      else startDashboards();
     }
   } catch (err) {
     fail("Error: " + NETWORK_ERROR);
@@ -404,7 +407,7 @@ function updateNav() {
   const params = rangeParams($("range").value, $("from").value, $("to").value);
   for (const link of document.querySelectorAll(".pages a")) {
     if (link.dataset.page === PAGE) link.setAttribute("aria-current", "page");
-    else link.search = params;
+    else link.search = link.dataset.page === "dashboards" ? "" : params;
   }
 }
 
@@ -794,6 +797,18 @@ function startTraces() {
   );
 }
 
+const DASHBOARDS_ERROR = "The dashboards page did not load. Reload the page, then try again.";
+
+function startDashboards() {
+  Promise.all([load("/dashboards.css", DASHBOARDS_ERROR), load("/dashboards.js", DASHBOARDS_ERROR)]).then(
+    () => window.routeDashboards(),
+    () => {
+      setStatus(DASHBOARDS_ERROR);
+      $("dashboards-status").focus();
+    },
+  );
+}
+
 function clearChart() {
   chart?.clear();
 }
@@ -875,6 +890,7 @@ $("signin-form").addEventListener("submit", signIn);
 $("signout-button").addEventListener("click", signOut);
 $("metrics-signout-button").addEventListener("click", signOut);
 $("traces-signout-button").addEventListener("click", signOut);
+$("dashboards-signout-button").addEventListener("click", signOut);
 $("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   search();
@@ -905,6 +921,10 @@ if (PAGE === "logs") {
   updateNav();
   showView("traces");
   startTraces();
+} else if (PAGE === "dashboards") {
+  updateNav();
+  showView("dashboards");
+  startDashboards();
 } else {
   moveFields();
   readUrl();
