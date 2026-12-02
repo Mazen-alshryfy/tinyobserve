@@ -512,7 +512,7 @@ The `[telemetry]` section sets how many days each signal is kept: `logs_retentio
 
 `disk_cap_percent` (80 by default, 1 to 99) is the share of the filesystem holding `storage.data_dir` that may be used. It is measured like `df`, so it is not a limit on the bytes tinyobserve itself writes. tinyobserve checks it at startup and every 10 seconds. Above the cap, it deletes the oldest UTC day of any signal first, with that day's files for all signals, until use is back under the cap. It never deletes today's data, even for a signal whose other days are gone. It also keeps the newest stored day of all signals when that day is more than 1 day behind today, so a clock set too far ahead cannot make it delete everything: it then deletes nothing more and the log says `disk cap refused`. Right after UTC midnight it can still delete yesterday. If nothing more can be deleted and the disk is still above the cap, collectors get 503 with `Retry-After: 10` and nothing is written. The collector exporter retries from its sending queue, and ingest resumes by itself once space is freed. Ingest is also refused until the first measurement succeeds. Use can pass the cap by up to 10 seconds of ingest, so leave margin.
 
-The unit sets `MemoryMax=256M`. This value is a starting point and has not been load tested. To change it:
+The unit sets `MemoryMax=256M`. This value is a starting point and has not been load tested. For memory measured in a container limited to 1 GB, see [memory-budget.md](memory-budget.md). To change it:
 
 ```sh
 sudo systemctl edit tinyobserve
@@ -769,4 +769,4 @@ This compiles in a Rust Alpine stage and builds for the host architecture. For a
 TINYOBSERVE_IMAGE=tinyobserve docker compose up -d --pull never
 ```
 
-To limit memory, add `mem_limit: 256m` to the service in Compose, or pass `--memory 256m` to `docker run`.
+To limit memory, add `mem_limit: 256m` to the service in Compose, or pass `--memory 256m` to `docker run`. [memory-budget.md](memory-budget.md) shows how much memory tinyobserve uses under a steady load.
