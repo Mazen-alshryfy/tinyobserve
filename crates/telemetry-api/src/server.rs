@@ -95,11 +95,13 @@ pub async fn run<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
                 let alerts = Arc::clone(&alerts);
                 async move { Ok::<_, Infallible>(handle(&state, alerts.as_ref(), request).await) }
             });
+            // An idle connection hitting the header read timeout is routine, not a failure.
             if let Err(err) = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(read_timeout)
                 .serve_connection(TokioIo::new(stream), service)
                 .await
+                && !err.is_timeout()
             {
                 eprintln!("connection failed: {err}");
             }
@@ -384,8 +386,8 @@ async fn alert_states<S, L: Alerts>(
     );
     match listing.await {
         Ok(Ok(body)) => json(StatusCode::OK, body),
-        Ok(Err(message)) => {
-            eprintln!("alerts failed: {message}");
+        Ok(Err(err)) => {
+            eprintln!("alerts failed: {err}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "alerts failed")
         }
         Err(_) => unavailable("alerts timed out"),
