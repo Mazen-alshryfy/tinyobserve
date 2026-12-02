@@ -91,15 +91,16 @@ window.routeDashboards = (() => {
 
   function buildCard(panel, i) {
     const title = Object.assign(el("h2", "", heading(panel)), { id: `panel-${i}-title`, tabIndex: -1 });
-    const card = el("section", "panel");
+    const value = panel.kind === "value";
+    const card = el("section", value ? "panel value-panel" : "panel");
     card.setAttribute("aria-labelledby", title.id);
-    const loading = el("p", "status", "Loading chart…");
+    const loading = el("p", "status", value ? "Loading value…" : "Loading chart…");
     const notice = Object.assign(el("div", "notice"), { hidden: true });
     notice.append(el("h3", "", "No data"), el("p"));
     const error = Object.assign(el("div", "error-panel"), { hidden: true });
     const retry = Object.assign(el("button", "button", "Try again"), { type: "button" });
-    error.append(el("h3", "", "Can't load this chart"), el("p"), retry);
-    const box = Object.assign(el("div", "panel-chart"), { hidden: true });
+    error.append(el("h3", "", value ? "Can't load this value" : "Can't load this chart"), el("p"), retry);
+    const box = Object.assign(value ? el("ul", "tiles") : el("div", "panel-chart"), { hidden: true });
     card.append(title, loading, notice, error, box);
     const p = { panel, card, loading, notice, error, box, chart: null, state: "loading" };
     retry.addEventListener("click", () => rerun(p));
@@ -112,7 +113,10 @@ window.routeDashboards = (() => {
     p.loading.hidden = state !== "loading";
     p.notice.hidden = state !== "empty";
     p.error.hidden = state !== "failed";
-    if (state === "empty" || state === "failed") p.chart?.clear();
+    if (state === "empty" || state === "failed") {
+      p.chart?.clear();
+      p.box.hidden = true;
+    }
   }
 
   async function sentence(response) {
@@ -184,6 +188,32 @@ window.routeDashboards = (() => {
       setState(p, "ok");
       return "ok";
     },
+    async value(p, win, signal) {
+      const { query: q } = p.panel;
+      const got = await metricData(p, win, win.start, win.end - win.start, signal);
+      if (typeof got === "string") return got;
+      await load("/charts.js", LIB_ERROR);
+      if (signal.aborted) return "aborted";
+      const unit = makeChart.unitLabel(got.unit, q.aggregation);
+      const tiles = got.data.groups.map((g) => {
+        const tile = el("li", "tile");
+        if (q.by.length) tile.append(el("span", "tile-label", makeChart.groupName(g.labels, q.metric)));
+        const text = el("p", "tile-value");
+        const v = g.values[0];
+        if (v === null) {
+          text.append(el("span", "", "No data"));
+        } else {
+          text.append(Math.abs(v) >= 1e3 && Math.abs(v) < 1e4 ? String(Math.round(v)) : makeChart.fmt(v, ""));
+          if (unit) text.append(" ", el("span", "", unit));
+        }
+        tile.append(text);
+        return tile;
+      });
+      p.box.replaceChildren(...tiles);
+      p.box.hidden = false;
+      setState(p, "ok");
+      return "ok";
+    },
   };
 
   async function runPanel(p, signal) {
@@ -251,7 +281,17 @@ window.routeDashboards = (() => {
     body.form.hidden = false;
     applyRange(found);
     cards = found.panels.map(buildCard);
-    body.grid.replaceChildren(...cards.map((p) => p.card));
+    const nodes = [];
+    for (const p of cards) {
+      if (p.panel.kind !== "value") {
+        nodes.push(p.card);
+        continue;
+      }
+      let row = nodes.at(-1);
+      if (!row?.classList.contains("tile-row")) nodes.push((row = el("div", "tile-row")));
+      row.append(p.card);
+    }
+    body.grid.replaceChildren(...nodes);
     body.grid.hidden = !cards.length;
     if (cards.length) {
       reload();
