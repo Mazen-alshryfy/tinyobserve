@@ -367,12 +367,12 @@ jobs:
 
           wait_ready() {
             curl --silent --show-error --fail --output /dev/null \
-              --retry 30 --retry-delay 1 --retry-connrefused \
+              --retry 30 --retry-delay 1 --retry-all-errors \
               http://127.0.0.1:8080/
           }
           post_record() {
             curl --silent --show-error --fail --output /dev/null \
-              --retry 10 --retry-delay 1 --retry-connrefused \
+              --retry 10 --retry-delay 1 --retry-all-errors \
               --header "Authorization: Bearer $ingest" \
               --header 'Content-Type: application/x-protobuf' \
               --data-binary @rec.bin \
