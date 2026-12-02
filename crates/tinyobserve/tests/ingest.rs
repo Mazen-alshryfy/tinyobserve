@@ -414,8 +414,8 @@ fn valid_token_is_accepted_and_stored() {
 #[test]
 fn every_configured_token_is_accepted() {
     let server = Server::start("two_tokens");
-    let body = timonier_batch(&[&unique_id()]);
     for token in ["Bearer secret", "Bearer other"] {
+        let body = timonier_batch(&[&unique_id()]);
         let response = server.post(&[("authorization", token), PROTO], &body);
         assert_eq!(response.status, 200);
     }
