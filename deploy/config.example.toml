@@ -49,3 +49,18 @@ disk_cap_percent = 80
 #
 #[alerting.monitors.query.attributes]
 #state = "user"
+
+# Optional. Dashboards of charts for the web UI. A change needs a restart.
+#[[dashboards]]
+#name = "timonier"
+#title = "timonier overview"
+#range = "6h"
+#
+#[[dashboards.panels]]
+#kind = "timeseries"
+#title = "Latency p95"
+#
+#[dashboards.panels.query]
+#metric = "http.server.request.duration"
+#aggregation = "p95"
+#by = ["http.route"]

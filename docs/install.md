@@ -783,6 +783,28 @@ Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any ch
 
 On a manual install, fetch the new unit file from the release when you upgrade, and run `sudo systemctl daemon-reload`. Without it, `reload` does not copy the config.
 
+### Dashboards
+
+A Dashboard is a named list of Panels that you define in the config file. Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. For now the only `kind` is `timeseries`. The query has a `metric` and an `aggregation` (the values of a metric Monitor), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
+
+```toml
+[[dashboards]]
+name = "timonier"
+title = "timonier overview"
+range = "6h"
+
+[[dashboards.panels]]
+kind = "timeseries"
+title = "Latency p95"
+
+[dashboards.panels.query]
+metric = "http.server.request.duration"
+aggregation = "p95"
+by = ["http.route"]
+```
+
+An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. A change to a Dashboard needs `sudo systemctl restart tinyobserve`, because a reload does not apply it.
+
 ## 8. Upgrade
 
 Download a newer `.deb` as in section 1 and install it:

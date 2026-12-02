@@ -643,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn example_with_alerting_uncommented_parses() {
+    fn example_uncommented_parses() {
         let text: String = EXAMPLE
             .replace("replace-with-", "own-")
             .lines()
@@ -657,5 +657,6 @@ mod tests {
         let config = Config::parse_with_env(&text, env).unwrap();
         assert_eq!(config.alerting.monitors.len(), 1);
         assert_eq!(config.alerting.connectors.len(), 1);
+        assert_eq!(config.dashboards.len(), 1);
     }
 }
