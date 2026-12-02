@@ -2407,6 +2407,135 @@ fn examined_bytes_end_a_page_after_the_candidate_finishes() {
     assert_eq!(trace_ids(&pages), [2, 1]);
 }
 
+fn with_x(span: Span, value: &str) -> Span {
+    Span {
+        attributes: vec![kv("x", Some(AnyValue::String(value.into())))],
+        ..span
+    }
+}
+
+fn x_is(value: &str) -> TraceQuery {
+    TraceQuery {
+        attributes: vec![("x".into(), AnyValue::String(value.into()))],
+        ..tquery(0, 100)
+    }
+}
+
+#[test]
+fn an_attribute_must_hold_on_the_same_span_as_the_service() {
+    let (_, store) = trace_store(
+        "ts_attr_same_span",
+        vec![
+            with_x(tspan(1, 1, 10, 11, 0, &attrs("a")), "1"),
+            Span {
+                attributes: Vec::new(),
+                ..tspan(1, 2, 20, 21, 0, &attrs("b"))
+            },
+        ],
+    );
+    let ids = |query: &TraceQuery| trace_ids(&trace_pages(&store, query, 10, WIDE));
+    let on_b = TraceQuery {
+        service: Some("b".into()),
+        ..x_is("1")
+    };
+    assert!(ids(&on_b).is_empty());
+    assert_eq!(ids(&x_is("1")), [1]);
+    let on_a = TraceQuery {
+        service: Some("a".into()),
+        ..x_is("1")
+    };
+    assert_eq!(ids(&on_a), [1]);
+}
+
+#[test]
+fn an_attribute_filter_pages_and_ignores_non_matching_spans_above_the_cursor() {
+    let r = attrs("svc");
+    let (_, store) = trace_store(
+        "ts_attr_paging",
+        vec![
+            Span {
+                attributes: Vec::new(),
+                ..tspan(1, 1, 30, 31, 0, &r)
+            },
+            with_x(tspan(2, 1, 20, 21, 0, &r), "1"),
+            with_x(tspan(1, 2, 10, 11, 0, &r), "1"),
+        ],
+    );
+    let pages = trace_pages(&store, &x_is("1"), 1, WIDE);
+    assert_eq!(trace_ids(&pages), [2, 1]);
+}
+
+#[test]
+fn a_resource_attribute_is_not_a_span_attribute() {
+    let mut resource = vec![kv("x", Some(AnyValue::String("1".into())))];
+    resource.push(kv("service.name", Some(AnyValue::String("svc".into()))));
+    let (_, store) = trace_store(
+        "ts_attr_resource",
+        vec![tspan(1, 1, 10, 11, 0, &Arc::from(resource))],
+    );
+    assert!(trace_ids(&trace_pages(&store, &x_is("1"), 10, WIDE)).is_empty());
+}
+
+fn big_x(trace: u8, id: u8, start: u64) -> Span {
+    with_x(
+        tspan(trace, id, start, start + 1, 0, &attrs("svc")),
+        &"1".repeat(10_000),
+    )
+}
+
+#[test]
+fn span_attributes_are_charged_to_the_byte_budget_only_when_filtered() {
+    let (_, store) = trace_store("ts_attr_bytes", vec![big_x(1, 1, 10), big_x(2, 1, 20)]);
+    let budget = Budget {
+        examined_bytes: 5_000,
+        ..WIDE
+    };
+    let filtered = TraceQuery {
+        attributes: vec![("x".into(), AnyValue::String("1".repeat(10_000)))],
+        ..tquery(0, 100)
+    };
+    let pages = trace_pages(&store, &filtered, 10, budget);
+    assert_eq!(trace_ids(&pages), [2, 1]);
+    assert!(pages.len() > 1);
+    let pages = trace_pages(&store, &tquery(0, 100), 10, budget);
+    assert_eq!(trace_ids(&pages), [2, 1]);
+    assert_eq!(pages.len(), 1);
+}
+
+#[test]
+fn the_cursor_lookback_charges_span_attributes_when_filtered() {
+    let (_, store) = trace_store(
+        "ts_attr_lookback",
+        vec![
+            big_x(1, 1, 30),
+            with_x(tspan(1, 2, 10, 11, 0, &attrs("svc")), &"1".repeat(10_000)),
+        ],
+    );
+    let budget = Budget {
+        examined_bytes: 15_000,
+        ..WIDE
+    };
+    let after = Some(Cursor {
+        time_unix_nano: 30,
+        sequence: 1,
+    });
+    let first = |query: &TraceQuery| {
+        store
+            .search_traces(query, 10, after, budget, || false)
+            .unwrap()
+    };
+    let filtered = TraceQuery {
+        attributes: vec![("x".into(), AnyValue::String("1".repeat(10_000)))],
+        ..tquery(0, 100)
+    };
+    let page = first(&filtered);
+    assert!(page.traces.is_empty());
+    assert!(page.next.is_some());
+    let page = first(&tquery(0, 100));
+    assert!(page.traces.is_empty());
+    assert_eq!(page.next, None);
+}
+
 #[test]
 fn a_trace_bigger_than_the_row_budget_still_progresses() {
     let r = attrs("svc");
