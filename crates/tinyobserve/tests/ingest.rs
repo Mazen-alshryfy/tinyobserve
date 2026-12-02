@@ -474,6 +474,21 @@ fn out_of_window_logs_are_set_aside_and_the_rest_stored() {
 }
 
 #[test]
+fn a_30_day_spread_of_logs_keeps_only_the_retention() {
+    let server = Server::start("log_spread");
+    let now = now_nanos();
+    let records = (0..30)
+        .map(|k| timonier_record(k, &unique_id(), now - k as u64 * DAY - HOUR, 0))
+        .collect();
+    assert_eq!(
+        log_partial_success(&server.post_valid(&export(records))).0,
+        23
+    );
+    assert!(server.day_files("logs").len() <= 8);
+    assert_eq!(server.stored().len(), 7);
+}
+
+#[test]
 fn gzip_body_is_accepted_and_stored() {
     let server = Server::start("gzip");
     let id = unique_id();
@@ -1127,6 +1142,28 @@ fn partial_success(response: &Response) -> (i64, String) {
 }
 
 #[test]
+fn out_of_window_points_are_set_aside_and_the_rest_stored() {
+    let server = Server::start("out_of_window_points");
+    let now = now_nanos();
+    let body = export_metrics(vec![resource_metrics(
+        "timonier",
+        vec![
+            gauge_metric("window.now", now, 1),
+            gauge_metric("window.old", 1_000_000_000, 2),
+            gauge_metric("window.future", now + 2 * HOUR, 3),
+        ],
+    )]);
+    assert_eq!(partial_success(&server.post_metrics(&body)).0, 2);
+    let stored = server.stored_points();
+    let names: Vec<&str> = stored
+        .iter()
+        .map(|point| &*point.name)
+        .filter(|name| name.starts_with("window."))
+        .collect();
+    assert_eq!(names, ["window.now"]);
+}
+
+#[test]
 fn timonier_metrics_are_stored_with_none_set_aside() {
     let server = Server::start("metrics_stored");
     let response = server.post_metrics(&timonier_metrics(now_nanos()));
@@ -1404,6 +1441,24 @@ fn trace_partial_success(response: &Response) -> (i64, String) {
     let reply = ExportTraceServiceResponse::decode(response.body.as_slice()).unwrap();
     let partial = reply.partial_success.unwrap();
     (partial.rejected_spans, partial.error_message)
+}
+
+#[test]
+fn out_of_window_spans_are_set_aside_and_the_rest_stored() {
+    let server = Server::start("out_of_window_spans");
+    let now = now_nanos();
+    let body = export_traces(vec![resource_spans(
+        "timonier",
+        vec![
+            span(1, 1, 0, now),
+            span(1, 2, 0, 1_000_000_000),
+            span(1, 3, 0, now + 2 * HOUR),
+        ],
+    )]);
+    assert_eq!(trace_partial_success(&server.post_traces(&body)).0, 2);
+    let stored = server.stored_spans(&[1; 16]);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].span_id, [1; 8]);
 }
 
 fn one_span_batch(trace: u8, id: u8, start: u64) -> Vec<u8> {
