@@ -384,8 +384,8 @@ async fn alert_states<S, L: Alerts>(
     );
     match listing.await {
         Ok(Ok(body)) => json(StatusCode::OK, body),
-        Ok(Err(message)) => {
-            eprintln!("alerts failed: {message}");
+        Ok(Err(err)) => {
+            eprintln!("alerts failed: {err}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "alerts failed")
         }
         Err(_) => unavailable("alerts timed out"),
