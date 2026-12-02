@@ -1297,6 +1297,7 @@ fn start_with_a_dashboard() -> SocketAddr {
             by: vec!["route".into()],
             attributes: [("ok".to_string(), Scalar::Bool(true))].into(),
         },
+        thresholds: None,
     });
     let dashboard = |name: &str| Dashboard {
         name: name.into(),

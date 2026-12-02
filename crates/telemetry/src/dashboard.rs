@@ -63,6 +63,33 @@ pub struct TimeseriesPanel {
     pub title: Option<String>,
     /// What the Panel draws.
     pub query: PanelQuery,
+    /// Limits that colour a value Panel; refused on a timeseries Panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thresholds: Option<Thresholds>,
+}
+
+/// Where a value tile turns Warning or Critical.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Thresholds {
+    /// Limit of the Warning level, in the unit of the raw query result.
+    pub warn: Option<f64>,
+    /// Limit of the Critical level, in the unit of the raw query result.
+    pub critical: Option<f64>,
+    /// Which direction is bad.
+    #[serde(default)]
+    pub worse: Worse,
+}
+
+/// The direction in which a number gets worse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Worse {
+    /// A higher number is worse.
+    #[default]
+    Higher,
+    /// A lower number is worse.
+    Lower,
 }
 
 /// The metric a Panel draws. The browser picks the step from the time range.
@@ -90,7 +117,7 @@ pub struct DashboardError {
     problem: &'static str,
 }
 
-/// Checks the Dashboards of a config: names are unique and not empty, titles and metrics are not empty.
+/// Checks the Dashboards of a config: names are unique and not empty, titles and metrics are not empty, thresholds only sit on value panels and are ordered.
 ///
 /// # Errors
 /// Returns the first setting that is refused.
@@ -114,6 +141,7 @@ pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardErro
             return Err(refuse("title".into(), "must not be empty"));
         }
         for (j, panel) in dashboard.panels.iter().enumerate() {
+            let is_value = matches!(panel, Panel::Value(_));
             let (Panel::Timeseries(panel) | Panel::Value(panel)) = panel;
             if panel.title.as_deref() == Some("") {
                 return Err(refuse(format!("panels[{j}].title"), "must not be empty"));
@@ -130,6 +158,47 @@ pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardErro
                     format!("panels[{j}].query.by[{k}]"),
                     "repeats an earlier entry",
                 ));
+            }
+            if let Some(thresholds) = &panel.thresholds {
+                if !is_value {
+                    return Err(refuse(
+                        format!("panels[{j}].thresholds"),
+                        "are only allowed on value panels",
+                    ));
+                }
+                if thresholds.warn.is_none() && thresholds.critical.is_none() {
+                    return Err(refuse(
+                        format!("panels[{j}].thresholds"),
+                        "need warn or critical",
+                    ));
+                }
+                for (name, limit) in [("warn", thresholds.warn), ("critical", thresholds.critical)]
+                {
+                    if limit.is_some_and(|v| !v.is_finite()) {
+                        return Err(refuse(
+                            format!("panels[{j}].thresholds.{name}"),
+                            "must be a finite number",
+                        ));
+                    }
+                }
+                if let (Some(warn), Some(critical)) = (thresholds.warn, thresholds.critical) {
+                    let field = format!("panels[{j}].thresholds.warn");
+                    match thresholds.worse {
+                        Worse::Higher if warn >= critical => {
+                            return Err(refuse(
+                                field,
+                                "must be below critical when higher is worse",
+                            ));
+                        }
+                        Worse::Lower if warn <= critical => {
+                            return Err(refuse(
+                                field,
+                                "must be above critical when lower is worse",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -283,7 +352,13 @@ mod tests {
             title: "T".into(),
             range: TimeRange::Hour1,
             panels: panel
-                .map(|query| Panel::Timeseries(TimeseriesPanel { title: None, query }))
+                .map(|query| {
+                    Panel::Timeseries(TimeseriesPanel {
+                        title: None,
+                        query,
+                        thresholds: None,
+                    })
+                })
                 .into_iter()
                 .collect(),
         }
@@ -368,6 +443,7 @@ mod tests {
         d.panels.push(Panel::Value(TimeseriesPanel {
             title: None,
             query: q,
+            thresholds: None,
         }));
         assert_eq!(
             refusal(&[d]),
@@ -376,6 +452,7 @@ mod tests {
         let panel = Panel::Value(TimeseriesPanel {
             title: None,
             query: query(),
+            thresholds: None,
         });
         assert_eq!(
             serde_json::to_string(&panel).unwrap(),
@@ -388,6 +465,105 @@ mod tests {
         rejected(
             &format!("{}bogus = 1\n", PANEL.replace("timeseries", "value")),
             "dashboards[0].panels[0] unknown field",
+        );
+    }
+
+    fn value_with(thresholds: &str) -> String {
+        format!(
+            "{HEAD}{}[dashboards.panels.thresholds]\n{thresholds}",
+            PANEL.replace("timeseries", "value")
+        )
+    }
+
+    fn thresholds_of(text: &str) -> Thresholds {
+        let found = parse(text).unwrap();
+        assert_eq!(validate_dashboards(&found), Ok(()));
+        let Panel::Value(panel) = &found[0].panels[0] else {
+            panic!("value")
+        };
+        panel.thresholds.clone().unwrap()
+    }
+
+    fn threshold_refusal(text: &str) -> String {
+        refusal(&parse(text).unwrap())
+    }
+
+    #[test]
+    fn thresholds_parse_and_validate() {
+        let found = thresholds_of(&value_with("critical = 1\nwarn = 0.5\n"));
+        assert_eq!(found.warn, Some(0.5));
+        assert_eq!(found.critical, Some(1.0));
+        assert_eq!(found.worse, Worse::Higher);
+        let found = thresholds_of(&value_with("warn = 20\ncritical = 5\nworse = \"lower\"\n"));
+        assert_eq!(found.worse, Worse::Lower);
+        assert_eq!(thresholds_of(&value_with("warn = 1\n")).critical, None);
+        assert_eq!(thresholds_of(&value_with("critical = 1\n")).warn, None);
+    }
+
+    #[test]
+    fn thresholds_are_refused_when_wrong() {
+        let on_timeseries = format!("{HEAD}{PANEL}[dashboards.panels.thresholds]\nwarn = 1\n");
+        assert_eq!(
+            threshold_refusal(&on_timeseries),
+            "dashboards[0].panels[0].thresholds are only allowed on value panels"
+        );
+        assert_eq!(
+            threshold_refusal(&value_with("")),
+            "dashboards[0].panels[0].thresholds need warn or critical"
+        );
+        assert_eq!(
+            threshold_refusal(&value_with("warn = nan\n")),
+            "dashboards[0].panels[0].thresholds.warn must be a finite number"
+        );
+        assert_eq!(
+            threshold_refusal(&value_with("critical = inf\n")),
+            "dashboards[0].panels[0].thresholds.critical must be a finite number"
+        );
+        for limits in ["warn = 2\ncritical = 1\n", "warn = 1\ncritical = 1\n"] {
+            assert_eq!(
+                threshold_refusal(&value_with(limits)),
+                "dashboards[0].panels[0].thresholds.warn must be below critical when higher is worse"
+            );
+        }
+        for limits in ["warn = 1\ncritical = 2\n", "warn = 1\ncritical = 1\n"] {
+            assert_eq!(
+                threshold_refusal(&value_with(&format!("{limits}worse = \"lower\"\n"))),
+                "dashboards[0].panels[0].thresholds.warn must be above critical when lower is worse"
+            );
+        }
+    }
+
+    #[test]
+    fn thresholds_refuse_bad_serde_input() {
+        let err = parse(&value_with("warn = 1\nbogus = 1\n")).unwrap_err();
+        assert!(
+            err.starts_with("dashboards[0].panels[0] unknown field"),
+            "{err}"
+        );
+        let err = parse(&value_with("warn = 1\nworse = \"sideways\"\n")).unwrap_err();
+        assert!(
+            err.starts_with("dashboards[0].panels[0] unknown variant"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn thresholds_serialize_with_defaults_filled_in() {
+        let mut panel = TimeseriesPanel {
+            title: None,
+            query: query(),
+            thresholds: Some(thresholds_of(&value_with("warn = 0.5\n"))),
+        };
+        let json = serde_json::to_string(&Panel::Value(panel.clone())).unwrap();
+        assert!(
+            json.ends_with(r#""thresholds":{"warn":0.5,"critical":null,"worse":"higher"}}"#),
+            "{json}"
+        );
+        panel.thresholds = None;
+        assert!(
+            !serde_json::to_string(&Panel::Value(panel))
+                .unwrap()
+                .contains("thresholds")
         );
     }
 }
