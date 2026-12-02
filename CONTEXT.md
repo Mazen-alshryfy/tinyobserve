@@ -31,11 +31,11 @@ _Avoid_: login
 ### Alerting
 
 **Monitor**:
-A Query, a condition and an evaluation interval, defined by a person. One Monitor can produce several Alerts.
+A Query, a condition and an evaluation interval, defined by a person. A Monitor watches metrics, or logs: a log Monitor counts the matching lines of each Step. One Monitor can produce several Alerts.
 _Avoid_: rule, check, alert rule
 
 **Alert**:
-The state of one group of a Monitor's Query: `ok`, `firing` or `no_data`. A Monitor without `by` labels has exactly one Alert.
+The state of one group of a Monitor's Query: `ok`, `firing` or `no_data`. A Monitor without `by` labels has exactly one Alert. A log Monitor never goes to `no_data`, because a count of 0 is data.
 _Avoid_: incident, event, alarm
 
 **Notification**:
@@ -75,11 +75,11 @@ One timestamped value of a Series: a number for Gauges and Sums, a count, sum an
 _Avoid_: sample, datapoint, measurement
 
 **Step**:
-The width of the time slices a metric Query returns one value for, counted from the Query's start.
+The width of the time slices a metric Query returns one value for, counted from the Query's start. A log Monitor counts the lines of one Step.
 _Avoid_: interval, resolution, bucket
 
 **Group**:
-The Series of a metric Query that share the same values for its `by` labels. The Query returns one value per Step for each Group.
+The Series of a metric Query that share the same values for its `by` labels. The Query returns one value per Step for each Group. A log Monitor groups the matching lines the same way.
 _Avoid_: facet, series (for the result)
 
 ### Traces
