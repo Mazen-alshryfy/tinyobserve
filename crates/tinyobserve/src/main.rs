@@ -71,6 +71,9 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     let _guard = runtime.enter();
     // Registered before the slow startup work so an early SIGHUP does not kill the process.
     let mut hangups = signal(SignalKind::hangup())?;
+    // A container runs us as PID 1, which ignores signals that have no handler.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
     let (alerting, live_alerting) = watch::channel(Arc::new(config.alerting));
     let path = PathBuf::from(path);
     runtime.spawn(async move {
@@ -226,6 +229,14 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             () = watched.reader_stopped() => Err(anyhow::anyhow!("storage reader stopped")),
             _ = &mut retention_task => Err(anyhow::anyhow!("retention task stopped")),
             _ = &mut disk_cap_task => Err(anyhow::anyhow!("disk cap task stopped")),
+            _ = terminate.recv() => {
+                eprintln!("stopping on SIGTERM");
+                Ok(())
+            }
+            _ = interrupt.recv() => {
+                eprintln!("stopping on SIGINT");
+                Ok(())
+            }
         }
     })?;
     Ok(())

@@ -211,6 +211,19 @@ mod tests {
         assert_eq!(found, listed);
     }
 
+    const CONTAINER: &str = include_str!("../../../deploy/config.container.toml");
+
+    #[test]
+    fn container_config_parses() {
+        let config = Config::parse(&CONTAINER.replace("replace-with-", "own-")).unwrap();
+        assert_eq!(
+            config.storage.data_dir,
+            PathBuf::from("/var/lib/tinyobserve")
+        );
+        assert_eq!(config.ingest.listen, "0.0.0.0:4318".parse().unwrap());
+        assert_eq!(config.api.unwrap().listen, "0.0.0.0:8080".parse().unwrap());
+    }
+
     #[test]
     fn example_config_parses() {
         let config = Config::parse(&EXAMPLE.replace("replace-with-", "own-")).unwrap();

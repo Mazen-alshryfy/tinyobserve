@@ -181,7 +181,6 @@ impl Server {
     }
 }
 
-#[cfg(feature = "fault-injection")]
 fn wait_for_exit(server: &mut Server) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -738,6 +737,23 @@ fn requests_beyond_the_in_flight_limit_get_service_unavailable() {
         (response.status == 200).then_some(response)
     });
     assert_eq!(accepted.status, 200);
+}
+
+#[test]
+fn stop_signals_exit_cleanly_and_keep_confirmed_batches() {
+    for (signal, test) in [("-TERM", "stop_sigterm"), ("-INT", "stop_sigint")] {
+        let mut server = Server::start(test);
+        let id = unique_id();
+        assert_eq!(server.post_valid(&timonier_batch(&[&id])).status, 200);
+
+        let pid = server.child.id().to_string();
+        let killed = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(killed.success());
+        assert_eq!(wait_for_exit(&mut server), 0);
+
+        let relaunched = Server::launch(test, LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT);
+        assert_eq!(correlation_ids(&relaunched.stored()), [id]);
+    }
 }
 
 #[test]

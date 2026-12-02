@@ -1,0 +1,15 @@
+# Listens on all interfaces because the container network needs it. Publish the ports on
+# host loopback (no TLS). See config.example.toml for retention, disk cap and alerting.
+[ingest]
+listen = "0.0.0.0:4318"
+tokens = ["replace-with-ingest-token"]
+read_timeout_secs = 10
+
+[storage]
+data_dir = "/var/lib/tinyobserve"
+
+[api]
+listen = "0.0.0.0:8080"
+tokens = ["replace-with-api-token"]
+read_timeout_secs = 10
+search_timeout_secs = 10
