@@ -1,6 +1,6 @@
 # Install tinyobserve on a Linux VM
 
-This guide installs a release as a hardened systemd service, connects an OpenTelemetry Collector that sends logs, metrics and traces to it, and checks that logs arrive. tinyobserve speaks plain HTTP. Keep both listeners on loopback and reach the UI through an SSH tunnel.
+This guide installs a release as a hardened systemd service, connects an OpenTelemetry Collector that sends logs, metrics and traces to it, and checks that logs arrive. tinyobserve speaks plain HTTP. Keep both listeners on loopback and reach the UI through an SSH tunnel. To run it as a container instead, follow section 10.
 
 ## Prerequisites
 
@@ -215,7 +215,7 @@ tinyobserve answers 413 in these cases:
 
 The collector does not retry a batch rejected with 413, so those logs are lost. Keep `send_batch_max_size` modest to stay under these limits. At 2048 records, a batch stays under the 8 MiB decoded limit while records average under 4 KiB. Lower the value if your records are larger, or carry large resource attributes or many attributes.
 
-tinyobserve stores gauges, sums and explicit-bucket histograms. It does not store exponential histograms or summaries. It sets those data points aside, stores the rest of the batch, and answers 200 with the number of rejected data points. The collector logs a partial success warning and does not retry them. tinyobserve logs `set aside N data points`. A batch that holds only such points is acknowledged even when the disk is above its cap, because nothing is written.
+tinyobserve stores gauges, sums and explicit-bucket histograms. It does not store exponential histograms or summaries. It sets those data points aside, stores the rest of the batch, and answers 200 with the number of rejected data points. The collector logs a partial success warning and does not retry them. tinyobserve logs one line starting with `set aside N data points` for each such metric, naming its type, name and service, at most once per metric per minute. It truncates names to 128 bytes and escapes them. The `tinyobserve.ingest.set_aside` self-metric still counts every point. A batch that holds only such points is acknowledged even when the disk is above its cap, because nothing is written.
 
 tinyobserve sets aside a span whose trace ID (16 bytes) or span ID (8 bytes) is missing, has the wrong length or is all zeros. It stores the rest of the batch and answers 200 with the number of rejected spans. The collector logs a partial success warning and does not retry them. tinyobserve logs `set aside N spans`. A batch that holds only such spans is acknowledged even when the disk is above its cap, because nothing is written.
 
@@ -529,7 +529,7 @@ Then run `sudo systemctl restart tinyobserve`.
 
 ### Monitors and Connectors
 
-The `[alerting]` section declares Monitors and the ntfy Connectors that receive their alerts. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid.
+The `[alerting]` section declares Monitors and the Connectors that receive their alerts. A Connector is an ntfy topic or a webhook URL. tinyobserve evaluates the Monitors and records their Alerts and notifies the Connectors of each Monitor. A config without `[alerting]` is valid.
 
 ```toml
 [[alerting.connectors]]
@@ -556,12 +556,39 @@ by = ["host"]
 state = "user"
 ```
 
-A Connector has these keys:
+A webhook Connector looks like this:
 
+```toml
+[[alerting.connectors]]
+type = "webhook"
+name = "home"
+url = "https://homeassistant.lan/api/webhook/your-webhook-id"
+token_env = "HOME_TOKEN"
+```
+
+A Connector has these keys. `type` and `name` apply to both kinds:
+
+- `type`: optional. `ntfy`, the default, or `webhook`.
 - `name`: required. Unique name that Monitors refer to.
+
+An ntfy Connector also has:
+
 - `server`: required. Must start with `http://` or `https://`.
 - `topic`: required. Must not be empty.
 - `token_env`: optional. The name of an environment variable that holds the token. The token itself never goes in the file, and a `token` key is refused.
+
+A webhook Connector also has:
+
+- `url`: required. Must start with `http://` or `https://`, have a host, and hold no credentials. The path and the query are kept.
+- `token_env`: optional. The name of an environment variable that holds a token, sent as `Authorization: Bearer <token>`. The token itself never goes in the file.
+
+A key of the other kind is refused, for example `url` on an ntfy Connector or `topic` on a webhook Connector. The message gives the position of the Connector and lists the keys that are allowed:
+
+```
+alerting.connectors[0] unknown field `topic`, expected one of `name`, `url`, `token_env`
+```
+
+An unknown `type` is refused the same way. A message about an invalid `url` names the setting and never repeats the URL.
 
 A Monitor has these keys:
 
@@ -601,12 +628,14 @@ Each state change is logged. The line is `alert {monitor} {group} {from} -> {to}
 
 Each Alert change writes one Notification per Connector of the Monitor. The Notifications go in `alerting.sqlite`, in the same transaction as the Alert change, so a crash never loses one. A Monitor with no `connectors` sends nothing.
 
-- A Notification is sent as an HTTP POST to the Connector `server` and `topic`. A firing Alert has `Priority: high` and a title such as `hot firing: host=a`. An Alert that goes to `no_data` has `Priority: high` and a title such as `hot no data: host=a`. A recovery has the default priority and a title such as `hot recovered: host=a`. An Alert that leaves `no_data` sends a recovery, or a firing Notification if it goes straight to `firing`.
+- An ntfy Connector receives an HTTP POST to its `server` and `topic`. A firing Alert has `Priority: high` and a title such as `hot firing: host=a`. An Alert that goes to `no_data` has `Priority: high` and a title such as `hot no data: host=a`. A recovery has the default priority and a title such as `hot recovered: host=a`. An Alert that leaves `no_data` sends a recovery, or a firing Notification if it goes straight to `firing`.
+- A webhook Connector receives an HTTP POST to its `url` with the JSON body described in "Webhook body". Any 2xx answer counts as delivered. Any other answer, including a redirect, is a failed send.
 - Every failed send is retried, including a refused request such as a bad token. The wait starts at 10 seconds, grows with the age of the Notification and stops growing at 1 hour. Notifications of one Connector are sent in order, so a Connector that is down delays its later Notifications.
 - A Notification is given up at the first failed attempt at or after 24 hours from its creation. The 24 hours is a threshold, not a deadline. The give-up is logged. The Notification is kept and marked as failed, and the Alert list shows `notification_failed`. A given-up Notification is never sent again.
-- Delivery is at least once. If tinyobserve stops after ntfy accepted a Notification and before it recorded that, the Notification is sent again after the restart.
+- Delivery is at least once. If tinyobserve stops after the Connector accepted a Notification and before it recorded that, the Notification is sent again after the restart.
 - Alert changes are kept for 30 days, then deleted. Failed Notifications are kept for 30 days from the give-up, then deleted.
-- An `https` server certificate is checked against the Mozilla root certificates built into tinyobserve. The system store (for example `/etc/ssl/certs`) is not read, so self-signed certificates and private CAs are not supported. A failed check is retried like any other failure, and the log names the error, for example `invalid peer certificate: UnknownIssuer`. The default `https` port is 443.
+- The certificate of an `https` `server` or `url` is checked against the Mozilla root certificates built into tinyobserve. The system store (for example `/etc/ssl/certs`) is not read, so self-signed certificates and private CAs are not supported. A failed check is retried like any other failure, and the log names the error, for example `invalid peer certificate: UnknownIssuer`. The default `https` port is 443.
+- The token is never logged, and neither is a webhook `url`. A webhook URL can hold a secret, such as a Home Assistant webhook id, so keep the config file readable only by its owner.
 
 Each outcome is logged:
 
@@ -614,6 +643,41 @@ Each outcome is logged:
 - `notification {id} to {connector} failed, retrying: {error}`
 - `notification {id} to {connector} failed for 24 hours, giving up: {error}`
 - `notification dispatch failed: {error}` when the outbox cannot be read or updated.
+
+#### Webhook body
+
+A webhook Connector sends a POST with `Content-Type: application/json` and `Authorization: Bearer <token>` when `token_env` is set. This body is a stable public contract. A firing:
+
+```json
+{
+  "monitor": "hot",
+  "labels": {"host": "a"},
+  "previous_state": "ok",
+  "state": "firing",
+  "changed_unix_nano": "1760000000000000000"
+}
+```
+
+A recovery:
+
+```json
+{
+  "monitor": "hot",
+  "labels": {"host": "a"},
+  "previous_state": "firing",
+  "state": "ok",
+  "changed_unix_nano": "1760000000000000000"
+}
+```
+
+The body is compact JSON with the fields in this order:
+
+- `monitor`: the name of the Monitor.
+- `labels`: an object with the `query.by` labels of the Alert, sorted by key. Each value is the text of the attribute, or `null` when the point lacked it. A Monitor without `query.by` sends `{}`. A string is sent as is, an integer in decimal, a boolean as `true` or `false`, and a double in Rust's shortest form, so `1.5` stays `1.5` and `2.0` becomes `2`. Other attribute types have an unspecified text.
+- `previous_state` and `state`: `ok`, `firing` or `no_data`.
+- `changed_unix_nano`: the time of the change in Unix nanoseconds, as a decimal string. It is the same as `since_unix_nano` in `/api/alerts`.
+
+Existing fields never change name, meaning or order. New fields may be added, so a consumer must ignore the fields it does not know. Only POST is used.
 
 #### List the Alert states
 
@@ -701,3 +765,72 @@ sudo apt remove tinyobserve
 This stops and disables the service. It keeps the config and the data. To delete `/etc/tinyobserve` and the data as well, run `sudo apt purge tinyobserve`.
 
 For a manual install, run `sudo systemctl disable --now tinyobserve`, then delete `/usr/bin/tinyobserve`, `/etc/systemd/system/tinyobserve.service`, `/etc/tinyobserve` and `/var/lib/private/tinyobserve`.
+
+## 10. Run as a container
+
+Use this path to run tinyobserve with Docker Compose instead of systemd. You need Docker with Compose v2 on a 64-bit host (amd64 or arm64, so 64-bit Raspberry Pi OS). There is no 32-bit build, and sections 1 and 2 do not apply.
+
+The image is `ghcr.io/jdrouet/tinyobserve`, with the tags `X.Y.Z` (the release version without the `v`) and `latest`. It is built for `linux/amd64` and `linux/arm64` from the same static binaries as the release. It is a scratch image of under 10 MB with no shell. It runs as uid 10001.
+
+### Start it
+
+Set `VERSION` as in the prerequisites. Download the Compose file and the container config, and replace the placeholder tokens as in section 2:
+
+```sh
+RAW="https://raw.githubusercontent.com/jdrouet/tinyobserve/$VERSION"
+mkdir -m0700 tinyobserve && cd tinyobserve
+curl -fsSL "$RAW/deploy/compose.example.yaml" -o compose.yaml
+curl -fsSL "$RAW/deploy/config.container.toml" -o config.toml
+INGEST_TOKEN="$(openssl rand -hex 32)"
+API_TOKEN="$(openssl rand -hex 32)"
+sed -i \
+  -e "s/replace-with-ingest-token/$INGEST_TOKEN/" \
+  -e "s/replace-with-api-token/$API_TOKEN/" \
+  config.toml
+chmod 0644 config.toml
+echo "TINYOBSERVE_IMAGE=ghcr.io/jdrouet/tinyobserve:${VERSION#v}" > .env
+docker compose up -d
+```
+
+The `.env` file pins the image to the release whose files you downloaded.
+
+tinyobserve refuses to start while a token still has its example value or when the two tokens are equal. The container user (uid 10001) must read `config.toml`, so the file is mode 0644 and the 0700 directory keeps other host users out. To keep mode 0600 instead, run `sudo chown 10001:10001 config.toml`.
+
+Run `docker compose logs`. It shows `listening on 0.0.0.0:4318` and `api listening on 0.0.0.0:8080`. Then run the checks of section 3 with the same variables. Without a token, the status is 401. With the ingest token and `rec.bin`, it is 200.
+
+The Compose file publishes both ports on `127.0.0.1` only, because tinyobserve has no TLS. Inside the container it listens on `0.0.0.0`. A collector in the same Compose project reaches it at `http://tinyobserve:4318`. Sections 4 to 7 apply unchanged, including the SSH tunnel for the UI.
+
+### Data, stop and restart
+
+Data lives in the named volume `data`, mounted at `/var/lib/tinyobserve`. It survives `docker compose down` and image upgrades. `docker compose down -v` deletes it. For a bind mount, run `sudo chown 10001:10001` on the host directory first.
+
+SIGTERM and SIGINT make tinyobserve exit 0 within about a second, so the default 10 second grace period is enough. Every batch that got a 200 is already committed, as described in section 3. A batch in flight at the stop gets no 200, and the collector retries it.
+
+`restart: unless-stopped` brings the container back after an exit with status 1, which happens when the storage writer or reader stops, like `Restart=on-failure` in the systemd unit. There is no healthcheck, because the image has no shell or `curl` and tinyobserve has no health command. Use the restart policy and the checks above.
+
+After you edit `config.toml`, run `docker compose restart`. The single-file mount does not follow an editor that replaces the file. A change to `[alerting]` also applies with `docker compose kill -s HUP tinyobserve`.
+
+### Upgrade
+
+Set `VERSION` to the new release. Download `compose.yaml` again as above. Download `config.container.toml` to a new name, not over `config.toml`, because that file holds your tokens. Compare the two and copy over any change. Then update the image and restart:
+
+```sh
+echo "TINYOBSERVE_IMAGE=ghcr.io/jdrouet/tinyobserve:${VERSION#v}" > .env
+docker compose pull && docker compose up -d
+```
+
+### Build the image locally
+
+From a repository checkout:
+
+```sh
+docker build -t tinyobserve .
+```
+
+This compiles in a Rust Alpine stage and builds for the host architecture. For another architecture, run it under emulation with `docker buildx build --platform linux/amd64 --load -t tinyobserve .`. Run the Compose file with the local image:
+
+```sh
+TINYOBSERVE_IMAGE=tinyobserve docker compose up -d --pull never
+```
+
+To limit memory, add `mem_limit: 256m` to the service in Compose, or pass `--memory 256m` to `docker run`.

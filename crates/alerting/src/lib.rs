@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use tinyobserve_telemetry::{Aggregation, AnyValue, MetricQuery};
 
@@ -23,6 +24,7 @@ pub struct Config {
     /// Alert rules, each evaluated on its own schedule.
     pub monitors: Vec<Monitor>,
     /// Notification targets, referenced by name from monitors.
+    #[serde(deserialize_with = "connectors")]
     pub connectors: Vec<Connector>,
 }
 
@@ -157,10 +159,45 @@ impl Condition {
     }
 }
 
+/// A notification target. `type` picks the variant and defaults to `ntfy`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Connector {
+    /// An ntfy topic.
+    Ntfy(NtfyConnector),
+    /// An HTTP endpoint that receives a JSON body.
+    Webhook(WebhookConnector),
+}
+
+impl Connector {
+    /// Unique name that monitors refer to.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Ntfy(c) => &c.name,
+            Self::Webhook(c) => &c.name,
+        }
+    }
+}
+
+// The tag is optional in the file, so add it before the enum reads the entry.
+fn connectors<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Connector>, D::Error> {
+    let entries = Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(d)?;
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut entry)| {
+            entry.entry("type").or_insert_with(|| "ntfy".into());
+            Connector::deserialize(serde_json::Value::Object(entry))
+                .map_err(|e| D::Error::custom(format!("alerting.connectors[{i}] {e}")))
+        })
+        .collect()
+}
+
 /// An ntfy topic that receives notifications.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Connector {
+pub struct NtfyConnector {
     /// Unique name that monitors refer to.
     pub name: String,
     /// Base `http` or `https` URL of the ntfy server, without credentials.
@@ -172,7 +209,7 @@ pub struct Connector {
     pub token_env: Option<String>,
 }
 
-impl std::fmt::Debug for Connector {
+impl std::fmt::Debug for NtfyConnector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             name,
@@ -180,10 +217,39 @@ impl std::fmt::Debug for Connector {
             topic,
             token_env,
         } = self;
-        f.debug_struct("Connector")
+        f.debug_struct("NtfyConnector")
             .field("name", name)
             .field("server", server)
             .field("topic", topic)
+            .field("token_env", &token_env.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
+}
+
+/// An HTTP endpoint that receives each state change as a JSON POST.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConnector {
+    /// Unique name that monitors refer to.
+    pub name: String,
+    /// `http` or `https` URL to POST to, without credentials.
+    pub url: String,
+    /// Name of the environment variable that holds a Bearer token, if one is needed.
+    #[serde(default)]
+    pub token_env: Option<String>,
+}
+
+// The url can hold a secret, so Debug never prints it.
+impl std::fmt::Debug for WebhookConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            name,
+            url: _,
+            token_env,
+        } = self;
+        f.debug_struct("WebhookConnector")
+            .field("name", name)
+            .field("url", &"<redacted>")
             .field("token_env", &token_env.as_ref().map(|_| "[redacted]"))
             .finish()
     }
@@ -204,40 +270,48 @@ fn refuse(setting: String, problem: impl Into<String>) -> ConfigError {
     }
 }
 
+fn http_url_ok(url: &str) -> bool {
+    url.parse::<http::Uri>().is_ok_and(|u| {
+        matches!(u.scheme_str(), Some("http" | "https"))
+            && u.host().is_some_and(|h| !h.is_empty())
+            && u.authority().is_some_and(|a| {
+                !a.as_str().contains('@') &&
+                // Uri accepts a non-numeric port, so check it here.
+                match a.as_str().rsplit_once(':') {
+                    Some((_, port)) if !port.contains(']') => port.parse::<u16>().is_ok(),
+                    _ => true,
+                }
+            })
+    })
+}
+
 impl Config {
     /// Checks names, URLs, intervals and references between monitors and connectors. `env` looks up the variables named by `token_env`.
     pub fn validate(&self, env: impl Fn(&str) -> Option<String>) -> Result<(), ConfigError> {
         let mut names = HashSet::new();
         for (i, c) in self.connectors.iter().enumerate() {
             let at = |field: &str| format!("connectors[{i}].{field}");
-            if c.name.is_empty() {
+            let name = c.name();
+            if name.is_empty() {
                 return Err(refuse(at("name"), "must not be empty"));
             }
-            if !names.insert(c.name.as_str()) {
-                return Err(refuse(at("name"), format!("{:?} is duplicated", c.name)));
+            if !names.insert(name) {
+                return Err(refuse(at("name"), format!("{name:?} is duplicated")));
             }
-            let server_ok = c.server.parse::<http::Uri>().is_ok_and(|u| {
-                matches!(u.scheme_str(), Some("http" | "https"))
-                    && u.host().is_some_and(|h| !h.is_empty())
-                    && u.authority().is_some_and(|a| {
-                        !a.as_str().contains('@') &&
-                        // Uri accepts a non-numeric port, so check it here.
-                        match a.as_str().rsplit_once(':') {
-                            Some((_, port)) if !port.contains(']') => port.parse::<u16>().is_ok(),
-                            _ => true,
-                        }
-                    })
-            });
-            if !server_ok {
+            let (url_field, url, topic, token_env) = match c {
+                Connector::Ntfy(n) => ("server", &n.server, Some(&n.topic), &n.token_env),
+                Connector::Webhook(w) => ("url", &w.url, None, &w.token_env),
+            };
+            if !http_url_ok(url) {
                 return Err(refuse(
-                    at("server"),
+                    at(url_field),
                     "must be an http:// or https:// URL with a host, a valid port and no credentials",
                 ));
             }
-            if c.topic.is_empty() {
+            if topic.is_some_and(String::is_empty) {
                 return Err(refuse(at("topic"), "must not be empty"));
             }
-            if let Some(var) = &c.token_env {
+            if let Some(var) = token_env {
                 if var.is_empty() {
                     return Err(refuse(at("token_env"), "must not be empty"));
                 }
@@ -379,10 +453,24 @@ threshold = 1.5
         toml::from_str(FULL).unwrap()
     }
 
+    fn ntfy(config: &mut Config) -> &mut NtfyConnector {
+        let Connector::Ntfy(c) = &mut config.connectors[0] else {
+            panic!("not an ntfy connector");
+        };
+        c
+    }
+
+    fn refusal(text: &str) -> String {
+        toml::from_str::<Config>(text)
+            .unwrap_err()
+            .message()
+            .to_string()
+    }
+
     #[test]
     #[allow(clippy::float_cmp)]
     fn parses_full_config() {
-        let config = full();
+        let mut config = full();
         let m = &config.monitors[0];
         assert_eq!(m.for_evaluations, 3);
         assert!(!m.no_data);
@@ -390,10 +478,7 @@ threshold = 1.5
         assert_eq!(m.condition.comparison, Comparison::Ge);
         assert_eq!(m.condition.threshold, 90.0);
         assert_eq!(m.query.aggregation, Aggregation::Avg);
-        assert_eq!(
-            config.connectors[0].token_env.as_deref(),
-            Some("NTFY_TOKEN")
-        );
+        assert_eq!(ntfy(&mut config).token_env.as_deref(), Some("NTFY_TOKEN"));
         config.validate(env_ok).unwrap();
     }
 
@@ -433,6 +518,127 @@ threshold = 1.5
     fn refuses_token_key() {
         let text = FULL.replace("token_env = \"NTFY_TOKEN\"", "token = \"abc\"");
         assert!(toml::from_str::<Config>(&text).is_err());
+    }
+
+    #[test]
+    fn an_explicit_ntfy_type_equals_the_default() {
+        let typed = FULL.replace("name = \"phone\"", "type = \"ntfy\"\nname = \"phone\"");
+        assert_eq!(toml::from_str::<Config>(&typed).unwrap(), full());
+        assert!(matches!(full().connectors[0], Connector::Ntfy(_)));
+    }
+
+    #[test]
+    fn a_bad_connector_entry_names_its_index() {
+        let cases = [
+            ("missing topic", FULL.replace("topic = \"alerts\"\n", "")),
+            (
+                "unknown key",
+                FULL.replace("topic = \"alerts\"", "topic = \"alerts\"\nextra = 1"),
+            ),
+            (
+                "unknown type",
+                FULL.replace("name = \"phone\"", "type = \"slack\"\nname = \"phone\""),
+            ),
+            (
+                "ntfy fields on a webhook",
+                FULL.replace("name = \"phone\"", "type = \"webhook\"\nname = \"phone\""),
+            ),
+        ];
+        for (label, text) in cases {
+            let message = refusal(&text);
+            assert!(
+                message.starts_with("alerting.connectors[0] "),
+                "{label}: {message}"
+            );
+        }
+        assert!(
+            refusal(&FULL.replace("topic = \"alerts\"", "topic = \"alerts\"\nextra = 1"))
+                .contains("extra")
+        );
+    }
+
+    const WEBHOOK: &str = r#"
+[[connectors]]
+type = "webhook"
+name = "hook"
+url = "https://example.test/hook?x=1"
+token_env = "HOOK_TOKEN"
+"#;
+
+    #[test]
+    fn a_webhook_connector_parses_and_validates() {
+        let config: Config = toml::from_str(WEBHOOK).unwrap();
+        assert_eq!(
+            config.connectors,
+            [Connector::Webhook(WebhookConnector {
+                name: "hook".into(),
+                url: "https://example.test/hook?x=1".into(),
+                token_env: Some("HOOK_TOKEN".into()),
+            })]
+        );
+        assert_eq!(config.connectors[0].name(), "hook");
+        config.validate(env_ok).unwrap();
+        assert!(
+            config
+                .validate(|_| None)
+                .unwrap_err()
+                .to_string()
+                .starts_with("alerting.connectors[0].token_env ")
+        );
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_webhook_url() {
+        let text = WEBHOOK.replace("hook?x=1", "hook/s3cret");
+        let config: Config = toml::from_str(&text).unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(
+            debug.contains("hook") && debug.contains("<redacted>"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn a_bad_webhook_entry_is_refused_by_name_and_index() {
+        let cases = [
+            (
+                "missing url",
+                WEBHOOK.replace("url = \"https://example.test/hook?x=1\"\n", ""),
+            ),
+            ("topic", format!("{WEBHOOK}topic = \"t\"\n")),
+            ("unknown key", format!("{WEBHOOK}extra = 1\n")),
+            ("server", format!("{WEBHOOK}server = \"https://x.test\"\n")),
+        ];
+        for (label, text) in cases {
+            let message = refusal(&text);
+            assert!(
+                message.starts_with("alerting.connectors[0] "),
+                "{label}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_webhook_url_is_refused_without_echoing_it() {
+        for url in [
+            "hook.example",
+            "ftp://hook.example/x",
+            "https://user:pw@hook.example",
+            "https://hook.example:bad",
+        ] {
+            let config: Config =
+                toml::from_str(&WEBHOOK.replace("https://example.test/hook?x=1", url)).unwrap();
+            let message = config.validate(env_ok).unwrap_err().to_string();
+            assert!(
+                message.starts_with("alerting.connectors[0].url "),
+                "{url}: {message}"
+            );
+            assert!(
+                !message.contains(url) && !message.contains("pw"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -489,7 +695,7 @@ threshold = 1.5
             ),
             (
                 "connector name",
-                |c| c.connectors[0].name.clear(),
+                |c| ntfy(c).name.clear(),
                 "connectors[0].name",
             ),
             (
@@ -502,52 +708,52 @@ threshold = 1.5
             ),
             (
                 "server",
-                |c| c.connectors[0].server = "ntfy.sh".into(),
+                |c| ntfy(c).server = "ntfy.sh".into(),
                 "connectors[0].server",
             ),
             (
                 "server without host",
-                |c| c.connectors[0].server = "https://".into(),
+                |c| ntfy(c).server = "https://".into(),
                 "connectors[0].server",
             ),
             (
                 "server with path only",
-                |c| c.connectors[0].server = "http:///x".into(),
+                |c| ntfy(c).server = "http:///x".into(),
                 "connectors[0].server",
             ),
             (
                 "server with port and no scheme",
-                |c| c.connectors[0].server = "example.com:8080".into(),
+                |c| ntfy(c).server = "example.com:8080".into(),
                 "connectors[0].server",
             ),
             (
                 "server with non-http scheme",
-                |c| c.connectors[0].server = "ftp://x.com".into(),
+                |c| ntfy(c).server = "ftp://x.com".into(),
                 "connectors[0].server",
             ),
             (
                 "server with non-numeric port",
-                |c| c.connectors[0].server = "https://example.com:bad-port".into(),
+                |c| ntfy(c).server = "https://example.com:bad-port".into(),
                 "connectors[0].server",
             ),
             (
                 "server with port out of range",
-                |c| c.connectors[0].server = "https://example.com:99999".into(),
+                |c| ntfy(c).server = "https://example.com:99999".into(),
                 "connectors[0].server",
             ),
             (
                 "server with user and password",
-                |c| c.connectors[0].server = "https://user:secret@example.com:8080".into(),
+                |c| ntfy(c).server = "https://user:secret@example.com:8080".into(),
                 "connectors[0].server",
             ),
             (
                 "server with user",
-                |c| c.connectors[0].server = "https://user@example.com".into(),
+                |c| ntfy(c).server = "https://user@example.com".into(),
                 "connectors[0].server",
             ),
             (
                 "server with userinfo only",
-                |c| c.connectors[0].server = "https://user@".into(),
+                |c| ntfy(c).server = "https://user@".into(),
                 "connectors[0].server",
             ),
             (
@@ -555,19 +761,15 @@ threshold = 1.5
                 |c| c.monitors[0].query.step_secs = u64::MAX,
                 "monitors[0].query.step_secs",
             ),
-            (
-                "topic",
-                |c| c.connectors[0].topic.clear(),
-                "connectors[0].topic",
-            ),
+            ("topic", |c| ntfy(c).topic.clear(), "connectors[0].topic"),
             (
                 "empty token_env",
-                |c| c.connectors[0].token_env = Some(String::new()),
+                |c| ntfy(c).token_env = Some(String::new()),
                 "connectors[0].token_env",
             ),
             (
                 "unset token_env",
-                |c| c.connectors[0].token_env = Some("MISSING".into()),
+                |c| ntfy(c).token_env = Some("MISSING".into()),
                 "connectors[0].token_env",
             ),
         ];
@@ -591,7 +793,7 @@ threshold = 1.5
             "https://ntfy.sh/base",
         ] {
             let mut config = full();
-            config.connectors[0].server = server.into();
+            ntfy(&mut config).server = server.into();
             assert!(config.validate(env_ok).is_ok(), "{server}");
         }
     }
@@ -640,12 +842,20 @@ threshold = 1.5
     }
 
     fn connector(token_env: Option<&str>) -> Connector {
-        Connector {
+        Connector::Ntfy(NtfyConnector {
             name: "phone".into(),
             server: "https://ntfy.example".into(),
             topic: "alerts".into(),
             token_env: token_env.map(Into::into),
-        }
+        })
+    }
+
+    fn webhook(token_env: Option<&str>) -> Connector {
+        Connector::Webhook(WebhookConnector {
+            name: "hook".into(),
+            url: "https://hooks.example/s3cret-path".into(),
+            token_env: token_env.map(Into::into),
+        })
     }
 
     #[test]
@@ -658,6 +868,19 @@ threshold = 1.5
             assert!(shown.contains("https://ntfy.example"));
             assert!(shown.contains("alerts"));
         }
+    }
+
+    #[test]
+    fn webhook_connector_debug_hides_url_and_token_env() {
+        let connector = webhook(Some("HOOK_SECRET_ENV_73"));
+        for shown in [format!("{connector:?}"), format!("{connector:#?}")] {
+            assert!(!shown.contains("HOOK_SECRET_ENV_73"));
+            assert!(!shown.contains("s3cret-path"));
+            assert!(shown.contains("[redacted]"));
+            assert!(shown.contains("hook"));
+        }
+        let none = format!("{:?}", webhook(None));
+        assert!(none.contains("None") && !none.contains("[redacted]"));
     }
 
     #[test]

@@ -6,9 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
-use tinyobserve_alerting::{AlertStore, Dispatched, Evaluator, KEEP, Outbox, dispatch};
+use tinyobserve_alerting::{
+    AlertStore, Connector, Dispatched, Error, Evaluator, KEEP, Notification, Notifier, Outbox,
+    dispatch,
+};
 use tinyobserve_alerting_ntfy::NtfyNotifier;
 use tinyobserve_alerting_sqlite::SqliteAlertStore;
+use tinyobserve_alerting_webhook::WebhookNotifier;
 use tinyobserve_telemetry::{
     DiskCap, DiskSpace, Ingest, PartitionStore, Retention, Search, SelfMetrics,
 };
@@ -71,6 +75,9 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     let _guard = runtime.enter();
     // Registered before the slow startup work so an early SIGHUP does not kill the process.
     let mut hangups = signal(SignalKind::hangup())?;
+    // A container runs us as PID 1, which ignores signals that have no handler.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
     let (alerting, live_alerting) = watch::channel(Arc::new(config.alerting));
     let path = PathBuf::from(path);
     runtime.spawn(async move {
@@ -161,7 +168,11 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     });
     let notify_config = live_alerting.clone();
     runtime.spawn(async move {
-        let notifier = NtfyNotifier::new(|key| std::env::var(key).ok());
+        let env = |key: &str| std::env::var(key).ok();
+        let notifier = Notifiers {
+            ntfy: NtfyNotifier::new(env),
+            webhook: WebhookNotifier::new(env),
+        };
         let mut ticks = tokio::time::interval(EVALUATION_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_prune: Option<tokio::time::Instant> = None;
@@ -226,6 +237,14 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             () = watched.reader_stopped() => Err(anyhow::anyhow!("storage reader stopped")),
             _ = &mut retention_task => Err(anyhow::anyhow!("retention task stopped")),
             _ = &mut disk_cap_task => Err(anyhow::anyhow!("disk cap task stopped")),
+            _ = terminate.recv() => {
+                eprintln!("stopping on SIGTERM");
+                Ok(())
+            }
+            _ = interrupt.recv() => {
+                eprintln!("stopping on SIGINT");
+                Ok(())
+            }
         }
     })?;
     Ok(())
@@ -247,6 +266,21 @@ fn log_dispatched(dispatched: &Dispatched) {
             "notification {} to {} failed for 24 hours, giving up: {err}",
             n.id, n.connector
         ),
+    }
+}
+
+/// Hands each Notification to the adapter of its Connector's type.
+struct Notifiers {
+    ntfy: NtfyNotifier,
+    webhook: WebhookNotifier,
+}
+
+impl Notifier for Notifiers {
+    async fn send(&self, connector: &Connector, notification: &Notification) -> Result<(), Error> {
+        match connector {
+            Connector::Ntfy(_) => self.ntfy.send(connector, notification).await,
+            Connector::Webhook(_) => self.webhook.send(connector, notification).await,
+        }
     }
 }
 

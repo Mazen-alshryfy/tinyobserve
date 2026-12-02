@@ -43,7 +43,7 @@ A message sent through a Connector when an Alert changes state.
 _Avoid_: alert (for the message itself), page
 
 **Connector**:
-A named destination that Notifications are delivered to, such as one ntfy topic on one server.
+A named destination that Notifications are delivered to, such as one ntfy topic on one server or one webhook URL.
 _Avoid_: channel, integration, notifier, sink
 
 ### Dashboards

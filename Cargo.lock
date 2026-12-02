@@ -775,6 +775,7 @@ dependencies = [
  "tinyobserve-alerting",
  "tinyobserve-alerting-ntfy",
  "tinyobserve-alerting-sqlite",
+ "tinyobserve-alerting-webhook",
  "tinyobserve-telemetry",
  "tinyobserve-telemetry-api",
  "tinyobserve-telemetry-otlp",
@@ -819,6 +820,23 @@ dependencies = [
  "tinyobserve-alerting",
  "tinyobserve-telemetry",
  "tokio",
+]
+
+[[package]]
+name = "tinyobserve-alerting-webhook"
+version = "0.4.0"
+dependencies = [
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "tinyobserve-alerting",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]

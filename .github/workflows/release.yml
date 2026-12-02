@@ -7,6 +7,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release.yml'
+      - 'Dockerfile'
+      - '.dockerignore'
       - 'deploy/**'
       - 'crates/**'
       - 'Cargo.lock'
@@ -326,18 +328,162 @@ jobs:
         if: failure()
         run: sudo journalctl -u tinyobserve --no-pager
 
+  image:
+    name: image (${{ matrix.arch }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tinyobserve-*-unknown-linux-musl
+          merge-multiple: true
+          path: bins
+      - name: Build the image
+        run: |
+          install -D -m0755 bins/tinyobserve-x86_64-unknown-linux-musl prebuilt/amd64/tinyobserve
+          install -D -m0755 bins/tinyobserve-aarch64-unknown-linux-musl prebuilt/arm64/tinyobserve
+          docker build --build-arg BINARY=prebuilt -t tinyobserve:ci .
+          docker image ls tinyobserve:ci
+      - name: Check both platforms build
+        if: matrix.arch == 'amd64'
+        run: |
+          docker buildx create --name multi --driver docker-container --use
+          docker buildx build --platform linux/amd64,linux/arm64 --build-arg BINARY=prebuilt .
+      - name: Smoke test the container and the Compose example
+        shell: bash
+        run: |
+          set -eu
+
+          wait_ready() {
+            curl --silent --show-error --fail --output /dev/null \
+              --retry 30 --retry-delay 1 --retry-connrefused \
+              http://127.0.0.1:8080/
+          }
+          post_record() {
+            curl --silent --show-error --fail --output /dev/null \
+              --retry 10 --retry-delay 1 --retry-connrefused \
+              --header "Authorization: Bearer $ingest" \
+              --header 'Content-Type: application/x-protobuf' \
+              --data-binary @rec.bin \
+              http://127.0.0.1:4318/v1/logs
+          }
+          count() {
+            now="$(date +%s)"
+            curl --silent --show-error --fail \
+              --request POST http://127.0.0.1:8080/api/logs/search \
+              --header "Authorization: Bearer $api" \
+              --header 'Content-Type: application/json' \
+              --data "{\"start_unix_nano\": \"$(( (now - 3600) * 1000000000 ))\", \"end_unix_nano\": \"$(( (now + 60) * 1000000000 ))\", \"limit\": 5}" \
+              | jq '.logs | length'
+          }
+          write_config() {
+            ingest="$(openssl rand -hex 32)"
+            api="$(openssl rand -hex 32)"
+            sed -e "s/replace-with-ingest-token/$ingest/" -e "s/replace-with-api-token/$api/" \
+              deploy/config.container.toml > "$1/config.toml"
+            chmod 0644 "$1/config.toml"
+          }
+          run_container() {
+            docker run -d --name tinyobserve \
+              --publish 127.0.0.1:4318:4318 --publish 127.0.0.1:8080:8080 \
+              --volume "$PWD/conf/config.toml:/etc/tinyobserve/config.toml:ro" \
+              --volume tinyobserve-data:/var/lib/tinyobserve \
+              tinyobserve:ci
+          }
+          printf '\x0a\x04\x12\x02\x12\x00' > rec.bin
+
+          # The binary runs on scratch, and running it with a bad argument is a usage error
+          set +e
+          docker run --rm tinyobserve:ci --bogus
+          code=$?
+          set -e
+          test "$code" -eq 2
+
+          mkdir -m0700 conf
+          write_config conf
+          run_container
+          wait_ready
+          post_record
+          test "$(count)" -ge 1
+
+          # A stop is handled and exits 0 well before the kill timeout
+          start=$SECONDS
+          docker stop --timeout 8 tinyobserve
+          elapsed=$((SECONDS - start))
+          test "$(docker inspect -f '{{.State.ExitCode}}' tinyobserve)" = 0
+          test "$elapsed" -lt 5
+          docker logs tinyobserve 2>&1 | grep -qF 'stopping on SIGTERM'
+
+          # The data survives recreating the container
+          docker rm tinyobserve
+          run_container
+          wait_ready
+          test "$(count)" -ge 1
+          docker rm -f tinyobserve
+          docker volume rm tinyobserve-data
+
+          # Compose example
+          mkdir -m0700 compose
+          cp deploy/compose.example.yaml compose/compose.yaml
+          write_config compose
+          export TINYOBSERVE_IMAGE=tinyobserve:ci
+          docker compose --project-directory compose up -d --pull never
+          wait_ready
+          post_record
+          test "$(count)" -ge 1
+          docker compose --project-directory compose down -v
+      - name: Container log
+        if: failure()
+        run: |
+          docker logs tinyobserve || true
+          docker compose --project-directory compose logs || true
+
   publish:
-    needs: [build, package, smoke-deb]
+    needs: [build, package, smoke-deb, image]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      packages: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: tinyobserve-*
           path: dist
           merge-multiple: true
+      # Runs before the release so a failed push leaves no release behind.
+      - name: Publish the image
+        run: |
+          install -D -m0755 dist/tinyobserve-x86_64-unknown-linux-musl prebuilt/amd64/tinyobserve
+          install -D -m0755 dist/tinyobserve-aarch64-unknown-linux-musl prebuilt/arm64/tinyobserve
+          IMAGE="ghcr.io/${REPO,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker buildx create --name multi --driver docker-container --use
+          docker buildx build --platform linux/amd64,linux/arm64 --build-arg BINARY=prebuilt \
+            --tag "$IMAGE:${TAG#v}" --tag "$IMAGE:latest" --push .
+          manifest="$(docker buildx imagetools inspect "$IMAGE:${TAG#v}")"
+          echo "$manifest"
+          echo "$manifest" | grep -F linux/amd64
+          echo "$manifest" | grep -F linux/arm64
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
       - name: Checksums
         run: cd dist && sha256sum tinyobserve* > SHA256SUMS
       - name: Create the release

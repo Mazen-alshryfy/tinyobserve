@@ -1,0 +1,15 @@
+services:
+  tinyobserve:
+    image: ${TINYOBSERVE_IMAGE:-ghcr.io/jdrouet/tinyobserve:latest}
+    # Exits with status 1 when the storage writer dies, so it must be restarted.
+    restart: unless-stopped
+    # No TLS, so publish on host loopback only.
+    ports:
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./config.toml:/etc/tinyobserve/config.toml:ro
+      - data:/var/lib/tinyobserve
+
+volumes:
+  data:

@@ -211,6 +211,19 @@ mod tests {
         assert_eq!(found, listed);
     }
 
+    const CONTAINER: &str = include_str!("../../../deploy/config.container.toml");
+
+    #[test]
+    fn container_config_parses() {
+        let config = Config::parse(&CONTAINER.replace("replace-with-", "own-")).unwrap();
+        assert_eq!(
+            config.storage.data_dir,
+            PathBuf::from("/var/lib/tinyobserve")
+        );
+        assert_eq!(config.ingest.listen, "0.0.0.0:4318".parse().unwrap());
+        assert_eq!(config.api.unwrap().listen, "0.0.0.0:8080".parse().unwrap());
+    }
+
     #[test]
     fn example_config_parses() {
         let config = Config::parse(&EXAMPLE.replace("replace-with-", "own-")).unwrap();
@@ -368,6 +381,67 @@ mod tests {
             "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\nconnectors = [\"nope\"]\ncondition = { comparison = \">\", threshold = 1 }\nquery = { metric = \"x\", aggregation = \"avg\", step_secs = 60 }",
         );
         assert!(parse_err(&text).contains("alerting.monitors[0].connectors[0]"));
+    }
+
+    #[test]
+    fn unknown_connector_key_and_type_name_the_setting() {
+        let entry =
+            "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\n";
+        let key = parse_err(&with_alerting(&format!("{entry}extra = 1")));
+        assert!(
+            key.contains("alerting.connectors[0] unknown field `extra`"),
+            "{key}"
+        );
+        let kind = parse_err(&with_alerting(&format!("{entry}type = \"slack\"")));
+        assert!(
+            kind.contains("alerting.connectors[0] unknown variant `slack`"),
+            "{kind}"
+        );
+    }
+
+    #[test]
+    fn a_webhook_connector_parses_and_bad_ones_name_the_setting() {
+        let entry = |extra: &str| {
+            with_alerting(&format!(
+                "[[alerting.connectors]]\ntype = \"webhook\"\nname = \"h\"\n{extra}"
+            ))
+        };
+        let good = Config::parse(&entry("url = \"https://hook.example/x?y=1\"")).unwrap();
+        assert_eq!(good.alerting.connectors[0].name(), "h");
+        let cases = [
+            ("missing url", String::new()),
+            (
+                "topic",
+                "url = \"https://hook.example\"\ntopic = \"t\"".into(),
+            ),
+            (
+                "unknown key",
+                "url = \"https://hook.example\"\nextra = 1".into(),
+            ),
+        ];
+        for (label, extra) in cases {
+            let message = parse_err(&entry(&extra));
+            assert!(
+                message.contains("alerting.connectors[0] "),
+                "{label}: {message}"
+            );
+        }
+        for url in [
+            "hook.example",
+            "ftp://hook.example",
+            "https://user:pw@hook.example",
+            "https://hook.example:bad",
+        ] {
+            let message = parse_err(&entry(&format!("url = \"{url}\"")));
+            assert!(
+                message.contains("alerting.connectors[0].url "),
+                "{url}: {message}"
+            );
+            assert!(
+                !message.contains(url) && !message.contains("pw"),
+                "{message}"
+            );
+        }
     }
 
     #[test]
