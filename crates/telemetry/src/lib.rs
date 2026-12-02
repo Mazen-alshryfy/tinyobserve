@@ -1122,6 +1122,7 @@ mod tests {
             service: None,
             operation: None,
             min_duration_nanos: None,
+            attributes: Vec::new(),
             errors_only: false,
         }
     }

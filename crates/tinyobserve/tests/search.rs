@@ -1031,6 +1031,67 @@ fn errors_only_finds_a_trace_whose_error_is_on_a_child() {
 }
 
 #[test]
+fn attribute_filter_finds_the_trace_whose_span_carries_it() {
+    let server = Server::start("traces_attributes");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    let with_attrs = |span: Span, attributes: Vec<KeyValue>| Span { attributes, ..span };
+    server.ingest_traces(
+        "checkout",
+        vec![
+            trace_span(1, 1, 0, "GET /cart", at(10), at(13)),
+            with_attrs(
+                trace_span(1, 2, 1, "SELECT", at(11), at(12)),
+                vec![attr("db.system", string("postgresql"))],
+            ),
+            with_attrs(
+                trace_span(2, 1, 0, "GET /cart", at(20), at(21)),
+                vec![attr("db.system", string("mysql"))],
+            ),
+            with_attrs(
+                trace_span(3, 1, 0, "GET /cart", at(30), at(31)),
+                vec![attr(
+                    "http.status_code",
+                    Some(AnyValue {
+                        value: Some(Wire::IntValue(500)),
+                    }),
+                )],
+            ),
+        ],
+    );
+    let find = |extra: Value| {
+        server.trace_search(with(
+            json!({
+                "start_unix_nano": base.to_string(),
+                "end_unix_nano": (base + DAY).to_string(),
+            }),
+            extra,
+        ))
+    };
+    let postgres = find(json!({"attributes": {"db.system": "postgresql"}}));
+    assert_eq!(trace_ids(&postgres), [trace_hex(1)]);
+    let one_span = find(json!({
+        "operation": "GET /cart",
+        "attributes": {"db.system": "postgresql"},
+    }));
+    assert!(one_span.is_empty());
+    let status = find(json!({"attributes": {"http.status_code": 500}}));
+    assert_eq!(trace_ids(&status), [trace_hex(3)]);
+    assert!(find(json!({"attributes": {"http.status_code": "500"}})).is_empty());
+    assert!(find(json!({"attributes": {"service.name": "checkout"}})).is_empty());
+    let bad = server.api_post(
+        "/api/traces/search",
+        &[READER_AUTH],
+        &json!({
+            "start_unix_nano": base.to_string(),
+            "end_unix_nano": (base + DAY).to_string(),
+            "attributes": {"a": null},
+        }),
+    );
+    assert_eq!(bad.status, 400);
+}
+
+#[test]
 fn a_trace_across_two_days_is_read_whole() {
     let server = Server::start("traces_two_days");
     let (yesterday, today) = (yesterday(), yesterday() + DAY);

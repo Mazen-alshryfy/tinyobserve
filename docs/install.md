@@ -382,6 +382,7 @@ Search:
 | `service` | The `service.name` resource attribute of the span, matched exactly. It must be a string. Optional. |
 | `operation` | The span name, matched exactly. Optional. |
 | `min_duration_nanos` | The least duration of the span, in nanoseconds. Optional. |
+| `attributes` | An object of attribute filters. A span matches when every key has that exact value in its own span attributes. Resource attributes are not matched. Values are typed, so `500` and `"500"` differ. Optional. |
 | `errors_only` | When `true`, the trace must have a span with status code 2 (error). Optional, `false` by default. |
 | `limit` | The most traces to return. Optional, 20 by default, at most 100. |
 | `cursor` | The `next_cursor` of the previous page. Optional. |
@@ -427,7 +428,7 @@ The summary covers the whole trace, not only the spans that match:
 
 #### How search works
 
-- A trace matches when one span in the range meets every condition you set: `service`, `operation` and `min_duration_nanos`. The duration is the duration of that span, not of the trace. Conditions met by different spans do not add up.
+- A trace matches when one span in the range meets every condition you set: `service`, `operation`, `min_duration_nanos` and `attributes`. The duration is the duration of that span, not of the trace. Conditions met by different spans do not add up. Attributes are not indexed, so the `attributes` filter does not speed a search up.
 - `errors_only` is separate. It needs any span of the trace with status code 2. That span can be outside the range, or in another day file.
 - Traces come newest first, ordered by their newest matching span. A trace appears once per search, even when many of its spans match.
 - The `next_cursor` has the form `<start_time>.<rowid>`, like the logs cursor. Pass it back unchanged to get the next page. It is `null` after the last page. A page can hold fewer traces than `limit`, or none, and still have a `next_cursor`: the page stops when it has read its share of the data, so keep following the cursor.

@@ -81,8 +81,11 @@ window.routeTraces = (() => {
       duration,
       errors,
       $("custom-range"),
+      $("more-filters"),
       search,
     );
+    $("attributes-hint").textContent =
+      "One key=value per line, matched on one span. Put a value in quotes to match it as text.";
 
     const notice = Object.assign(el("div", "notice"), { id: "traces-empty", hidden: true });
     notice.append(el("h2", "", "No traces found"), Object.assign(el("p"), { id: "traces-empty-text" }));
@@ -164,7 +167,7 @@ window.routeTraces = (() => {
   function readBody() {
     const invalid = [];
     const bad = checker(invalid);
-    const { start, end } = readCommon(bad);
+    const { start, end, attrs } = readCommon(bad);
     fieldError($("min-ms"), $("min-ms-error"), "");
     const ms = minMs($("min-ms").value);
     if (ms === null) bad("min-ms", "Error: Enter a duration in milliseconds, 0 or more.");
@@ -178,6 +181,7 @@ window.routeTraces = (() => {
     if (service) body.service = service;
     if (operation) body.operation = operation;
     if (ms) body.min_duration_nanos = String(Math.round(ms * 1e6));
+    if (Object.keys(attrs).length) body.attributes = attrs;
     if ($("errors-only").checked) body.errors_only = true;
     return body;
   }
@@ -188,6 +192,7 @@ window.routeTraces = (() => {
       const value = $(id).value.trim();
       if (value) params.set(key, value);
     }
+    for (const line of attrLines()) params.append("attr", line);
     if ($("errors-only").checked) params.set("errors", "1");
     return params;
   }
