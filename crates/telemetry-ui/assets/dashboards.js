@@ -101,6 +101,7 @@ window.routeDashboards = (() => {
     const retry = Object.assign(el("button", "button", "Try again"), { type: "button" });
     error.append(el("h3", "", value ? "Can't load this value" : "Can't load this chart"), el("p"), retry);
     const box = Object.assign(value ? el("ul", "tiles") : el("div", "panel-chart"), { hidden: true });
+    if (value) box.setAttribute("role", "list");
     card.append(title, loading, notice, error, box);
     const p = { panel, card, loading, notice, error, box, chart: null, state: "loading" };
     retry.addEventListener("click", () => rerun(p));
