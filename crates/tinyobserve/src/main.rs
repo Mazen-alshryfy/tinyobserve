@@ -290,11 +290,16 @@ struct AlertList {
 }
 
 impl tinyobserve_telemetry_api::Alerts for AlertList {
-    async fn list(&self) -> Result<Vec<u8>, String> {
+    async fn list(&self) -> Result<Vec<u8>, tinyobserve_telemetry_api::AlertsError> {
+        use tinyobserve_telemetry_api::AlertsError;
         let config = Arc::clone(&self.config.borrow());
-        let alerts = self.store.alerts().await.map_err(|err| err.to_string())?;
+        let alerts = self
+            .store
+            .alerts()
+            .await
+            .map_err(|err| AlertsError::Store(Box::new(err)))?;
         serde_json::to_vec(&tinyobserve_alerting::overview(&config, alerts))
-            .map_err(|err| err.to_string())
+            .map_err(AlertsError::Encode)
     }
 }
 
