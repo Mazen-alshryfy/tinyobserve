@@ -235,3 +235,6 @@ impl SqliteStore {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;
