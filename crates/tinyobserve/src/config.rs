@@ -384,6 +384,67 @@ mod tests {
     }
 
     #[test]
+    fn unknown_connector_key_and_type_name_the_setting() {
+        let entry =
+            "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\n";
+        let key = parse_err(&with_alerting(&format!("{entry}extra = 1")));
+        assert!(
+            key.contains("alerting.connectors[0] unknown field `extra`"),
+            "{key}"
+        );
+        let kind = parse_err(&with_alerting(&format!("{entry}type = \"slack\"")));
+        assert!(
+            kind.contains("alerting.connectors[0] unknown variant `slack`"),
+            "{kind}"
+        );
+    }
+
+    #[test]
+    fn a_webhook_connector_parses_and_bad_ones_name_the_setting() {
+        let entry = |extra: &str| {
+            with_alerting(&format!(
+                "[[alerting.connectors]]\ntype = \"webhook\"\nname = \"h\"\n{extra}"
+            ))
+        };
+        let good = Config::parse(&entry("url = \"https://hook.example/x?y=1\"")).unwrap();
+        assert_eq!(good.alerting.connectors[0].name(), "h");
+        let cases = [
+            ("missing url", String::new()),
+            (
+                "topic",
+                "url = \"https://hook.example\"\ntopic = \"t\"".into(),
+            ),
+            (
+                "unknown key",
+                "url = \"https://hook.example\"\nextra = 1".into(),
+            ),
+        ];
+        for (label, extra) in cases {
+            let message = parse_err(&entry(&extra));
+            assert!(
+                message.contains("alerting.connectors[0] "),
+                "{label}: {message}"
+            );
+        }
+        for url in [
+            "hook.example",
+            "ftp://hook.example",
+            "https://user:pw@hook.example",
+            "https://hook.example:bad",
+        ] {
+            let message = parse_err(&entry(&format!("url = \"{url}\"")));
+            assert!(
+                message.contains("alerting.connectors[0].url "),
+                "{url}: {message}"
+            );
+            assert!(
+                !message.contains(url) && !message.contains("pw"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn missing_token_env_is_refused() {
         let text = with_alerting(
             "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"",
@@ -395,6 +456,20 @@ mod tests {
             message.contains("alerting.connectors[0].token_env"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn debug_output_hides_every_secret() {
+        let text = "[ingest]\ntokens = [\"ingest-secret-a1\"]\n[storage]\ndata_dir = \"/d\"\n\
+            [api]\ntokens = [\"api-secret-b2\"]\n[alerting]\n\
+            [[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\ntoken_env = \"ENV_SECRET_C3\"";
+        let config = Config::parse_with_env(text, |_| Some("secret".into())).unwrap();
+        for shown in [format!("{config:?}"), format!("{config:#?}")] {
+            for secret in ["ingest-secret-a1", "api-secret-b2", "ENV_SECRET_C3"] {
+                assert!(!shown.contains(secret), "{secret} leaked");
+            }
+            assert!(shown.contains("redacted"));
+        }
     }
 
     #[test]

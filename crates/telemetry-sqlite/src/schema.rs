@@ -74,6 +74,10 @@ pub(crate) const SPAN_SIZE: &str = "length(trace_id) + length(span_id) + length(
 pub(crate) const IS_ROOT: &str =
     "(length(parent_span_id) = 0 OR parent_span_id = zeroblob(length(parent_span_id)))";
 
+// Content keys of the batches already committed to a day file, so a retry skips them.
+pub(crate) const BATCHES_SCHEMA: &str =
+    "CREATE TABLE IF NOT EXISTS batches(key INTEGER PRIMARY KEY) STRICT;";
+
 pub(crate) const KIND_GAUGE: i64 = 1;
 pub(crate) const KIND_SUM: i64 = 2;
 pub(crate) const KIND_HISTOGRAM: i64 = 3;

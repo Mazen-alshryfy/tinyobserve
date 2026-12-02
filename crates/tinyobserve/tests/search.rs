@@ -1,11 +1,10 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
 use serde_json::{Value, json};
@@ -16,6 +15,8 @@ use tinyobserve_telemetry_otlp::{
     NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs,
     ScopeMetrics, ScopeSpans, Span, SpanStatus, Sum, metric, number_data_point,
 };
+
+mod common;
 
 const DAY: u64 = 86_400_000_000_000;
 const INGEST_AUTH: (&str, &str) = ("authorization", "Bearer secret");
@@ -52,32 +53,13 @@ impl Server {
         )
         .unwrap();
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
-            .arg("--config")
-            .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        let (mut ingest, mut api) = (None, None);
-        let mut line = String::new();
-        while ingest.is_none() || api.is_none() {
-            line.clear();
-            assert!(stderr.read_line(&mut line).unwrap() > 0, "server exited");
-            let line = line.trim();
-            if let Some(addr) = line.strip_prefix("api listening on ") {
-                api = Some(addr.parse().unwrap());
-            } else if let Some(addr) = line.strip_prefix("listening on ") {
-                ingest = Some(addr.parse().unwrap());
-            }
-        }
-        thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
+        command.arg("--config").arg(&config);
+        let (mut child, lines) = common::spawn(command);
+        let (ingest, api) = common::listening(&mut child, &lines, true);
         Self {
             child,
-            ingest: ingest.unwrap(),
+            ingest,
             api: api.unwrap(),
         }
     }
@@ -182,9 +164,7 @@ fn request(
     }
     head.push_str("\r\n");
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
     let _ = stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(body));
@@ -1048,6 +1028,67 @@ fn errors_only_finds_a_trace_whose_error_is_on_a_child() {
     let errors = server.trace_search(body(true));
     assert_eq!(trace_ids(&errors), [trace_hex(1)]);
     assert_eq!(errors[0]["error"], true);
+}
+
+#[test]
+fn attribute_filter_finds_the_trace_whose_span_carries_it() {
+    let server = Server::start("traces_attributes");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    let with_attrs = |span: Span, attributes: Vec<KeyValue>| Span { attributes, ..span };
+    server.ingest_traces(
+        "checkout",
+        vec![
+            trace_span(1, 1, 0, "GET /cart", at(10), at(13)),
+            with_attrs(
+                trace_span(1, 2, 1, "SELECT", at(11), at(12)),
+                vec![attr("db.system", string("postgresql"))],
+            ),
+            with_attrs(
+                trace_span(2, 1, 0, "GET /cart", at(20), at(21)),
+                vec![attr("db.system", string("mysql"))],
+            ),
+            with_attrs(
+                trace_span(3, 1, 0, "GET /cart", at(30), at(31)),
+                vec![attr(
+                    "http.status_code",
+                    Some(AnyValue {
+                        value: Some(Wire::IntValue(500)),
+                    }),
+                )],
+            ),
+        ],
+    );
+    let find = |extra: Value| {
+        server.trace_search(with(
+            json!({
+                "start_unix_nano": base.to_string(),
+                "end_unix_nano": (base + DAY).to_string(),
+            }),
+            extra,
+        ))
+    };
+    let postgres = find(json!({"attributes": {"db.system": "postgresql"}}));
+    assert_eq!(trace_ids(&postgres), [trace_hex(1)]);
+    let one_span = find(json!({
+        "operation": "GET /cart",
+        "attributes": {"db.system": "postgresql"},
+    }));
+    assert!(one_span.is_empty());
+    let status = find(json!({"attributes": {"http.status_code": 500}}));
+    assert_eq!(trace_ids(&status), [trace_hex(3)]);
+    assert!(find(json!({"attributes": {"http.status_code": "500"}})).is_empty());
+    assert!(find(json!({"attributes": {"service.name": "checkout"}})).is_empty());
+    let bad = server.api_post(
+        "/api/traces/search",
+        &[READER_AUTH],
+        &json!({
+            "start_unix_nano": base.to_string(),
+            "end_unix_nano": (base + DAY).to_string(),
+            "attributes": {"a": null},
+        }),
+    );
+    assert_eq!(bad.status, 400);
 }
 
 #[test]

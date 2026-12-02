@@ -291,6 +291,12 @@ pub trait LogStore: Send + Sync {
         limit: usize,
         after: Option<Cursor>,
     ) -> impl Future<Output = Result<Page, QueryError>> + Send;
+
+    /// Counts the records matching the query, grouped by its `by` keys.
+    fn count(
+        &self,
+        query: LogCountQuery,
+    ) -> impl Future<Output = Result<Vec<LogCount>, QueryError>> + Send;
 }
 
 /// Storage for metric points.
@@ -553,6 +559,13 @@ mod tests {
                 cursors: Vec::new(),
                 next: None,
             }))
+        }
+
+        fn count(
+            &self,
+            _: LogCountQuery,
+        ) -> impl Future<Output = Result<Vec<LogCount>, QueryError>> + Send {
+            std::future::ready(Ok(Vec::new()))
         }
     }
 
@@ -825,6 +838,45 @@ mod tests {
         }
     }
 
+    fn log_count_query() -> LogCountQuery {
+        LogCountQuery {
+            query: Query {
+                start_unix_nano: 0,
+                end_unix_nano: 1000,
+                service: None,
+                min_severity_number: None,
+                attributes: Vec::new(),
+                text: None,
+            },
+            by: Vec::new(),
+        }
+    }
+
+    fn log_counts(query: LogCountQuery) -> Result<Vec<LogCount>, QueryError> {
+        let fake = Fake(Mutex::default(), Scans::default());
+        poll_ready(Search::new(fake).log_counts(query))
+    }
+
+    #[test]
+    fn log_counts_reject_a_bad_range_and_repeated_by_keys() {
+        assert!(log_counts(log_count_query()).is_ok());
+        let mut empty = log_count_query();
+        empty.query.end_unix_nano = 0;
+        assert!(matches!(
+            log_counts(empty),
+            Err(QueryError::InvalidQuery(_))
+        ));
+        let mut long = log_count_query();
+        long.query.end_unix_nano = MAX_RANGE_NANOS + 1;
+        assert!(matches!(log_counts(long), Err(QueryError::InvalidQuery(_))));
+        let mut repeated = log_count_query();
+        repeated.by = vec!["a".into(), "b".into(), "a".into()];
+        assert!(matches!(
+            log_counts(repeated),
+            Err(QueryError::InvalidQuery("by labels must be distinct"))
+        ));
+    }
+
     /// The error, or the query the store received.
     fn metrics_search(query: MetricQuery) -> Result<MetricQuery, QueryError> {
         let fake = MetricSearchFake::default();
@@ -1070,6 +1122,7 @@ mod tests {
             service: None,
             operation: None,
             min_duration_nanos: None,
+            attributes: Vec::new(),
             errors_only: false,
         }
     }

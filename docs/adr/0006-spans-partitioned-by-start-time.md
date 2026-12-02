@@ -8,6 +8,7 @@ Consequences:
 - The days of a Trace are not known in advance, so a read must look in every day file that exists.
 - Retention and the disk cap need no extra step, and no state is shared between files.
 - Once an older day is deleted, part of a Trace can be left. Reads of a Trace, and any later feature built on them, must tolerate a missing parent Span.
+- A trace search filtered by Span attribute decodes the attributes of each Span it examines. The search budget bounds that work, not an index.
 
 ## Considered Options
 

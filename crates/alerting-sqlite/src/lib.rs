@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS notifications (
     monitor TEXT NOT NULL,
     group_labels TEXT NOT NULL,
     labels TEXT NOT NULL,
+    from_state TEXT NOT NULL DEFAULT 'ok',
     to_state TEXT NOT NULL,
     created INTEGER NOT NULL,
     next_at INTEGER NOT NULL,
@@ -42,13 +43,34 @@ fn store(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::Store(error.into())
 }
 
+/// Adds `notifications.from_state` to older files, copied from the matching change.
+fn migrate(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    let tx = conn.transaction()?;
+    if tx
+        .prepare("SELECT from_state FROM notifications LIMIT 0")
+        .is_err()
+    {
+        tx.execute_batch(
+            "ALTER TABLE notifications ADD COLUMN from_state TEXT NOT NULL DEFAULT 'ok'; \
+             UPDATE notifications SET from_state = COALESCE(( \
+                 SELECT c.from_state FROM changes c \
+                 WHERE c.monitor = notifications.monitor \
+                 AND c.group_labels = notifications.group_labels \
+                 AND c.time = notifications.created \
+                 ORDER BY c.id DESC LIMIT 1), 'ok');",
+        )?;
+    }
+    tx.pragma_update(None, "user_version", 3)?;
+    tx.commit()
+}
+
 impl SqliteAlertStore {
     pub fn open(path: &Path) -> Result<Self, rusqlite::Error> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", 2)?;
+        migrate(&mut conn)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -137,13 +159,15 @@ impl AlertStore for SqliteAlertStore {
                     for connector in &c.connectors {
                         tx.execute(
                             "INSERT INTO notifications \
-                             (connector, monitor, group_labels, labels, to_state, created, next_at) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                             (connector, monitor, group_labels, labels, from_state, to_state, \
+                              created, next_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
                             params![
                                 connector,
                                 c.monitor,
                                 c.group,
                                 c.labels,
+                                c.from.unwrap_or(State::Ok).as_str(),
                                 c.to.as_str(),
                                 at
                             ],
@@ -188,7 +212,8 @@ impl Outbox for SqliteAlertStore {
         self.run(move |conn| {
             let mut statement = conn
                 .prepare(
-                    "SELECT id, connector, monitor, labels, to_state, created, next_at FROM ( \
+                    "SELECT id, connector, monitor, group_labels, labels, from_state, to_state, created, \
+                            next_at FROM ( \
                          SELECT *, ROW_NUMBER() OVER (PARTITION BY connector ORDER BY id) AS rn \
                          FROM notifications WHERE failed = 0) \
                      WHERE rn <= ?1 ORDER BY id",
@@ -201,23 +226,31 @@ impl Outbox for SqliteAlertStore {
                         r.get(1)?,
                         r.get(2)?,
                         r.get(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, i64>(6)?,
+                        r.get(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
                     ))
                 })
                 .map_err(store)?;
             let mut pending = Vec::new();
             for row in rows {
-                let (id, connector, monitor, labels, to, created, next) = row.map_err(store)?;
-                let to = State::parse(&to).ok_or_else(|| {
-                    Error::Store(format!("unknown notification state {to:?}").into())
-                })?;
+                let (id, connector, monitor, group, labels, from, to, created, next) =
+                    row.map_err(store)?;
+                let parse = |state: &str| {
+                    State::parse(state).ok_or_else(|| {
+                        Error::Store(format!("unknown notification state {state:?}").into())
+                    })
+                };
+                let (from, to) = (parse(&from)?, parse(&to)?);
                 pending.push(Notification {
                     id,
                     connector,
                     monitor,
                     labels,
+                    group,
+                    from,
                     to,
                     created_unix_nano: nanos_from_sql(created).map_err(store)?,
                     next_unix_nano: nanos_from_sql(next).map_err(store)?,
@@ -484,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn change_ids_increase_and_the_schema_is_version_two() {
+    fn change_ids_increase_and_the_schema_is_version_three() {
         let path = temp_file();
         let store = SqliteAlertStore::open(&path).unwrap();
         block_on(store.record(vec![
@@ -500,7 +533,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     fn with_connectors(mut c: Change, names: &[&str]) -> Change {
@@ -550,6 +583,22 @@ mod tests {
         let rows = pending(&store, 10);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].to, State::NoData);
+    }
+
+    #[test]
+    fn a_row_keeps_its_group_and_the_state_it_came_from() {
+        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        block_on(store.record(vec![with_connectors(
+            change("a", None, State::Firing, 5),
+            &["a"],
+        )]))
+        .unwrap();
+        let back = with_connectors(change("a", Some(State::Firing), State::Ok, 9), &["a"]);
+        block_on(store.record(vec![back])).unwrap();
+        let rows = pending(&store, 10);
+        assert_eq!((rows[0].to, rows[0].from), (State::Firing, State::Ok));
+        assert_eq!((rows[1].to, rows[1].from), (State::Ok, State::Firing));
+        assert_eq!(rows[1].group, "a");
     }
 
     #[test]
@@ -692,6 +741,13 @@ mod tests {
         assert_eq!(pending(&store, 2).len(), 2);
     }
 
+    fn version(path: &Path) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
     #[test]
     fn a_version_one_file_gets_the_notifications_table() {
         let path = temp_file();
@@ -706,5 +762,42 @@ mod tests {
         }
         let store = SqliteAlertStore::open(&path).unwrap();
         assert!(pending(&store, 10).is_empty());
+        assert_eq!(version(&path), 3);
+    }
+
+    #[test]
+    fn a_version_two_file_backfills_from_state_from_its_changes() {
+        let path = temp_file();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE changes (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 monitor TEXT NOT NULL, group_labels TEXT NOT NULL, \
+                 from_state TEXT NOT NULL, to_state TEXT NOT NULL, time INTEGER NOT NULL); \
+                 CREATE TABLE notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 connector TEXT NOT NULL, monitor TEXT NOT NULL, group_labels TEXT NOT NULL, \
+                 labels TEXT NOT NULL, to_state TEXT NOT NULL, created INTEGER NOT NULL, \
+                 next_at INTEGER NOT NULL, failed INTEGER NOT NULL DEFAULT 0); \
+                 INSERT INTO changes (monitor, group_labels, from_state, to_state, time) \
+                 VALUES ('hot', 'a', 'ok', 'firing', 5), ('hot', 'a', 'firing', 'ok', 9); \
+                 INSERT INTO notifications \
+                 (connector, monitor, group_labels, labels, to_state, created, next_at) \
+                 VALUES ('c', 'hot', 'a', 'host=a', 'firing', 5, 5), \
+                 ('c', 'hot', 'a', 'host=a', 'ok', 9, 9); \
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let store = SqliteAlertStore::open(&path).unwrap();
+        let rows = pending(&store, 10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].to, rows[0].from), (State::Firing, State::Ok));
+        assert_eq!((rows[1].to, rows[1].from), (State::Ok, State::Firing));
+        assert_eq!(rows[1].group, "a");
+        assert_eq!(version(&path), 3);
+        drop(store);
+        let again = pending(&SqliteAlertStore::open(&path).unwrap(), 10);
+        assert_eq!(again, rows);
+        assert_eq!(version(&path), 3);
     }
 }

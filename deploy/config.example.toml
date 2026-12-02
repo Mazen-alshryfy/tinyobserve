@@ -24,7 +24,7 @@ traces_retention_days = 7
 # Share of the data directory's filesystem that may be used, from 1 to 99, measured like df.
 disk_cap_percent = 80
 
-# Optional. Monitors and the ntfy connectors that receive their alerts.
+# Optional. Monitors and the connectors (ntfy or webhook) that receive their alerts.
 # A connector reads its token from the environment variable named by token_env.
 # The token is never written in this file.
 #[[alerting.connectors]]

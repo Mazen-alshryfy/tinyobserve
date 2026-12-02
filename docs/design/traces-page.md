@@ -14,7 +14,7 @@ When a request in my homelab was slow or failed, I want to find its trace and se
 - `POST /api/traces/get` with `trace_id` (32 hex characters): the same summary plus `truncated` and `spans`, earliest first. At most 10,000 spans or about 2 MiB; then `truncated` is `true` and `span_count` still holds the full count. `incomplete` is also `true` when `truncated` is.
 - Each span: `span_id`, `parent_span_id` (empty for a root), `trace_state`, `flags`, `name`, `kind` (OTLP integer 0 to 5), `start_time_unix_nano`, `end_time_unix_nano`, `status_code` (0 unset, 1 ok, 2 error), `status_message`, `attributes`, `events` (`time_unix_nano`, `name`, `attributes`), `links` (`trace_id`, `span_id`, `trace_state`, `attributes`, `flags`), `resource_attributes`, `scope_name`, `scope_version`.
 - Errors: `401`; `400` with `{"error"}` (range, limit, `trace_id must be 32 hex characters`); `404` `trace not found`; `503` with `Retry-After: 1` and `too many requests in flight`, `storage is not available`, `storage read timed out`, `search timed out` (search) or `query timed out` (get); `500` `search failed`.
-- There is no attribute filter and no endpoint that lists services or operations.
+- The search takes an `attributes` object that a single span must match exactly, typed as in the logs filter. There is no endpoint that lists services or operations.
 
 ## Flow
 
@@ -37,7 +37,7 @@ When a request in my homelab was slow or failed, I want to find its trace and se
 
 - The page lives at `/traces`, served with the same `index.html`. The script picks the view from `location.pathname`, as for `/metrics`.
 - The header nav gets a third link: "Logs", "Metrics", "Traces". Each page keeps the other two links' `href` set to `<path>?range=…[&from=…&to=…]`, as `metrics-page.md` describes. Only the time range is shared; the trace hash is never carried to another page.
-- Search filters live in the query string, written with `history.replaceState` after each successful search: `range`, `from`, `to` (shared), `service`, `operation`, `min_ms`, `errors=1`. Unknown or invalid values fall back to the defaults without an error.
+- Search filters live in the query string, written with `history.replaceState` after each successful search: `range`, `from`, `to` (shared), `service`, `operation`, `min_ms`, repeated `attr` (one `key=value` each, as on logs), `errors=1`. Unknown or invalid values fall back to the defaults without an error.
 - The open trace lives in the hash: `#trace=<32 hex>` plus an optional `&span=<16 hex>`. Parse it with `URLSearchParams(location.hash.slice(1))`. Upper-case hex is accepted and shown in lower case.
   - Opening a result is a normal link to the hash, so the browser pushes a history entry. Back and Forward fire `hashchange`; the page shows the view the hash names. No click handler is needed on result rows.
   - Selecting a span rewrites the hash with `replaceState`, so a copied URL opens the same span without adding history entries.
@@ -76,7 +76,7 @@ Same rules as `metrics-page.md`. The three links fit on the narrow nav row at 32
 +---------------------------------------------------------------------------+
 ```
 
-- Form: the logs filter row. Widths: Time range `12rem`, Service `12rem`, Operation `flex: 1 1 14rem`, Min. duration `10rem`. The checkbox field sits on the last row next to Search. Custom From and To get their own row, as on logs. There is no "More filters".
+- Form: the logs filter row. Widths: Time range `12rem`, Service `12rem`, Operation `flex: 1 1 14rem`, Min. duration `10rem`. The checkbox field sits on the last row next to Search. Custom From and To get their own row, as on logs. The logs "More filters" group (the attributes textarea) sits before Search, with the hint "One key=value per line, matched on one span. Put a value in quotes to match it as text."
 - The list is an `<ol class="traces" aria-label="Traces, newest first">`. Each `<li>` holds one `<a href="#trace=<id>">`, a CSS grid with columns `[time] 23ch [status] 5ch [service] minmax(6rem, 12rem) [name] 1fr [duration] 8ch [spans] 9ch`, gap `--space-3`, padding `--space-2` `--space-3`, `min-height: var(--target)`, a 1 px `--color-border` line between rows. Service and name are cut with an ellipsis; duration and spans are right-aligned.
 - Row links use `--color-text`, no underline. Hover: `--color-surface` background, as logs rows.
 

@@ -6,7 +6,7 @@ pub const DEFAULT_TRACE_LIMIT: usize = 20;
 pub const MAX_TRACE_LIMIT: usize = 100;
 
 /// Filters for a trace search; a trace matches when one span meets every filter that is set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TraceQuery {
     /// Inclusive.
     pub start_unix_nano: u64,
@@ -18,6 +18,8 @@ pub struct TraceQuery {
     pub operation: Option<String>,
     /// Shortest span duration in nanoseconds.
     pub min_duration_nanos: Option<u64>,
+    /// Pairs that must each equal an attribute of the same span.
+    pub attributes: Vec<(String, AnyValue)>,
     /// Only traces whose summary reports an error.
     pub errors_only: bool,
 }
@@ -25,7 +27,14 @@ pub struct TraceQuery {
 impl TraceQuery {
     /// One span must meet every set condition. `errors_only` is not part of it.
     #[must_use]
-    pub fn matches_span(&self, start: u64, end: u64, name: &str, resource: &[KeyValue]) -> bool {
+    pub fn matches_span(
+        &self,
+        start: u64,
+        end: u64,
+        name: &str,
+        resource: &[KeyValue],
+        attributes: &[KeyValue],
+    ) -> bool {
         (self.start_unix_nano..self.end_unix_nano).contains(&start)
             && self.service.as_ref().is_none_or(|service| {
                 has(resource, "service.name", &AnyValue::String(service.clone()))
@@ -37,6 +46,7 @@ impl TraceQuery {
             && self
                 .min_duration_nanos
                 .is_none_or(|min| end.saturating_sub(start) >= min)
+            && self.attributes.iter().all(|(k, v)| has(attributes, k, v))
     }
 }
 
@@ -120,8 +130,19 @@ mod tests {
             service: None,
             operation: None,
             min_duration_nanos: None,
+            attributes: Vec::new(),
             errors_only: false,
         }
+    }
+
+    fn attrs(pairs: &[(&str, AnyValue)]) -> Vec<KeyValue> {
+        pairs
+            .iter()
+            .map(|(key, value)| KeyValue {
+                key: (*key).into(),
+                value: Some(value.clone()),
+            })
+            .collect()
     }
 
     fn summary(span_count: u64, incomplete: bool) -> TraceSummary {
@@ -161,10 +182,10 @@ mod tests {
     #[test]
     fn range_is_start_inclusive_end_exclusive() {
         let q = query();
-        assert!(!q.matches_span(99, 99, "op", &[]));
-        assert!(q.matches_span(100, 100, "op", &[]));
-        assert!(q.matches_span(199, 199, "op", &[]));
-        assert!(!q.matches_span(200, 200, "op", &[]));
+        assert!(!q.matches_span(99, 99, "op", &[], &[]));
+        assert!(q.matches_span(100, 100, "op", &[], &[]));
+        assert!(q.matches_span(199, 199, "op", &[], &[]));
+        assert!(!q.matches_span(200, 200, "op", &[], &[]));
     }
 
     #[test]
@@ -173,9 +194,21 @@ mod tests {
             service: Some("api".into()),
             ..query()
         };
-        assert!(q.matches_span(150, 160, "op", &resource(AnyValue::String("api".into()))));
-        assert!(!q.matches_span(150, 160, "op", &resource(AnyValue::String("web".into()))));
-        assert!(!q.matches_span(150, 160, "op", &[]));
+        assert!(q.matches_span(
+            150,
+            160,
+            "op",
+            &resource(AnyValue::String("api".into())),
+            &[]
+        ));
+        assert!(!q.matches_span(
+            150,
+            160,
+            "op",
+            &resource(AnyValue::String("web".into())),
+            &[]
+        ));
+        assert!(!q.matches_span(150, 160, "op", &[], &[]));
     }
 
     #[test]
@@ -184,7 +217,7 @@ mod tests {
             service: Some("1".into()),
             ..query()
         };
-        assert!(!q.matches_span(150, 160, "op", &resource(AnyValue::Int(1))));
+        assert!(!q.matches_span(150, 160, "op", &resource(AnyValue::Int(1)), &[]));
     }
 
     #[test]
@@ -193,8 +226,8 @@ mod tests {
             operation: Some("op".into()),
             ..query()
         };
-        assert!(q.matches_span(150, 160, "op", &[]));
-        assert!(!q.matches_span(150, 160, "other", &[]));
+        assert!(q.matches_span(150, 160, "op", &[], &[]));
+        assert!(!q.matches_span(150, 160, "other", &[], &[]));
     }
 
     #[test]
@@ -203,8 +236,8 @@ mod tests {
             min_duration_nanos: Some(10),
             ..query()
         };
-        assert!(q.matches_span(150, 160, "op", &[]));
-        assert!(!q.matches_span(150, 159, "op", &[]));
+        assert!(q.matches_span(150, 160, "op", &[], &[]));
+        assert!(!q.matches_span(150, 159, "op", &[], &[]));
     }
 
     #[test]
@@ -213,12 +246,12 @@ mod tests {
             min_duration_nanos: Some(1),
             ..query()
         };
-        assert!(!q.matches_span(150, 100, "op", &[]));
+        assert!(!q.matches_span(150, 100, "op", &[], &[]));
         let q = TraceQuery {
             min_duration_nanos: Some(0),
             ..query()
         };
-        assert!(q.matches_span(150, 100, "op", &[]));
+        assert!(q.matches_span(150, 100, "op", &[], &[]));
     }
 
     #[test]
@@ -227,14 +260,58 @@ mod tests {
             service: Some("api".into()),
             operation: Some("op".into()),
             min_duration_nanos: Some(10),
+            attributes: vec![("x".into(), AnyValue::String("1".into()))],
             ..query()
         };
         let api = resource(AnyValue::String("api".into()));
-        assert!(q.matches_span(150, 160, "op", &api));
-        assert!(!q.matches_span(50, 160, "op", &api));
-        assert!(!q.matches_span(150, 160, "op", &[]));
-        assert!(!q.matches_span(150, 160, "other", &api));
-        assert!(!q.matches_span(150, 155, "op", &api));
+        let x = attrs(&[("x", AnyValue::String("1".into()))]);
+        assert!(q.matches_span(150, 160, "op", &api, &x));
+        assert!(!q.matches_span(50, 160, "op", &api, &x));
+        assert!(!q.matches_span(150, 160, "op", &[], &x));
+        assert!(!q.matches_span(150, 160, "other", &api, &x));
+        assert!(!q.matches_span(150, 155, "op", &api, &x));
+        assert!(!q.matches_span(150, 160, "op", &api, &[]));
+    }
+
+    #[test]
+    fn attribute_alone() {
+        let q = TraceQuery {
+            attributes: vec![("x".into(), AnyValue::String("1".into()))],
+            ..query()
+        };
+        let hit = attrs(&[("y", AnyValue::Int(2)), ("x", AnyValue::String("1".into()))]);
+        assert!(q.matches_span(150, 160, "op", &[], &hit));
+        assert!(!q.matches_span(
+            150,
+            160,
+            "op",
+            &[],
+            &attrs(&[("x", AnyValue::String("2".into()))])
+        ));
+        assert!(!q.matches_span(
+            150,
+            160,
+            "op",
+            &[],
+            &attrs(&[("y", AnyValue::String("1".into()))])
+        ));
+        assert!(!q.matches_span(150, 160, "op", &[], &[]));
+    }
+
+    #[test]
+    fn attribute_type_must_match() {
+        let q = TraceQuery {
+            attributes: vec![("code".into(), AnyValue::Int(500))],
+            ..query()
+        };
+        assert!(q.matches_span(150, 160, "op", &[], &attrs(&[("code", AnyValue::Int(500))])));
+        assert!(!q.matches_span(
+            150,
+            160,
+            "op",
+            &[],
+            &attrs(&[("code", AnyValue::String("500".into()))])
+        ));
     }
 
     #[test]
@@ -243,7 +320,7 @@ mod tests {
             errors_only: true,
             ..query()
         };
-        assert!(q.matches_span(150, 160, "op", &[]));
+        assert!(q.matches_span(150, 160, "op", &[], &[]));
     }
 
     #[test]

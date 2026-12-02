@@ -1,11 +1,12 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod common;
 
 struct Outcome {
     code: Option<i32>,
@@ -26,7 +27,7 @@ fn run(config: &Path) -> Outcome {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + common::TIMEOUT;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
             child.kill().unwrap();
@@ -150,6 +151,71 @@ fn example_config_is_refused_as_shipped() {
     assert!(out.stderr.contains("ingest.tokens[0]"), "{}", out.stderr);
 }
 
+const NTFY_ENTRY: &str =
+    "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\n";
+
+#[test]
+fn an_unknown_connector_key_or_type_stops_startup() {
+    for (name, extra) in [("key", "extra = 1"), ("type", "type = \"slack\"")] {
+        let dir = tmp(&format!("config_bad_connector_{name}"));
+        let alerting = format!("{NTFY_ENTRY}{extra}\n");
+        let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), &alerting);
+        let out = run(&config);
+        assert_eq!(out.code, Some(1));
+        assert!(
+            out.stderr.contains("alerting.connectors[0]"),
+            "{name}: {}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn an_invalid_log_monitor_stops_startup() {
+    let dir = tmp("config_bad_log_monitor");
+    let alerting = "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\ncondition = { comparison = \">\", threshold = 1 }\nquery = { signal = \"logs\", aggregation = \"max\", step_secs = 60 }\n";
+    let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), alerting);
+    let out = run(&config);
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr.contains("alerting.monitors[0]"),
+        "{}",
+        out.stderr
+    );
+}
+
+const WEBHOOK_ENTRY: &str = "[[alerting.connectors]]\ntype = \"webhook\"\nname = \"h\"\n";
+
+#[test]
+fn a_bad_webhook_connector_stops_startup_without_echoing_the_url() {
+    let cases = [
+        (
+            "url",
+            "url = \"ftp://hook.example/secret-path\"",
+            "alerting.connectors[0].url",
+        ),
+        (
+            "key",
+            "url = \"https://hook.example\"\nextra = 1",
+            "alerting.connectors[0]",
+        ),
+        ("missing", "", "alerting.connectors[0]"),
+    ];
+    for (name, body, setting) in cases {
+        let dir = tmp(&format!("config_bad_webhook_{name}"));
+        let alerting = format!("{WEBHOOK_ENTRY}{body}\n");
+        let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), &alerting);
+        let out = run(&config);
+        assert_eq!(out.code, Some(1));
+        assert!(out.stderr.contains(setting), "{name}: {}", out.stderr);
+        assert!(
+            !out.stderr.contains("secret-path"),
+            "{name}: {}",
+            out.stderr
+        );
+    }
+}
+
 #[test]
 fn container_config_is_refused_as_shipped() {
     let container = concat!(
@@ -162,15 +228,10 @@ fn container_config_is_refused_as_shipped() {
 }
 
 fn next_line_containing(lines: &mpsc::Receiver<String>, needle: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match lines.recv_timeout(left) {
-            Ok(line) if line.contains(needle) => return line,
-            Ok(_) => {}
-            Err(err) => panic!("no stderr line containing {needle:?}: {err}"),
-        }
-    }
+    common::wait_for(lines, common::TIMEOUT, |line| {
+        line.contains(needle).then(|| line.to_string())
+    })
+    .unwrap_or_else(|| panic!("no stderr line containing {needle:?}"))
 }
 
 #[test]
@@ -194,23 +255,14 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     let write = |alerting: String| fs::write(&config, format!("{base}{alerting}")).unwrap();
     write(connector("") + &monitor("m", "c"));
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
+    command
         .arg("--config")
         .arg(&config)
         .env("TINYOBSERVE_TEST_TOKEN", "t")
-        .env_remove("TINYOBSERVE_TEST_UNSET")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (sender, lines) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
-                break;
-            }
-        }
-    });
+        .env_remove("TINYOBSERVE_TEST_UNSET");
+    let (child, lines) = common::spawn(command);
+    let mut child = common::KillOnDrop(child);
     next_line_containing(&lines, "listening on");
     let pid = child.id().to_string();
     let hangup = || {
@@ -241,6 +293,36 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     hangup();
     next_line_containing(&lines, "config reloaded (monitors: 2, connectors: 1)");
 
+    for bad in ["extra = 1", "type = \"slack\""] {
+        write(connector(bad) + &monitor("m", "c"));
+        hangup();
+        let line = next_line_containing(&lines, "config reload failed");
+        assert!(
+            line.contains("keeping monitors: 2, connectors: 1"),
+            "{line}"
+        );
+        // toml prints the setting on a later line of its multi-line error
+        next_line_containing(&lines, "alerting.connectors[0]");
+    }
+
+    for bad in [
+        "type = \"webhook\"\nurl = \"ftp://hook.example\"",
+        "type = \"webhook\"\nurl = \"https://hook.example\"\nextra = 1",
+    ] {
+        let webhook = format!("[[alerting.connectors]]\nname = \"c\"\n{bad}\n");
+        write(webhook + &monitor("m", "c"));
+        hangup();
+        let line = next_line_containing(&lines, "config reload failed");
+        assert!(
+            line.contains("keeping monitors: 2, connectors: 1"),
+            "{line}"
+        );
+        // a parse error names the setting on a later line, a validation error on this one
+        if !line.contains("alerting.connectors[0]") {
+            next_line_containing(&lines, "alerting.connectors[0]");
+        }
+    }
+
     write(monitor("m", "nope"));
     hangup();
     let line = next_line_containing(&lines, "config reload failed");
@@ -249,8 +331,23 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
         "{line}"
     );
 
+    let log_monitor = "[[alerting.monitors]]\nname = \"l\"\ninterval_secs = 60\ncondition = { comparison = \">\", threshold = 1 }\nquery = { signal = \"logs\", aggregation = \"max\", step_secs = 60 }\n";
+    write(
+        connector("token_env = \"TINYOBSERVE_TEST_TOKEN\"")
+            + &monitor("m", "c")
+            + &monitor("n", "c")
+            + log_monitor,
+    );
+    hangup();
+    let line = next_line_containing(&lines, "config reload failed");
+    assert!(
+        line.contains("keeping monitors: 2, connectors: 1"),
+        "{line}"
+    );
+    if !line.contains("alerting.monitors[2]") {
+        next_line_containing(&lines, "alerting.monitors[2]");
+    }
+
     let alive = child.try_wait().unwrap().is_none();
-    child.kill().unwrap();
-    child.wait().unwrap();
     assert!(alive, "the process died on SIGHUP");
 }

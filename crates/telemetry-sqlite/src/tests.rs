@@ -935,6 +935,13 @@ fn names(dir: &Path) -> Vec<String> {
     found
 }
 
+/// Sidecars come and go with open connections, so only the day files count.
+fn day_files(dir: &Path) -> Vec<String> {
+    let mut found = names(dir);
+    found.retain(|name| name.ends_with(".sqlite"));
+    found
+}
+
 fn drop_logs(store: &mut SqliteStore, cutoff: u64, now: u64) -> Dropped {
     store.drop_before(Signal::Logs, cutoff, now).unwrap()
 }
@@ -2121,10 +2128,10 @@ fn trace_read_creates_no_files() {
         vec![node(1, 0, 10, 20, &attrs("svc"))],
     );
     let traces = dir.join("traces");
-    let before = names(&traces);
+    let before = day_files(&traces);
     let reader = SqliteStore::open(&dir).unwrap();
     assert!(reader.trace(&[1; 16], || false).unwrap().is_some());
-    assert_eq!(names(&traces), before);
+    assert_eq!(day_files(&traces), before);
 }
 
 #[test]
@@ -2183,6 +2190,7 @@ fn tquery(start: u64, end: u64) -> TraceQuery {
         service: None,
         operation: None,
         min_duration_nanos: None,
+        attributes: Vec::new(),
         errors_only: false,
     }
 }
@@ -2399,6 +2407,135 @@ fn examined_bytes_end_a_page_after_the_candidate_finishes() {
     assert_eq!(trace_ids(&pages), [2, 1]);
 }
 
+fn with_x(span: Span, value: &str) -> Span {
+    Span {
+        attributes: vec![kv("x", Some(AnyValue::String(value.into())))],
+        ..span
+    }
+}
+
+fn x_is(value: &str) -> TraceQuery {
+    TraceQuery {
+        attributes: vec![("x".into(), AnyValue::String(value.into()))],
+        ..tquery(0, 100)
+    }
+}
+
+#[test]
+fn an_attribute_must_hold_on_the_same_span_as_the_service() {
+    let (_, store) = trace_store(
+        "ts_attr_same_span",
+        vec![
+            with_x(tspan(1, 1, 10, 11, 0, &attrs("a")), "1"),
+            Span {
+                attributes: Vec::new(),
+                ..tspan(1, 2, 20, 21, 0, &attrs("b"))
+            },
+        ],
+    );
+    let ids = |query: &TraceQuery| trace_ids(&trace_pages(&store, query, 10, WIDE));
+    let on_b = TraceQuery {
+        service: Some("b".into()),
+        ..x_is("1")
+    };
+    assert!(ids(&on_b).is_empty());
+    assert_eq!(ids(&x_is("1")), [1]);
+    let on_a = TraceQuery {
+        service: Some("a".into()),
+        ..x_is("1")
+    };
+    assert_eq!(ids(&on_a), [1]);
+}
+
+#[test]
+fn an_attribute_filter_pages_and_ignores_non_matching_spans_above_the_cursor() {
+    let r = attrs("svc");
+    let (_, store) = trace_store(
+        "ts_attr_paging",
+        vec![
+            Span {
+                attributes: Vec::new(),
+                ..tspan(1, 1, 30, 31, 0, &r)
+            },
+            with_x(tspan(2, 1, 20, 21, 0, &r), "1"),
+            with_x(tspan(1, 2, 10, 11, 0, &r), "1"),
+        ],
+    );
+    let pages = trace_pages(&store, &x_is("1"), 1, WIDE);
+    assert_eq!(trace_ids(&pages), [2, 1]);
+}
+
+#[test]
+fn a_resource_attribute_is_not_a_span_attribute() {
+    let mut resource = vec![kv("x", Some(AnyValue::String("1".into())))];
+    resource.push(kv("service.name", Some(AnyValue::String("svc".into()))));
+    let (_, store) = trace_store(
+        "ts_attr_resource",
+        vec![tspan(1, 1, 10, 11, 0, &Arc::from(resource))],
+    );
+    assert!(trace_ids(&trace_pages(&store, &x_is("1"), 10, WIDE)).is_empty());
+}
+
+fn big_x(trace: u8, id: u8, start: u64) -> Span {
+    with_x(
+        tspan(trace, id, start, start + 1, 0, &attrs("svc")),
+        &"1".repeat(10_000),
+    )
+}
+
+#[test]
+fn span_attributes_are_charged_to_the_byte_budget_only_when_filtered() {
+    let (_, store) = trace_store("ts_attr_bytes", vec![big_x(1, 1, 10), big_x(2, 1, 20)]);
+    let budget = Budget {
+        examined_bytes: 5_000,
+        ..WIDE
+    };
+    let filtered = TraceQuery {
+        attributes: vec![("x".into(), AnyValue::String("1".repeat(10_000)))],
+        ..tquery(0, 100)
+    };
+    let pages = trace_pages(&store, &filtered, 10, budget);
+    assert_eq!(trace_ids(&pages), [2, 1]);
+    assert!(pages.len() > 1);
+    let pages = trace_pages(&store, &tquery(0, 100), 10, budget);
+    assert_eq!(trace_ids(&pages), [2, 1]);
+    assert_eq!(pages.len(), 1);
+}
+
+#[test]
+fn the_cursor_lookback_charges_span_attributes_when_filtered() {
+    let (_, store) = trace_store(
+        "ts_attr_lookback",
+        vec![
+            big_x(1, 1, 30),
+            with_x(tspan(1, 2, 10, 11, 0, &attrs("svc")), &"1".repeat(10_000)),
+        ],
+    );
+    let budget = Budget {
+        examined_bytes: 15_000,
+        ..WIDE
+    };
+    let after = Some(Cursor {
+        time_unix_nano: 30,
+        sequence: 1,
+    });
+    let first = |query: &TraceQuery| {
+        store
+            .search_traces(query, 10, after, budget, || false)
+            .unwrap()
+    };
+    let filtered = TraceQuery {
+        attributes: vec![("x".into(), AnyValue::String("1".repeat(10_000)))],
+        ..tquery(0, 100)
+    };
+    let page = first(&filtered);
+    assert!(page.traces.is_empty());
+    assert!(page.next.is_some());
+    let page = first(&tquery(0, 100));
+    assert!(page.traces.is_empty());
+    assert_eq!(page.next, None);
+}
+
 #[test]
 fn a_trace_bigger_than_the_row_budget_still_progresses() {
     let r = attrs("svc");
@@ -2480,10 +2617,10 @@ fn trace_search_creates_no_files() {
     let r = attrs("svc");
     let (dir, store) = trace_store("ts_no_files", vec![tspan(1, 1, 10, 11, 0, &r)]);
     let traces = dir.join("traces");
-    let before = names(&traces);
+    let before = day_files(&traces);
     let pages = trace_pages(&store, &tquery(0, DAY), 10, WIDE);
     assert_eq!(trace_ids(&pages), [1]);
-    assert_eq!(names(&traces), before);
+    assert_eq!(day_files(&traces), before);
 }
 
 #[test]
@@ -3253,4 +3390,169 @@ fn full_reader_queue_rejects_a_stored_size_read() {
         block_on(telemetry::StoredSize::stored_bytes(&store)),
         Err(QueryError::StorageUnavailable)
     ));
+}
+
+fn log_count_query(start: u64, end: u64, by: &[&str]) -> LogCountQuery {
+    LogCountQuery {
+        query: Query {
+            start_unix_nano: start,
+            end_unix_nano: end,
+            service: None,
+            min_severity_number: None,
+            attributes: Vec::new(),
+            text: None,
+        },
+        by: by.iter().map(|key| (*key).to_owned()).collect(),
+    }
+}
+
+fn append_logs(store: &SqliteLogStore, records: Vec<LogRecord>) {
+    block_on(telemetry::LogStore::append(store, records)).unwrap();
+}
+
+type Counted = Vec<(Option<String>, u64)>;
+
+fn counted(store: &SqliteLogStore, query: LogCountQuery) -> Result<Counted, QueryError> {
+    let mut groups: Counted = block_on(telemetry::LogStore::count(store, query))?
+        .into_iter()
+        .map(|g| {
+            let label = g.labels.first().and_then(|(_, value)| match value {
+                Some(AnyValue::String(text)) => Some(text.clone()),
+                _ => None,
+            });
+            (label, g.count)
+        })
+        .collect();
+    groups.sort();
+    Ok(groups)
+}
+
+#[test]
+fn counts_span_day_files_with_filters_and_groups() {
+    let dir = temp_dir("count_logs");
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let (a, b) = (attrs("a"), attrs("b"));
+    let mut quiet = record(DAY + 20, &a);
+    quiet.severity_number = 5;
+    append_logs(
+        &store,
+        vec![record(10, &a), record(20, &a), record(DAY + 10, &b), quiet],
+    );
+    let all = log_count_query(0, 2 * DAY, &["service.name"]);
+    assert_eq!(
+        counted(&store, all.clone()).unwrap(),
+        vec![(Some("a".into()), 3), (Some("b".into()), 1)]
+    );
+
+    let mut loud = all.clone();
+    loud.query.min_severity_number = Some(9);
+    assert_eq!(
+        counted(&store, loud).unwrap(),
+        vec![(Some("a".into()), 2), (Some("b".into()), 1)]
+    );
+
+    let mut only_b = all;
+    only_b.query.service = Some("b".into());
+    assert_eq!(
+        counted(&store, only_b).unwrap(),
+        vec![(Some("b".into()), 1)]
+    );
+
+    let mut text = log_count_query(0, 2 * DAY, &[]);
+    text.query.text = Some("MSG 8640".into());
+    assert_eq!(counted(&store, text).unwrap(), vec![(None, 2)]);
+}
+
+#[test]
+fn count_range_is_half_open() {
+    let dir = temp_dir("count_logs_range");
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let r = attrs("a");
+    append_logs(&store, vec![record(10, &r), record(20, &r)]);
+    let count = |start, end| counted(&store, log_count_query(start, end, &[])).unwrap();
+    assert_eq!(count(10, 20), vec![(None, 1)]);
+    assert_eq!(count(10, 21), vec![(None, 2)]);
+    assert!(count(11, 20).is_empty());
+}
+
+#[test]
+fn too_many_count_groups_are_refused() {
+    let dir = temp_dir("count_logs_groups");
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let records = (0..=telemetry::MAX_LOG_GROUPS)
+        .map(|n| record(10, &attrs(&n.to_string())))
+        .collect();
+    append_logs(&store, records);
+    let err = counted(&store, log_count_query(0, DAY, &["service.name"])).unwrap_err();
+    assert!(matches!(err, QueryError::InvalidQuery(_)));
+}
+
+#[test]
+fn an_interrupted_count_times_out_and_the_reader_survives() {
+    let dir = temp_dir("count_logs_timeout");
+    let store = SqliteLogStore::start_with(&dir, Duration::ZERO).unwrap();
+    let r = attrs("a");
+    append_logs(&store, (0..5000).map(|n| record(10 + n, &r)).collect());
+    let err = counted(&store, log_count_query(0, DAY, &[])).unwrap_err();
+    assert!(matches!(err, QueryError::TimedOut));
+    let empty = block_on(telemetry::MetricStore::names(&store, 5 * DAY, 6 * DAY, 10));
+    assert!(empty.unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "cost measurement, run with --release --ignored --nocapture"]
+fn count_logs_cost() {
+    const STEP: u64 = 10_000_000;
+    let dir = temp_dir("count_logs_cost");
+    let mut store = SqliteStore::open(&dir).unwrap();
+    let resources: Vec<Arc<[KeyValue]>> = ["api", "db", "web"]
+        .map(|service| {
+            Arc::from(vec![
+                kv("service.name", Some(AnyValue::String(service.into()))),
+                kv("host.name", Some(AnyValue::String("host-1".into()))),
+            ])
+        })
+        .to_vec();
+    let records: Vec<_> = (0..360_000u64)
+        .map(|n| {
+            let mut r = record(DAY + n * STEP, &resources[n as usize % 3]);
+            r.severity_number = if n % 20 == 0 { 17 } else { 9 };
+            r.body = Some(AnyValue::String(format!("{n:0>8} {}", "x".repeat(111))));
+            r.attributes = vec![
+                kv("http.status", Some(AnyValue::Int(200))),
+                kv("path", Some(AnyValue::String("/v1/items".into()))),
+                kv("user", Some(AnyValue::String(format!("u{}", n % 50)))),
+            ];
+            r
+        })
+        .collect();
+    for batch in records.chunks(1000) {
+        store.append(batch).unwrap();
+    }
+    let last = records.last().unwrap().time_unix_nano;
+
+    for (filtered, label) in [(true, "service+severity"), (false, "no filters")] {
+        for seconds in [60, 300, 3600] {
+            let mut query = log_count_query(last + 1 - seconds * 1_000_000_000, last + 1, &[]);
+            if filtered {
+                query.query.service = Some("api".into());
+                query.query.min_severity_number = Some(17);
+                query.by = vec!["service.name".into()];
+            }
+            let mut millis = Vec::new();
+            let mut matched = 0;
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let groups = store.reader().count_logs(&query, || false).unwrap();
+                millis.push(started.elapsed().as_secs_f64() * 1000.0);
+                matched = groups.iter().map(|g| g.count).sum::<u64>();
+            }
+            millis.sort_by(f64::total_cmp);
+            println!(
+                "{label}: window {seconds}s, rows {}, matched {matched}, median {:.1} ms",
+                seconds * 100,
+                millis[1]
+            );
+        }
+    }
 }

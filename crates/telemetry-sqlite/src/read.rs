@@ -18,9 +18,9 @@ use crate::{
     SEARCH_BUSY_TIMEOUT, SqliteStore,
 };
 use tinyobserve_telemetry::{
-    self as telemetry, Aggregator, AnyValue, Cursor, LogRecord, MetricKind, MetricLimits,
-    MetricQuery, MetricResult, Page, Point, Query, QueryError, Signal, Span, Temporality, Trace,
-    TracePage, TraceQuery, TraceRoot, TraceSummary,
+    self as telemetry, Aggregator, AnyValue, Cursor, KeyValue, LogCount, LogCountQuery, LogCounter,
+    LogRecord, MetricKind, MetricLimits, MetricQuery, MetricResult, Page, Point, Query, QueryError,
+    Signal, Span, Temporality, Trace, TracePage, TraceQuery, TraceRoot, TraceSummary,
 };
 
 impl SqliteStore {
@@ -484,6 +484,48 @@ impl SqliteStore {
             next: None,
         })
     }
+
+    /// Streams the matching records of every day file into a counter. A cancelled read
+    /// returns no groups.
+    pub fn count_logs(
+        &self,
+        query: &LogCountQuery,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<LogCount>, Error> {
+        let deadline = Deadline::new(self.statement_deadline);
+        let filter = &query.query;
+        if filter.start_unix_nano >= filter.end_unix_nano {
+            return Ok(Vec::new());
+        }
+        let last = (filter.end_unix_nano - 1).min(i64::MAX as u64);
+        let start = i64::try_from(filter.start_unix_nano).unwrap_or(i64::MAX);
+        let min_severity = filter.min_severity_number.unwrap_or(i32::MIN);
+        let mut counter = LogCounter::new(query.clone());
+        for day_index in filter.start_unix_nano / NANOS_PER_DAY..=last / NANOS_PER_DAY {
+            if cancelled() {
+                return Ok(Vec::new());
+            }
+            let _guard = lock(&self.files);
+            let path = self.path(Signal::Logs, &day_name(day_index));
+            if !path.exists() {
+                continue;
+            }
+            let conn = open_read_only(&path, &deadline)?;
+            let mut select = conn.prepare(
+                "SELECT time, observed, severity_number, severity_text, scope_name, scope_version,
+                    body, attributes, resource_attributes, trace_id, span_id, flags
+                 FROM logs WHERE time >= ?1 AND time <= ?2 AND severity_number >= ?3",
+            )?;
+            let mut rows = select.query(params![start, i64::try_from(last)?, min_severity])?;
+            while let Some(row) = rows.next()? {
+                if cancelled() {
+                    return Ok(Vec::new());
+                }
+                counter.record(&read_record(row)?)?;
+            }
+        }
+        Ok(counter.finish())
+    }
     /// Whether a span of `trace_id` at or above `cursor` matches `query`, so an earlier page
     /// already handled the trace. `None` when cancelled.
     fn handled_above(
@@ -512,7 +554,8 @@ impl SqliteStore {
             work.deadline.arm();
             let mut select = conn.prepare(
                 "SELECT start_time, end_time, name, resource_attributes,
-                    length(CAST(name AS BLOB)) + length(resource_attributes) + length(trace_id)
+                    length(CAST(name AS BLOB)) + length(resource_attributes) + length(trace_id),
+                    attributes
                  FROM spans
                  WHERE trace_id = ?1 AND start_time <= ?2
                    AND (start_time > ?3 OR (start_time = ?3 AND rowid >= ?4))",
@@ -533,11 +576,13 @@ impl SqliteStore {
                 work.rows += 1;
                 work.bytes += usize::try_from(row.get::<_, i64>(4)?)?;
                 let resource = decode_attributes(&row.get::<_, Vec<u8>>(3)?)?;
+                let attributes = span_attributes(query, row, 5, work)?;
                 if query.matches_span(
                     u64::try_from(row.get::<_, i64>(0)?)?,
                     u64::try_from(row.get::<_, i64>(1)?)?,
                     &row.get::<_, String>(2)?,
                     &resource,
+                    &attributes,
                 ) {
                     return Ok(Some(true));
                 }
@@ -592,7 +637,8 @@ impl SqliteStore {
             // bounded by one day file; the upgrade is a start_time index via a new ADR.
             let mut select = conn.prepare(
                 "SELECT start_time, rowid, end_time, name, resource_attributes, trace_id,
-                    length(CAST(name AS BLOB)) + length(resource_attributes) + length(trace_id)
+                    length(CAST(name AS BLOB)) + length(resource_attributes) + length(trace_id),
+                    attributes
                  FROM spans
                  WHERE start_time >= ?1 AND start_time <= ?2
                    AND (start_time < ?3 OR (start_time = ?3 AND rowid < ?4))
@@ -620,11 +666,13 @@ impl SqliteStore {
                 work.bytes += usize::try_from(row.get::<_, i64>(6)?)?;
                 let resource = decode_attributes(&row.get::<_, Vec<u8>>(4)?)?;
                 let trace_id = row.get::<_, Vec<u8>>(5)?;
+                let attributes = span_attributes(query, row, 7, &mut work)?;
                 let candidate = query.matches_span(
                     span_start,
                     u64::try_from(row.get::<_, i64>(2)?)?,
                     &row.get::<_, String>(3)?,
                     &resource,
+                    &attributes,
                 ) && !seen.contains(&trace_id);
                 if candidate {
                     seen.insert(trace_id.clone());
@@ -670,6 +718,21 @@ impl SqliteStore {
         }
         Ok(TracePage { traces, next: None })
     }
+}
+
+/// The span attributes, read and charged only when the query filters on them.
+fn span_attributes(
+    query: &TraceQuery,
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    work: &mut Work,
+) -> Result<Vec<KeyValue>, Error> {
+    if query.attributes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let blob = row.get::<_, Vec<u8>>(index)?;
+    work.bytes += blob.len();
+    decode_attributes(&blob)
 }
 
 fn count_row(rows_read: &mut usize, max_rows: usize) -> Result<(), Error> {

@@ -1,4 +1,18 @@
+use std::fmt;
+
 use subtle::{Choice, ConstantTimeEq};
+
+/// Debug view of a token list that prints only how many tokens it holds.
+pub struct Redacted<'a>(
+    /// The tokens to hide.
+    pub &'a [String],
+);
+
+impl fmt::Debug for Redacted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} redacted]", self.0.len())
+    }
+}
 
 /// Why a list of API tokens is unusable.
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +61,14 @@ pub fn accepts_token(tokens: &[String], presented: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_debug_hides_tokens() {
+        let tokens = vec!["secret-one".to_owned(), "secret-two".to_owned()];
+        let shown = format!("{:?}", Redacted(&tokens));
+        assert_eq!(shown, "[2 redacted]");
+        assert!(!shown.contains("secret"));
+    }
 
     #[test]
     fn validates_and_accepts() {
