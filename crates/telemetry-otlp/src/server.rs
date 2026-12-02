@@ -163,6 +163,9 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
             Err(err) => return refusal(StatusCode::BAD_REQUEST, 3, &err.to_string()),
         }
     };
+    if let Some(line) = empty_batch_line(signal, &batch) {
+        eprintln!("{line}");
+    }
     match batch {
         Batch::Logs(records) => ingest_reply(state.ingest.logs(records, received).await),
         Batch::Metrics(points, set_aside, named) => {
@@ -232,6 +235,22 @@ fn traces_reply(result: Result<(), IngestError>, set_aside: u64) -> Reply {
         }),
     };
     protobuf_response(StatusCode::OK, body.encode_to_vec())
+}
+
+fn empty_batch_line(signal: Signal, batch: &Batch) -> Option<String> {
+    let (empty, noun) = match batch {
+        Batch::Logs(records) => (records.is_empty(), "log records"),
+        Batch::Metrics(points, set_aside, _) => {
+            (points.is_empty() && *set_aside == 0, "data points")
+        }
+        Batch::Traces(spans, set_aside) => (spans.is_empty() && *set_aside == 0, "spans"),
+    };
+    empty.then(|| {
+        format!(
+            "empty {} batch: the request decoded to no {noun}, check the exporter payload",
+            signal.as_str()
+        )
+    })
 }
 
 fn set_aside_lines(
@@ -366,6 +385,11 @@ fn unauthorized() -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest, Gauge,
+        Metric, NumberDataPoint, ResourceLogs, ResourceMetrics, ScopeLogs, ScopeMetrics, metric,
+        number_data_point,
+    };
 
     fn retry_after(reply: &Reply) -> &str {
         reply.headers()[RETRY_AFTER].to_str().unwrap()
@@ -389,6 +413,97 @@ mod tests {
             kind,
             points: 3,
         }
+    }
+
+    fn decoded(signal: Signal, body: Vec<u8>) -> Batch {
+        decode_batch(signal, Bytes::from(body), false).unwrap()
+    }
+
+    #[test]
+    fn wrongly_nested_metrics_log_an_empty_batch() {
+        let scope = ScopeMetrics::default().encode_to_vec();
+        let mut resource = vec![0x9A, 0x06, u8::try_from(scope.len()).unwrap()];
+        resource.extend(scope);
+        let mut body = vec![0x0A, u8::try_from(resource.len()).unwrap()];
+        body.extend(resource);
+        let batch = decoded(Signal::Metrics, body);
+        assert!(matches!(&batch, Batch::Metrics(points, 0, _) if points.is_empty()));
+        assert_eq!(
+            empty_batch_line(Signal::Metrics, &batch).as_deref(),
+            Some(
+                "empty metrics batch: the request decoded to no data points, check the exporter payload"
+            )
+        );
+    }
+
+    #[test]
+    fn empty_logs_and_traces_requests_log_an_empty_batch() {
+        let logs = decoded(
+            Signal::Logs,
+            ExportLogsServiceRequest::default().encode_to_vec(),
+        );
+        assert_eq!(
+            empty_batch_line(Signal::Logs, &logs).as_deref(),
+            Some(
+                "empty logs batch: the request decoded to no log records, check the exporter payload"
+            )
+        );
+        let traces = decoded(
+            Signal::Traces,
+            ExportTraceServiceRequest::default().encode_to_vec(),
+        );
+        assert_eq!(
+            empty_batch_line(Signal::Traces, &traces).as_deref(),
+            Some("empty traces batch: the request decoded to no spans, check the exporter payload")
+        );
+    }
+
+    #[test]
+    fn non_empty_batches_log_nothing() {
+        let logs = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: None,
+                scope_logs: vec![ScopeLogs {
+                    scope: None,
+                    log_records: vec![crate::LogRecord::default()],
+                }],
+            }],
+        };
+        let batch = decoded(Signal::Logs, logs.encode_to_vec());
+        assert_eq!(empty_batch_line(Signal::Logs, &batch), None);
+
+        let gauge = Metric {
+            name: "m".into(),
+            unit: String::new(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![NumberDataPoint {
+                    start_time_unix_nano: 0,
+                    time_unix_nano: 1,
+                    value: Some(number_data_point::Value::AsInt(1)),
+                    attributes: vec![],
+                    flags: 0,
+                }],
+            })),
+        };
+        let metrics = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: None,
+                scope_metrics: vec![ScopeMetrics {
+                    scope: None,
+                    metrics: vec![gauge],
+                }],
+            }],
+        };
+        let batch = decoded(Signal::Metrics, metrics.encode_to_vec());
+        assert_eq!(empty_batch_line(Signal::Metrics, &batch), None);
+    }
+
+    #[test]
+    fn a_batch_with_set_aside_items_logs_no_empty_line() {
+        let metrics = Batch::Metrics(vec![], 1, vec![]);
+        assert_eq!(empty_batch_line(Signal::Metrics, &metrics), None);
+        let traces = Batch::Traces(vec![], 1);
+        assert_eq!(empty_batch_line(Signal::Traces, &traces), None);
     }
 
     #[test]
