@@ -268,7 +268,8 @@ sample_load() {
   while generators_running; do
     sample
   done
-  LOAD_SECS=$(($(date +%s) - START))
+  LOAD_END="$(date +%s)"
+  LOAD_SECS=$((LOAD_END - START))
 }
 
 collector_metrics() {
@@ -320,6 +321,195 @@ report_rates() {
     }'
 }
 
+counter() {
+  metric_sum "$1" "$(cat "$OUT/collector-metrics.txt")"
+}
+
+collect_counters() {
+  SENT_LOGS="$(counter otelcol_exporter_sent_log_records)"
+  SENT_METRICS="$(counter otelcol_exporter_sent_metric_points)"
+  SENT_SPANS="$(counter otelcol_exporter_sent_spans)"
+  FAILED_LOGS="$(counter otelcol_exporter_send_failed_log_records)"
+  FAILED_METRICS="$(counter otelcol_exporter_send_failed_metric_points)"
+  FAILED_SPANS="$(counter otelcol_exporter_send_failed_spans)"
+}
+
+api_post() {
+  docker exec "$HELPER" curl -fsS -X POST "http://mp-tinyobserve:8080$1" \
+    -H "Authorization: Bearer $API" -H 'Content-Type: application/json' -d "$2"
+}
+
+range_json() {
+  printf '"start_unix_nano": "%s", "end_unix_nano": "%s"' \
+    $(((START - 60) * 1000000000)) $((($(date +%s) + 60) * 1000000000))
+}
+
+# Prints "label value" per group, the last non-null value of each. Nothing when the metric is absent.
+self_metric() {
+  local by=""
+  [ -z "$2" ] || by=", \"by\": [\"$2\"]"
+  api_post /api/metrics/query "{\"name\": \"$1\", $(range_json), \"step_nanos\": \"60000000000\", \"aggregation\": \"last\", \"attributes\": {\"service.name\": \"tinyobserve\"}$by}" |
+    docker exec -i "$HELPER" jq -r --arg by "$2" \
+      '.groups[] | "\(.labels[$by] // "-") \(.values | map(select(. != null)) | last // 0)"'
+}
+
+collect_self_metrics() {
+  REFUSED="$(self_metric tinyobserve.ingest.refused reason)"
+  SET_ASIDE="$(self_metric tinyobserve.ingest.set_aside reason)"
+  STORAGE_SIZE="$(self_metric tinyobserve.storage.size signal)"
+  DISK_USED="$(self_metric tinyobserve.disk.used "")"
+}
+
+sum_values() {
+  echo "$1" | awk '{s += $2} END {printf "%.0f", s}'
+}
+
+api_smoke() {
+  local logs traces points
+  logs="$(api_post /api/logs/search "{$(range_json), \"service\": \"src-01\", \"limit\": 1}" |
+    docker exec -i "$HELPER" jq '.logs | length')"
+  traces="$(api_post /api/traces/search "{$(range_json), \"service\": \"src-01\", \"limit\": 1}" |
+    docker exec -i "$HELPER" jq '.traces | length')"
+  points="$(api_post /api/metrics/query "{\"name\": \"gen\", $(range_json), \"step_nanos\": \"60000000000\", \"aggregation\": \"sum\", \"attributes\": {\"service.name\": \"src-01\"}}" |
+    docker exec -i "$HELPER" jq '[.groups[].values[] | select(. != null)] | length')"
+  SMOKE="logs=$logs traces=$traces metric_steps=$points"
+  SMOKE_OK=0
+  if [ "$logs" -ge 1 ] && [ "$traces" -ge 1 ] && [ "$points" -ge 1 ]; then SMOKE_OK=1; fi
+}
+
+final_cgroup() {
+  FINAL_PEAK="$(cgroup_read memory.peak)"
+  FINAL_CURRENT="$(cgroup_read memory.current)"
+  FINAL_STAT="$(cgroup_read memory.stat | awk '$1 == "anon" || $1 == "file"')"
+  FINAL_OOM="$(cgroup_read memory.events | awk '$1 == "oom_kill" {print $2}')"
+  FINAL_CPU="$(cgroup_read cpu.stat)"
+  CPU_MAX="$(cgroup_read cpu.max)"
+}
+
+stop_tinyobserve() {
+  docker stop -t 30 "$TINY" >/dev/null
+  STOP_EXIT="$(docker inspect -f '{{.State.ExitCode}}' "$TINY")"
+  STOP_OOM="$(docker inspect -f '{{.State.OOMKilled}}' "$TINY")"
+}
+
+# Prints "signal file raw distinct series" per day file. Distinct is by stored identity.
+count_stored() {
+  STORED="$(docker exec "$HELPER" sh -c '
+    for f in /data/logs/*.sqlite; do
+      [ -e "$f" ] || continue
+      echo "logs $(basename "$f") $(sqlite3 -readonly -separator " " "$f" "select (select count(*) from logs), (select count(*) from (select distinct time, body, resource_attributes from logs)), 0")"
+    done
+    for f in /data/traces/*.sqlite; do
+      [ -e "$f" ] || continue
+      echo "traces $(basename "$f") $(sqlite3 -readonly -separator " " "$f" "select (select count(*) from spans), (select count(*) from (select distinct trace_id, span_id from spans)), 0")"
+    done
+    for f in /data/metrics/*.sqlite; do
+      [ -e "$f" ] || continue
+      echo "metrics $(basename "$f") $(sqlite3 -readonly -separator " " "$f" "select (select count(*) from points p join series s on s.id = p.series where s.name = '"'"'gen'"'"'), (select count(*) from (select distinct p.series, p.time from points p join series s on s.id = p.series where s.name = '"'"'gen'"'"')), (select count(*) from series where name = '"'"'gen'"'"')")"
+    done')"
+  DU_KB="$(docker exec "$HELPER" du -sk /data | awk '{print $1}')"
+}
+
+stored_sum() {
+  echo "$STORED" | awk -v sig="$1" -v col="$2" '$1 == sig {s += $col} END {printf "%.0f", s}'
+}
+
+verdicts() {
+  local sig sent distinct
+  MEMORY_OK=0
+  DATA_OK=1
+  PEAK_VS_ANON=""
+  MAX_ANON="$(awk -F, 'NR > 1 && $4 > m {m = $4} END {printf "%.0f", m}' "$OUT/samples.csv")"
+  if [ "$FINAL_PEAK" -le 209715200 ] && [ "$FINAL_OOM" = 0 ] && [ "$STOP_EXIT" = 0 ] && [ "$STOP_OOM" = false ]; then
+    MEMORY_OK=1
+  fi
+  if [ "$FINAL_PEAK" -gt 209715200 ] && [ "$MAX_ANON" -le 209715200 ]; then
+    PEAK_VS_ANON="page cache alone pushed memory.peak over 200 MiB, anon stayed under it"
+  fi
+  for sig in "logs:$SENT_LOGS" "metrics:$SENT_METRICS" "traces:$SENT_SPANS"; do
+    sent="${sig#*:}"
+    distinct="$(stored_sum "${sig%%:*}" 4)"
+    [ "$distinct" -ge "$sent" ] || DATA_OK=0
+  done
+  [ "$SMOKE_OK" = 1 ] || DATA_OK=0
+}
+
+mib() {
+  awk -v b="$1" 'BEGIN {printf "%.1f MiB", b / 1048576}'
+}
+
+signal_row() {
+  local raw distinct
+  raw="$(stored_sum "$1" 3)"
+  distinct="$(stored_sum "$1" 4)"
+  printf '%-8s expected(sent) %-9s stored distinct %-9s raw %-9s duplicates %-7s send_failed %s\n' \
+    "$1" "$2" "$distinct" "$raw" "$((raw - distinct))" "$3"
+  [ "$raw" -le "$2" ] || echo "  note: $1 stored raw rows exceed collector sent, duplicates present"
+}
+
+samples_summary() {
+  awk -F, -v end="$LOAD_END" '
+    function mb(s,   n, u) { n = s + 0; u = s; sub(/^[0-9.]+/, "", u)
+      if (u == "GiB") return n * 1024; if (u == "KiB" || u == "kB") return n / 1024; if (u == "B") return n / 1048576; return n }
+    NR > 1 {
+      if ($2 > mc) mc = $2; if ($4 > ma) ma = $4; if ($5 > mf) mf = $5
+      la = $4; lf = $5
+      split($11, a, " "); if (mb(a[1]) > mt) mt = mb(a[1])
+      split($13, b, " "); if (mb(b[1]) > mk) mk = mb(b[1])
+      if ($12 + 0 > ct) ct = $12 + 0
+      if (!seen) { seen = 1; u0 = $6; e0 = $1 }
+      if ($1 <= end) { u1 = $6; e1 = $1 }
+    }
+    END {
+      printf "max memory.current %.1f MiB, max anon %.1f MiB, max file %.1f MiB\n", mc / 1048576, ma / 1048576, mf / 1048576
+      printf "last anon %.1f MiB, last file %.1f MiB\n", la / 1048576, lf / 1048576
+      printf "docker stats max: tinyobserve %.1f MiB, collector %.1f MiB, tinyobserve cpu peak %.1f%%\n", mt, mk, ct
+      if (e1 > e0) printf "average cores over the load: %.4f\n", (u1 - u0) / 1000000 / (e1 - e0)
+    }' "$OUT/samples.csv"
+}
+
+summary() {
+  local nr_periods nr_throttled throttled_usec
+  nr_periods="$(echo "$FINAL_CPU" | awk '$1 == "nr_periods" {print $2}')"
+  nr_throttled="$(echo "$FINAL_CPU" | awk '$1 == "nr_throttled" {print $2}')"
+  throttled_usec="$(echo "$FINAL_CPU" | awk '$1 == "throttled_usec" {print $2}')"
+  cat "$OUT/run.txt"
+  echo
+  echo "== memory =="
+  echo "memory.peak $(mib "$FINAL_PEAK"), memory.current at the end $(mib "$FINAL_CURRENT"), oom_kill $FINAL_OOM"
+  echo "$FINAL_STAT" | awk '{printf "final %s %.1f MiB\n", $1, $2 / 1048576}'
+  samples_summary
+  echo "stop: exit code $STOP_EXIT, OOMKilled $STOP_OOM"
+  echo "== cpu =="
+  awk -v t="$nr_throttled" -v p="$nr_periods" -v u="$throttled_usec" -v m="$CPU_MAX" \
+    'BEGIN {printf "cpu.max %s, throttled periods %d of %d (%.2f%%), throttled_usec %d\n", m, t, p, (p ? 100 * t / p : 0), u}'
+  echo "== rates =="
+  echo "$RATES"
+  echo "== tinyobserve self-metrics =="
+  echo "ingest.refused by reason:"
+  echo "${REFUSED:-(missing, taken as 0)}"
+  echo "ingest.set_aside by reason:"
+  echo "${SET_ASIDE:-(missing, taken as 0)}"
+  echo "storage.size by signal (bytes):"
+  echo "${STORAGE_SIZE:-(missing, taken as 0)}"
+  echo "disk.used (%): $(echo "${DISK_USED:-- (missing, taken as 0)}" | cut -d' ' -f2-)"
+  echo "== data =="
+  signal_row logs "$SENT_LOGS" "$FAILED_LOGS"
+  signal_row metrics "$SENT_METRICS" "$FAILED_METRICS"
+  signal_row traces "$SENT_SPANS" "$FAILED_SPANS"
+  echo "series named gen per day file (expect about $((SOURCES * 500))):"
+  echo "$STORED" | awk '$1 == "metrics" {print "  " $2 " " $5}'
+  echo "api smoke src-01: $SMOKE"
+  echo "volume footprint: ${DU_KB} KiB (du -sk /data)"
+  echo "== verdict =="
+  [ "$(sum_values "$REFUSED")" = 0 ] || echo "WARNING: ingest refused: $(sum_values "$REFUSED") batches"
+  [ "$(sum_values "$SET_ASIDE")" = 0 ] || echo "WARNING: ingest set aside: $(sum_values "$SET_ASIDE") records"
+  [ "$((FAILED_LOGS + FAILED_METRICS + FAILED_SPANS))" = 0 ] || echo "WARNING: collector send_failed is not 0"
+  [ -z "$PEAK_VS_ANON" ] || echo "$PEAK_VS_ANON"
+  if [ "$MEMORY_OK" = 1 ]; then echo "memory: PASS"; else echo "memory: FAIL"; fi
+  if [ "$DATA_OK" = 1 ]; then echo "data: PASS"; else echo "data: FAIL"; fi
+}
+
 main() {
   TMP="$(mktemp -d)"
   build
@@ -340,8 +530,16 @@ main() {
   sample_load
   warn_failed_generators
   drain
-  report_rates
-  echo "run $RUN done, results in $OUT"
+  RATES="$(report_rates)"
+  collect_counters
+  collect_self_metrics
+  api_smoke
+  final_cgroup
+  stop_tinyobserve
+  count_stored
+  verdicts
+  summary | tee "$OUT/summary.txt"
+  [ "$MEMORY_OK" = 1 ] && [ "$DATA_OK" = 1 ]
 }
 
 main
