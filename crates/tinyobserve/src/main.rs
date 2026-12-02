@@ -214,7 +214,7 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("cannot listen on ingest.listen {ingest_addr}: {err}"))
     };
     let watched = store.clone();
-    let dashboards = config.dashboards;
+    let dashboards = watch::channel(config.dashboards).1;
     let servers = async move {
         match config.api {
             Some(api) => {
