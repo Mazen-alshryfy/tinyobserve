@@ -248,4 +248,4 @@ Hints for the architect to verify:
 
 ## Out of scope
 
-Reload, `value` and `logs` Panels, thresholds, the Variable, auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels, a value tile row and a Variable control in the range row.
+`value` and `logs` Panels, thresholds, the Variable, auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels, a value tile row and a Variable control in the range row.
