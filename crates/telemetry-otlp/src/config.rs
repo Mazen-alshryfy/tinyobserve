@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use serde::Deserialize;
 use tinyobserve_telemetry::TokenError;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_listen")]
@@ -11,6 +11,21 @@ pub struct Config {
     pub tokens: Vec<String>,
     #[serde(default = "default_read_timeout_secs")]
     pub read_timeout_secs: u64,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            listen,
+            tokens,
+            read_timeout_secs,
+        } = self;
+        f.debug_struct("Config")
+            .field("listen", listen)
+            .field("tokens", &tinyobserve_telemetry::Redacted(tokens))
+            .field("read_timeout_secs", read_timeout_secs)
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,5 +92,17 @@ mod tests {
         assert!(!config.accepts(Some(b"Basic secret")));
         assert!(!config.accepts(Some(b"Bearer secre")));
         assert!(!config.accepts(Some(b"secret")));
+    }
+
+    #[test]
+    fn debug_hides_tokens() {
+        let config = config(&["otlp-token-7f3a9c", "second"]);
+        for shown in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!shown.contains("otlp-token-7f3a9c"));
+            assert!(!shown.contains("second"));
+            assert!(shown.contains("[2 redacted]"));
+            assert!(shown.contains("listen"));
+            assert!(shown.contains("read_timeout_secs"));
+        }
     }
 }
