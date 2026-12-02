@@ -147,6 +147,9 @@ async fn handle<S: LogStore + MetricStore + TraceStore>(
     if declared.is_some_and(|length: usize| length > MAX_BODY_BYTES) {
         return too_large();
     }
+    if let Err(err) = state.ingest.refuse_if_full() {
+        return ingest_reply(Err(err));
+    }
     let Ok(_permit) = Arc::clone(&state.permits).try_acquire_owned() else {
         return unavailable(14, "too many requests in flight", "1");
     };

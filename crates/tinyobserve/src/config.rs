@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
@@ -37,13 +38,13 @@ impl Config {
         text: &str,
         env: impl Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
-        let table: toml::Table = toml::from_str(text)?;
+        let table: toml::Table = toml::from_str(text).map_err(|err| parse_error(text, err))?;
         for (old, new, section) in MOVED_KEYS {
             if table.contains_key(old) {
                 anyhow::bail!("`{old}` moved: set `{new}` in the [{section}] section");
             }
         }
-        let config: Self = toml::from_str(text)?;
+        let config: Self = toml::from_str(text).map_err(|err| parse_error(text, err))?;
         config.ingest.validate()?;
         config.telemetry.validate()?;
         config.alerting.validate(env)?;
@@ -78,6 +79,86 @@ fn refuse_example_tokens(section: &str, tokens: &[String]) -> anyhow::Result<()>
     Ok(())
 }
 
+/// toml errors echo the offending line or value, which may be a token, so
+/// only the line number, a fixed reason and a setting name are reported.
+fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
+    let line = err
+        .span()
+        .map(|span| text[..span.start.min(text.len())].matches('\n').count());
+    // The alerting deserializer prefixes its messages with a path built from
+    // the index; the rest of the message may hold a value and is dropped.
+    let path = err
+        .message()
+        .split_whitespace()
+        .next()
+        .map(|first| first.trim_end_matches([':', ',']))
+        .filter(|first| {
+            first.starts_with("alerting.")
+                && first
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
+        });
+    let rest = err.message();
+    let rest = path.map_or(rest, |path| {
+        rest.trim_start()
+            .strip_prefix(path)
+            .unwrap_or(rest)
+            .trim_start_matches([':', ',', ' '])
+    });
+    // Only fixed phrases are emitted, except a vetted field name.
+    let reason = if let Some(after) = rest.strip_prefix("missing field") {
+        match after
+            .trim()
+            .strip_prefix('`')
+            .and_then(|name| name.strip_suffix('`'))
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            }) {
+            Some(name) => format!("missing setting `{name}`"),
+            None => "missing setting".to_string(),
+        }
+    } else if rest.starts_with("unknown field") {
+        "unknown setting".to_string()
+    } else if rest.starts_with("unknown variant") {
+        "unknown value".to_string()
+    } else if rest.starts_with("invalid type") {
+        "wrong type".to_string()
+    } else if rest.starts_with("invalid value") || rest.starts_with("invalid length") {
+        "invalid value".to_string()
+    } else {
+        "syntax error or invalid value".to_string()
+    };
+    // A multi-line value puts the error below the line that owns the key.
+    let key = line
+        .and_then(|line| {
+            text.lines()
+                .take(line + 1)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .take_while(|source| !source.trim_start().starts_with('['))
+                .find_map(|source| source.split_once('='))
+        })
+        .map(|(key, _)| key.trim())
+        .filter(|key| {
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        });
+    let mut message = match line {
+        Some(line) => format!("invalid config at line {}: {reason}", line + 1),
+        None => format!("invalid config: {reason}"),
+    };
+    if let Some(setting) = path.or(key) {
+        let _ = write!(message, " (setting `{setting}`)");
+    }
+    anyhow::anyhow!(message)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -93,6 +174,59 @@ mod tests {
 
     fn parse_err(text: &str) -> String {
         Config::parse(text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn syntax_error_hides_the_token() {
+        let err = parse_err("[ingest]\ntokens = [\"secret-abc\" \"x\"]");
+        assert!(err.contains("line 2") && err.contains("tokens"), "{err}");
+        assert!(!err.contains("secret-abc"), "{err}");
+    }
+
+    #[test]
+    fn type_error_hides_the_token() {
+        let err = parse_err("[ingest]\ntokens = \"secret-abc\"\n[storage]\ndata_dir = \"/d\"");
+        assert!(err.contains("line 2") && err.contains("tokens"), "{err}");
+        assert!(!err.contains("secret-abc"), "{err}");
+    }
+
+    #[test]
+    fn line_without_key_hides_the_token() {
+        let err = parse_err("[ingest]\nsecret-abc");
+        assert!(err.contains("line 2"), "{err}");
+        assert!(!err.contains("secret-abc"), "{err}");
+    }
+
+    #[test]
+    fn multiline_array_names_the_owning_key() {
+        let err = parse_err("[ingest]\ntokens = [\n  \"secret\" \"x\"\n]");
+        assert!(err.contains("line 3") && err.contains("`tokens`"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn crlf_and_multibyte_text_keep_the_line_number() {
+        let err = parse_err("# caf\u{e9}\r\n[ingest]\r\ntokens = [\"secret\" \"x\"]\r\n");
+        assert!(err.contains("line 3") && err.contains("`tokens`"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn reasons_are_fixed_phrases() {
+        let err = parse_err("[ingest]\ntokens = [\"a\"]");
+        assert!(err.contains("missing setting `storage`"), "{err}");
+        let err = parse_err("[ingest]\ntokens = [\"a\"]\n[storage]");
+        assert!(err.contains("missing setting `data_dir`"), "{err}");
+        let err = parse_err("[ingest]\ntokens = [\"a\"]\nextra = 1\n[storage]\ndata_dir = \"/d\"");
+        assert!(
+            err.contains("unknown setting") && err.contains("line 3"),
+            "{err}"
+        );
+        assert!(err.contains("`extra`"), "{err}");
+        let err = parse_err("[ingest]\ntokens = [\"secret-abc\" \"x\"]");
+        assert!(err.contains("syntax error or invalid value"), "{err}");
+        let err = parse_err("[ingest]\ntokens = \"secret-abc\"\n[storage]\ndata_dir = \"/d\"");
+        assert!(err.contains("wrong type"), "{err}");
     }
 
     #[test]
@@ -389,14 +523,15 @@ mod tests {
             "[[alerting.connectors]]\nname = \"c\"\nserver = \"https://ntfy.sh\"\ntopic = \"t\"\n";
         let key = parse_err(&with_alerting(&format!("{entry}extra = 1")));
         assert!(
-            key.contains("alerting.connectors[0] unknown field `extra`"),
+            key.contains("line ") && key.contains("`alerting.connectors[0]`"),
             "{key}"
         );
-        let kind = parse_err(&with_alerting(&format!("{entry}type = \"slack\"")));
+        let kind = parse_err(&with_alerting(&format!("{entry}type = \"secret-abc\"")));
         assert!(
-            kind.contains("alerting.connectors[0] unknown variant `slack`"),
+            kind.contains("line ") && kind.contains("`alerting.connectors[0]`"),
             "{kind}"
         );
+        assert!(!kind.contains("secret-abc"), "{kind}");
     }
 
     #[test]
@@ -422,7 +557,7 @@ mod tests {
         for (label, extra) in cases {
             let message = parse_err(&entry(&extra));
             assert!(
-                message.contains("alerting.connectors[0] "),
+                message.contains("`alerting.connectors[0]`"),
                 "{label}: {message}"
             );
         }
