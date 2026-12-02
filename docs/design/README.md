@@ -32,6 +32,7 @@ A raw color, size or spacing value in a rule is a defect. Add a token here first
 | `--color-sev-info` | `#1d4ed8` | `#93b4ff` | INFO label |
 | `--color-sev-warn` | `#8a4b00` | `#f0b45a` | WARN label |
 | `--color-sev-error` | `#b3261e` | `#ff8a80` | ERROR label, FATAL badge background |
+| `--color-ok` | `#17753a` | `#6dd58c` | OK level of a Dashboard value tile |
 | `--color-on-sev-error` | `#ffffff` | `#121418` | FATAL label text |
 | `--color-series-1` | `#0b57d0` | `#8ab4f8` | Chart line, slot 1 |
 | `--color-series-2` | `#b45309` | `#f0b45a` | Chart line, slot 2 |
@@ -54,6 +55,7 @@ Measured contrast (WCAG 2.1 relative luminance):
 | danger on bg / surface | 6.5 / 5.9 | 8.1 / 7.2 |
 | sev-low, info, warn, error on surface (lowest) | 5.9 | 7.2 |
 | on-sev-error on sev-error | 6.5 | 8.1 |
+| ok on surface | 5.2 | 9.0 |
 | border on bg / surface (UI component, needs 3:1) | 3.9 / 3.6 | 4.8 / 4.2 |
 | series 1 to 8 on surface (lowest) | 4.5 | 7.1 |
 
