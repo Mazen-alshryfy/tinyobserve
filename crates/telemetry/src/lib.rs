@@ -19,6 +19,7 @@ mod traces;
 pub use traces::*;
 
 use std::num::TryFromIntError;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 /// `SQLite` integers are signed, so a nanosecond timestamp above `i64::MAX` is an error.
@@ -265,9 +266,6 @@ pub struct Span {
 /// Why a write was refused or failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A timestamp does not fit in a signed 64-bit integer.
-    #[error("timestamp out of range")]
-    TimestampOutOfRange,
     /// The store cannot be reached, for example because its writer stopped.
     #[error("storage is not available")]
     StorageUnavailable,
@@ -358,19 +356,26 @@ pub trait PartitionStore: Send + Sync {
     ) -> impl Future<Output = Result<bool, Error>> + Send;
 }
 
-/// Entry point for writes: fixes up timestamps, then appends to the store unless the disk gate is full.
+/// How far past the receipt time a record's timestamp may be, 1 hour.
+const MAX_AHEAD_NANOS: u64 = 3_600_000_000_000;
+
+/// Entry point for writes: fixes up timestamps, sets aside records outside the retention window,
+/// then appends to the store unless the disk gate is full.
 pub struct Ingest<S> {
     store: S,
     gate: DiskGate,
+    retention: Config,
     counts: Arc<IngestCounts>,
 }
 
 impl<S> Ingest<S> {
-    /// Wraps `store`; every write is refused while `gate` is full.
-    pub fn new(store: S, gate: DiskGate) -> Self {
+    /// Wraps `store`; every write is refused while `gate` is full. `retention` sets how old a
+    /// record may be.
+    pub fn new(store: S, gate: DiskGate, retention: Config) -> Self {
         Self {
             store,
             gate,
+            retention,
             counts: Arc::default(),
         }
     }
@@ -378,6 +383,14 @@ impl<S> Ingest<S> {
     /// Handle on the counters of refused batches and set-aside records, shared with [`SelfMetrics`].
     pub fn counts(&self) -> Arc<IngestCounts> {
         Arc::clone(&self.counts)
+    }
+
+    /// Times a record may have: from the retention cutoff to 1 hour after receipt, and within `i64`.
+    fn window(&self, signal: Signal, received_unix_nano: u64) -> RangeInclusive<u64> {
+        self.retention.cutoff(signal, received_unix_nano)
+            ..=received_unix_nano
+                .saturating_add(MAX_AHEAD_NANOS)
+                .min(i64::MAX as u64)
     }
 
     /// Refuses with `Error::DiskFull`, counted, while the gate is full, so a caller can skip reading a Batch.
@@ -391,7 +404,9 @@ impl<S> Ingest<S> {
 }
 
 impl<S: MetricStore> Ingest<S> {
-    /// Fills a zero point time with `received_unix_nano`, rejects timestamps above `i64::MAX`, then appends. Empty input is a no-op.
+    /// Fills a zero point time with `received_unix_nano`, sets aside points outside the retention
+    /// window or with a time above `i64::MAX`, then appends. Returns how many points were set
+    /// aside as out of window. Empty input is a no-op.
     /// `set_aside` is the number of points the caller dropped before this call; it is counted
     /// only when the batch is accepted.
     pub async fn metrics(
@@ -399,12 +414,14 @@ impl<S: MetricStore> Ingest<S> {
         points: Vec<Point>,
         set_aside: u64,
         received_unix_nano: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let result = self.append_metrics(points, received_unix_nano).await;
         match &result {
-            Ok(()) => self
-                .counts
-                .set_aside(SetAside::UnsupportedPointKind, set_aside),
+            Ok(out) => {
+                self.counts
+                    .set_aside(SetAside::UnsupportedPointKind, set_aside);
+                self.counts.set_aside(SetAside::OutOfWindow, *out);
+            }
             Err(err) => self.counts.refused(err),
         }
         result
@@ -414,29 +431,37 @@ impl<S: MetricStore> Ingest<S> {
         &self,
         mut points: Vec<Point>,
         received_unix_nano: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         if points.is_empty() {
-            return Ok(());
+            return Ok(0);
+        }
+        if self.gate.is_full() {
+            return Err(Error::DiskFull);
         }
         for point in &mut points {
             if point.time_unix_nano == 0 {
                 point.time_unix_nano = received_unix_nano;
             }
-            if point.time_unix_nano > i64::MAX as u64
-                || point.start_time_unix_nano > i64::MAX as u64
-            {
-                return Err(Error::TimestampOutOfRange);
-            }
         }
-        if self.gate.is_full() {
-            return Err(Error::DiskFull);
+        let window = self.window(Signal::Metrics, received_unix_nano);
+        let before = points.len();
+        points.retain(|point| {
+            window.contains(&point.time_unix_nano)
+                && i64::try_from(point.start_time_unix_nano).is_ok()
+        });
+        let out = (before - points.len()) as u64;
+        if points.is_empty() {
+            return Ok(out);
         }
-        self.store.append(points).await
+        self.store.append(points).await?;
+        Ok(out)
     }
 }
 
 impl<S: TraceStore> Ingest<S> {
-    /// Fills a zero start time from the end time, then `received_unix_nano`, rejects timestamps above `i64::MAX`, then appends. Empty input is a no-op.
+    /// Fills a zero start time from the end time, then `received_unix_nano`, sets aside spans
+    /// whose start is outside the retention window or whose times are above `i64::MAX`, then
+    /// appends. Returns how many spans were set aside as out of window. Empty input is a no-op.
     /// `set_aside` is the number of spans the caller dropped before this call; it is counted
     /// only when the batch is accepted.
     pub async fn traces(
@@ -444,10 +469,13 @@ impl<S: TraceStore> Ingest<S> {
         spans: Vec<Span>,
         set_aside: u64,
         received_unix_nano: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let result = self.append_traces(spans, received_unix_nano).await;
         match &result {
-            Ok(()) => self.counts.set_aside(SetAside::InvalidSpanId, set_aside),
+            Ok(out) => {
+                self.counts.set_aside(SetAside::InvalidSpanId, set_aside);
+                self.counts.set_aside(SetAside::OutOfWindow, *out);
+            }
             Err(err) => self.counts.refused(err),
         }
         result
@@ -457,9 +485,12 @@ impl<S: TraceStore> Ingest<S> {
         &self,
         mut spans: Vec<Span>,
         received_unix_nano: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         if spans.is_empty() {
-            return Ok(());
+            return Ok(0);
+        }
+        if self.gate.is_full() {
+            return Err(Error::DiskFull);
         }
         for span in &mut spans {
             if span.start_time_unix_nano == 0 {
@@ -469,29 +500,35 @@ impl<S: TraceStore> Ingest<S> {
                     received_unix_nano
                 };
             }
-            if span.start_time_unix_nano > i64::MAX as u64
-                || span.end_time_unix_nano > i64::MAX as u64
-            {
-                return Err(Error::TimestampOutOfRange);
-            }
         }
-        if self.gate.is_full() {
-            return Err(Error::DiskFull);
+        let window = self.window(Signal::Traces, received_unix_nano);
+        let before = spans.len();
+        spans.retain(|span| {
+            window.contains(&span.start_time_unix_nano)
+                && i64::try_from(span.end_time_unix_nano).is_ok()
+        });
+        let out = (before - spans.len()) as u64;
+        if spans.is_empty() {
+            return Ok(out);
         }
-        self.store.append(spans).await
+        self.store.append(spans).await?;
+        Ok(out)
     }
 }
 
 impl<S: LogStore> Ingest<S> {
-    /// Fills a zero time from the observed time, then `received_unix_nano`, rejects times above `i64::MAX`, then appends. Empty input is a no-op.
+    /// Fills a zero time from the observed time, then `received_unix_nano`, sets aside records
+    /// outside the retention window or with an observed time above `i64::MAX`, then appends. Returns how many records were set aside.
+    /// Empty input is a no-op.
     pub async fn logs(
         &self,
         records: Vec<LogRecord>,
         received_unix_nano: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let result = self.append_logs(records, received_unix_nano).await;
-        if let Err(err) = &result {
-            self.counts.refused(err);
+        match &result {
+            Ok(out) => self.counts.set_aside(SetAside::OutOfWindow, *out),
+            Err(err) => self.counts.refused(err),
         }
         result
     }
@@ -500,24 +537,31 @@ impl<S: LogStore> Ingest<S> {
         &self,
         mut records: Vec<LogRecord>,
         received_unix_nano: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         if records.is_empty() {
-            return Ok(());
-        }
-        for record in &mut records {
-            let time = [record.time_unix_nano, record.observed_time_unix_nano]
-                .into_iter()
-                .find(|time| *time != 0)
-                .unwrap_or(received_unix_nano);
-            if time > i64::MAX as u64 {
-                return Err(Error::TimestampOutOfRange);
-            }
-            record.time_unix_nano = time;
+            return Ok(0);
         }
         if self.gate.is_full() {
             return Err(Error::DiskFull);
         }
-        self.store.append(records).await
+        for record in &mut records {
+            record.time_unix_nano = [record.time_unix_nano, record.observed_time_unix_nano]
+                .into_iter()
+                .find(|time| *time != 0)
+                .unwrap_or(received_unix_nano);
+        }
+        let window = self.window(Signal::Logs, received_unix_nano);
+        let before = records.len();
+        records.retain(|record| {
+            window.contains(&record.time_unix_nano)
+                && i64::try_from(record.observed_time_unix_nano).is_ok()
+        });
+        let out = (before - records.len()) as u64;
+        if records.is_empty() {
+            return Ok(out);
+        }
+        self.store.append(records).await?;
+        Ok(out)
     }
 }
 
@@ -678,7 +722,7 @@ mod tests {
         }
     }
 
-    fn ingest(records: Vec<LogRecord>, received: u64) -> (Result<(), Error>, Vec<LogRecord>) {
+    fn ingest(records: Vec<LogRecord>, received: u64) -> (Result<u64, Error>, Vec<LogRecord>) {
         ingest_with(DiskGate::open(), records, received)
     }
 
@@ -686,8 +730,8 @@ mod tests {
         gate: DiskGate,
         records: Vec<LogRecord>,
         received: u64,
-    ) -> (Result<(), Error>, Vec<LogRecord>) {
-        let ingest = Ingest::new(Fake::default(), gate);
+    ) -> (Result<u64, Error>, Vec<LogRecord>) {
+        let ingest = Ingest::new(Fake::default(), gate, Config::default());
         let result = {
             let mut future = std::pin::pin!(ingest.logs(records, received));
             let Poll::Ready(result) = future
@@ -725,10 +769,19 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_above_i64_max_is_rejected() {
+    fn timestamp_above_i64_max_is_set_aside() {
         let (result, stored) = ingest(vec![log(1, 0), log(i64::MAX as u64 + 1, 0)], 9);
-        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
-        assert!(stored.is_empty());
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].time_unix_nano, 1);
+    }
+
+    #[test]
+    fn observed_time_above_i64_max_is_set_aside() {
+        let (result, stored) = ingest(vec![log(1, 0), log(2, i64::MAX as u64 + 1)], 9);
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].time_unix_nano, 1);
     }
 
     #[test]
@@ -751,11 +804,49 @@ mod tests {
         result.unwrap();
     }
 
+    const HOUR: u64 = 3_600_000_000_000;
+
     #[test]
-    fn closed_gate_does_not_mask_a_bad_timestamp() {
-        let records = vec![log(i64::MAX as u64 + 1, 0)];
-        let (result, _) = ingest_with(DiskGate::default(), records, 9);
-        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
+    fn log_window_is_the_retention_to_one_hour_ahead() {
+        let now = 40 * DAY;
+        let records = vec![
+            log(1, 0),
+            log(now - 7 * DAY - 1, 0),
+            log(now - 7 * DAY, 0),
+            log(now, 0),
+            log(now + HOUR, 0),
+            log(now + HOUR + 1, 0),
+        ];
+        let (result, stored) = ingest(records, now);
+        assert_eq!(result.unwrap(), 3);
+        let times: Vec<u64> = stored.iter().map(|r| r.time_unix_nano).collect();
+        assert_eq!(times, [now - 7 * DAY, now, now + HOUR]);
+    }
+
+    #[test]
+    fn window_never_passes_i64_max() {
+        let now = i64::MAX as u64;
+        let (result, stored) = ingest(vec![log(now, 0), log(now + 1, 0)], now);
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(stored.len(), 1);
+        let (result, stored) = ingest(vec![log(5, 0)], u64::MAX);
+        assert_eq!(result.unwrap(), 1);
+        assert!(stored.is_empty());
+    }
+
+    #[test]
+    fn retention_window_is_per_signal() {
+        let now = 40 * DAY;
+        let old = now - 8 * DAY;
+        let (result, stored) = ingest(vec![log(old, 0)], now);
+        assert_eq!(result.unwrap(), 1);
+        assert!(stored.is_empty());
+        let (result, stored) = ingest_spans(DiskGate::open(), vec![span(old, old)], now);
+        assert_eq!(result.unwrap(), 1);
+        assert!(stored.is_empty());
+        let (result, stored) = ingest_points(DiskGate::open(), vec![point(old, 0)], now);
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(stored.len(), 1);
     }
 
     #[derive(Default)]
@@ -1011,8 +1102,8 @@ mod tests {
         gate: DiskGate,
         points: Vec<Point>,
         received: u64,
-    ) -> (Result<(), Error>, Vec<Point>) {
-        let ingest = Ingest::new(MetricFake::default(), gate);
+    ) -> (Result<u64, Error>, Vec<Point>) {
+        let ingest = Ingest::new(MetricFake::default(), gate, Config::default());
         let result = {
             let mut future = std::pin::pin!(ingest.metrics(points, 0, received));
             let Poll::Ready(result) = future
@@ -1043,19 +1134,20 @@ mod tests {
     }
 
     #[test]
-    fn point_time_above_i64_max_is_rejected() {
+    fn point_time_above_i64_max_is_set_aside() {
         let points = vec![point(1, 0), point(i64::MAX as u64 + 1, 0)];
         let (result, stored) = ingest_points(DiskGate::open(), points, 9);
-        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
-        assert!(stored.is_empty());
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].time_unix_nano, 1);
     }
 
     #[test]
-    fn point_start_time_above_i64_max_is_rejected() {
+    fn point_start_time_above_i64_max_is_set_aside() {
         let points = vec![point(1, 0), point(1, i64::MAX as u64 + 1)];
         let (result, stored) = ingest_points(DiskGate::open(), points, 9);
-        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
-        assert!(stored.is_empty());
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(stored.len(), 1);
     }
 
     #[test]
@@ -1077,13 +1169,6 @@ mod tests {
         let (result, stored) = ingest_points(DiskGate::default(), Vec::new(), 9);
         result.unwrap();
         assert!(stored.is_empty());
-    }
-
-    #[test]
-    fn closed_gate_does_not_mask_a_bad_point_timestamp() {
-        let points = vec![point(i64::MAX as u64 + 1, 0)];
-        let (result, _) = ingest_points(DiskGate::default(), points, 9);
-        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
     }
 
     type TraceCall = (TraceQuery, usize, Option<Cursor>);
@@ -1283,8 +1368,8 @@ mod tests {
         gate: DiskGate,
         spans: Vec<Span>,
         received: u64,
-    ) -> (Result<(), Error>, Vec<Span>) {
-        let ingest = Ingest::new(TraceFake::default(), gate);
+    ) -> (Result<u64, Error>, Vec<Span>) {
+        let ingest = Ingest::new(TraceFake::default(), gate, Config::default());
         let result = {
             let mut future = std::pin::pin!(ingest.traces(spans, 0, received));
             let Poll::Ready(result) = future
@@ -1323,19 +1408,19 @@ mod tests {
     }
 
     #[test]
-    fn span_start_above_i64_max_is_rejected() {
+    fn span_start_above_i64_max_is_set_aside() {
         let spans = vec![span(1, 2), span(i64::MAX as u64 + 1, 0)];
         let (result, stored) = ingest_spans(DiskGate::open(), spans, 9);
-        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
-        assert!(stored.is_empty());
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(stored.len(), 1);
     }
 
     #[test]
-    fn span_end_above_i64_max_is_rejected() {
+    fn span_end_above_i64_max_is_set_aside() {
         let spans = vec![span(1, 2), span(1, i64::MAX as u64 + 1)];
         let (result, stored) = ingest_spans(DiskGate::open(), spans, 9);
-        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
-        assert!(stored.is_empty());
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(stored.len(), 1);
     }
 
     #[test]
@@ -1357,13 +1442,6 @@ mod tests {
         let (result, stored) = ingest_spans(DiskGate::default(), Vec::new(), 9);
         result.unwrap();
         assert!(stored.is_empty());
-    }
-
-    #[test]
-    fn closed_gate_does_not_mask_a_bad_span_timestamp() {
-        let spans = vec![span(1, i64::MAX as u64 + 1)];
-        let (result, _) = ingest_spans(DiskGate::default(), spans, 9);
-        assert!(matches!(result, Err(Error::TimestampOutOfRange)));
     }
 
     struct FailingMetrics(fn() -> Error);
@@ -1391,136 +1469,170 @@ mod tests {
     }
 
     /// Refused counts, one per reason, in the order of `REFUSED_REASONS`.
-    fn refused_counts(counts: &IngestCounts) -> [i64; 4] {
+    fn refused_counts(counts: &IngestCounts) -> [i64; 3] {
         let points = counts.points(0, 0);
-        [
-            "disk_full",
-            "storage_unavailable",
-            "write_failed",
-            "timestamp_out_of_range",
-        ]
-        .map(|reason| {
+        ["disk_full", "storage_unavailable", "write_failed"].map(|reason| {
             crate::self_metrics::count_of(&points, "tinyobserve.ingest.refused", reason).unwrap()
         })
     }
 
     #[test]
     fn refused_batches_are_counted_per_reason() {
-        let closed = Ingest::new(MetricFake::default(), DiskGate::default());
+        let closed = Ingest::new(
+            MetricFake::default(),
+            DiskGate::default(),
+            Config::default(),
+        );
         let _ = poll_ready(closed.metrics(vec![point(1, 0)], 0, 9));
-        assert_eq!(refused_counts(&closed.counts()), [1, 0, 0, 0]);
-
-        let bad_time = Ingest::new(MetricFake::default(), DiskGate::open());
-        let _ = poll_ready(bad_time.metrics(vec![point(i64::MAX as u64 + 1, 0)], 0, 9));
-        assert_eq!(refused_counts(&bad_time.counts()), [0, 0, 0, 1]);
+        assert_eq!(refused_counts(&closed.counts()), [1, 0, 0]);
 
         let unavailable = Ingest::new(
             FailingMetrics(|| Error::StorageUnavailable),
             DiskGate::open(),
+            Config::default(),
         );
         let _ = poll_ready(unavailable.metrics(vec![point(1, 0)], 0, 9));
-        assert_eq!(refused_counts(&unavailable.counts()), [0, 1, 0, 0]);
+        assert_eq!(refused_counts(&unavailable.counts()), [0, 1, 0]);
 
         let failed = Ingest::new(
             FailingMetrics(|| Error::WriteFailed("boom".into())),
             DiskGate::open(),
+            Config::default(),
         );
         let _ = poll_ready(failed.metrics(vec![point(1, 0)], 0, 9));
         let _ = poll_ready(failed.metrics(vec![point(1, 0)], 0, 9));
-        assert_eq!(refused_counts(&failed.counts()), [0, 0, 2, 0]);
+        assert_eq!(refused_counts(&failed.counts()), [0, 0, 2]);
     }
 
     #[test]
     fn refusing_early_counts_a_disk_full_batch() {
-        let closed = Ingest::new(MetricFake::default(), DiskGate::default());
+        let closed = Ingest::new(
+            MetricFake::default(),
+            DiskGate::default(),
+            Config::default(),
+        );
         assert!(matches!(closed.refuse_if_full(), Err(Error::DiskFull)));
         assert!(matches!(closed.refuse_if_full(), Err(Error::DiskFull)));
-        assert_eq!(refused_counts(&closed.counts()), [2, 0, 0, 0]);
+        assert_eq!(refused_counts(&closed.counts()), [2, 0, 0]);
 
-        let open = Ingest::new(MetricFake::default(), DiskGate::open());
+        let open = Ingest::new(MetricFake::default(), DiskGate::open(), Config::default());
         assert!(open.refuse_if_full().is_ok());
-        assert_eq!(refused_counts(&open.counts()), [0; 4]);
+        assert_eq!(refused_counts(&open.counts()), [0; 3]);
     }
 
     #[test]
     fn logs_and_traces_refusals_are_counted() {
-        let logs = Ingest::new(Fake::default(), DiskGate::default());
+        let logs = Ingest::new(Fake::default(), DiskGate::default(), Config::default());
         let _ = poll_ready(logs.logs(vec![log(1, 0)], 9));
-        assert_eq!(refused_counts(&logs.counts()), [1, 0, 0, 0]);
-
-        let traces = Ingest::new(TraceFake::default(), DiskGate::open());
-        let _ = poll_ready(traces.traces(vec![span(1, i64::MAX as u64 + 1)], 0, 9));
-        assert_eq!(refused_counts(&traces.counts()), [0, 0, 0, 1]);
+        assert_eq!(refused_counts(&logs.counts()), [1, 0, 0]);
     }
 
     #[test]
     fn accepted_and_empty_batches_count_nothing() {
-        let metrics = Ingest::new(MetricFake::default(), DiskGate::open());
+        let metrics = Ingest::new(MetricFake::default(), DiskGate::open(), Config::default());
         poll_ready(metrics.metrics(vec![point(1, 0)], 0, 9)).unwrap();
         poll_ready(metrics.metrics(Vec::new(), 0, 9)).unwrap();
-        assert_eq!(refused_counts(&metrics.counts()), [0; 4]);
+        assert_eq!(refused_counts(&metrics.counts()), [0; 3]);
 
-        let closed = Ingest::new(MetricFake::default(), DiskGate::default());
+        let closed = Ingest::new(
+            MetricFake::default(),
+            DiskGate::default(),
+            Config::default(),
+        );
         poll_ready(closed.metrics(Vec::new(), 0, 9)).unwrap();
-        assert_eq!(refused_counts(&closed.counts()), [0; 4]);
+        assert_eq!(refused_counts(&closed.counts()), [0; 3]);
 
-        let logs = Ingest::new(Fake::default(), DiskGate::open());
+        let logs = Ingest::new(Fake::default(), DiskGate::open(), Config::default());
         poll_ready(logs.logs(vec![log(1, 0)], 9)).unwrap();
-        let traces = Ingest::new(TraceFake::default(), DiskGate::open());
+        let traces = Ingest::new(TraceFake::default(), DiskGate::open(), Config::default());
         poll_ready(traces.traces(vec![span(1, 2)], 0, 9)).unwrap();
-        assert_eq!(refused_counts(&logs.counts()), [0; 4]);
-        assert_eq!(refused_counts(&traces.counts()), [0; 4]);
+        assert_eq!(refused_counts(&logs.counts()), [0; 3]);
+        assert_eq!(refused_counts(&traces.counts()), [0; 3]);
     }
 
-    fn set_aside_counts(counts: &IngestCounts) -> [i64; 2] {
+    fn set_aside_counts(counts: &IngestCounts) -> [i64; 3] {
         let points = counts.points(0, 0);
-        ["unsupported_point_kind", "invalid_span_id"].map(|reason| {
+        ["unsupported_point_kind", "invalid_span_id", "out_of_window"].map(|reason| {
             crate::self_metrics::count_of(&points, "tinyobserve.ingest.set_aside", reason).unwrap()
         })
     }
 
     #[test]
     fn set_aside_records_are_counted_per_reason_after_commit() {
-        let metrics = Ingest::new(MetricFake::default(), DiskGate::open());
+        let metrics = Ingest::new(MetricFake::default(), DiskGate::open(), Config::default());
         poll_ready(metrics.metrics(vec![point(1, 0)], 3, 9)).unwrap();
-        assert_eq!(set_aside_counts(&metrics.counts()), [3, 0]);
+        assert_eq!(set_aside_counts(&metrics.counts()), [3, 0, 0]);
 
-        let traces = Ingest::new(TraceFake::default(), DiskGate::open());
+        let traces = Ingest::new(TraceFake::default(), DiskGate::open(), Config::default());
         poll_ready(traces.traces(vec![span(1, 2)], 2, 9)).unwrap();
-        assert_eq!(set_aside_counts(&traces.counts()), [0, 2]);
+        assert_eq!(set_aside_counts(&traces.counts()), [0, 2, 0]);
     }
 
     #[test]
-    fn an_all_set_aside_batch_is_counted_even_when_the_disk_is_full() {
-        let metrics = Ingest::new(MetricFake::default(), DiskGate::default());
+    fn direct_ingest_of_an_empty_input_counts_its_set_aside_records_with_the_gate_closed() {
+        let metrics = Ingest::new(
+            MetricFake::default(),
+            DiskGate::default(),
+            Config::default(),
+        );
         poll_ready(metrics.metrics(Vec::new(), 3, 9)).unwrap();
-        assert_eq!(set_aside_counts(&metrics.counts()), [3, 0]);
-        assert_eq!(refused_counts(&metrics.counts()), [0; 4]);
+        assert_eq!(set_aside_counts(&metrics.counts()), [3, 0, 0]);
+        assert_eq!(refused_counts(&metrics.counts()), [0; 3]);
 
-        let traces = Ingest::new(TraceFake::default(), DiskGate::default());
+        let traces = Ingest::new(TraceFake::default(), DiskGate::default(), Config::default());
         poll_ready(traces.traces(Vec::new(), 2, 9)).unwrap();
-        assert_eq!(set_aside_counts(&traces.counts()), [0, 2]);
-        assert_eq!(refused_counts(&traces.counts()), [0; 4]);
+        assert_eq!(set_aside_counts(&traces.counts()), [0, 2, 0]);
+        assert_eq!(refused_counts(&traces.counts()), [0; 3]);
     }
 
     #[test]
     fn set_aside_is_not_counted_when_the_batch_is_refused() {
-        let closed = Ingest::new(MetricFake::default(), DiskGate::default());
+        let closed = Ingest::new(
+            MetricFake::default(),
+            DiskGate::default(),
+            Config::default(),
+        );
         let _ = poll_ready(closed.metrics(vec![point(1, 0)], 3, 9));
-        assert_eq!(refused_counts(&closed.counts()), [1, 0, 0, 0]);
-        assert_eq!(set_aside_counts(&closed.counts()), [0, 0]);
+        assert_eq!(refused_counts(&closed.counts()), [1, 0, 0]);
+        assert_eq!(set_aside_counts(&closed.counts()), [0, 0, 0]);
 
         let failing = Ingest::new(
             FailingMetrics(|| Error::StorageUnavailable),
             DiskGate::open(),
+            Config::default(),
         );
         let _ = poll_ready(failing.metrics(vec![point(1, 0)], 3, 9));
-        assert_eq!(refused_counts(&failing.counts()), [0, 1, 0, 0]);
-        assert_eq!(set_aside_counts(&failing.counts()), [0, 0]);
+        assert_eq!(refused_counts(&failing.counts()), [0, 1, 0]);
+        assert_eq!(set_aside_counts(&failing.counts()), [0, 0, 0]);
 
-        let traces = Ingest::new(TraceFake::default(), DiskGate::default());
+        let traces = Ingest::new(TraceFake::default(), DiskGate::default(), Config::default());
         let _ = poll_ready(traces.traces(vec![span(1, 2)], 2, 9));
-        assert_eq!(refused_counts(&traces.counts()), [1, 0, 0, 0]);
-        assert_eq!(set_aside_counts(&traces.counts()), [0, 0]);
+        assert_eq!(refused_counts(&traces.counts()), [1, 0, 0]);
+        assert_eq!(set_aside_counts(&traces.counts()), [0, 0, 0]);
+    }
+
+    #[test]
+    fn out_of_window_records_are_counted() {
+        let logs = Ingest::new(Fake::default(), DiskGate::open(), Config::default());
+        poll_ready(logs.logs(vec![log(1, 0), log(i64::MAX as u64 + 1, 0)], 9)).unwrap();
+        assert_eq!(set_aside_counts(&logs.counts()), [0, 0, 1]);
+
+        let metrics = Ingest::new(MetricFake::default(), DiskGate::open(), Config::default());
+        let points = vec![point(1, 0), point(i64::MAX as u64 + 1, 0)];
+        poll_ready(metrics.metrics(points, 3, 9)).unwrap();
+        assert_eq!(set_aside_counts(&metrics.counts()), [3, 0, 1]);
+
+        let traces = Ingest::new(TraceFake::default(), DiskGate::open(), Config::default());
+        poll_ready(traces.traces(vec![span(1, 2), span(i64::MAX as u64 + 1, 0)], 2, 9)).unwrap();
+        assert_eq!(set_aside_counts(&traces.counts()), [0, 2, 1]);
+    }
+
+    #[test]
+    fn out_of_window_is_not_counted_when_the_batch_is_refused() {
+        let closed = Ingest::new(Fake::default(), DiskGate::default(), Config::default());
+        let records = vec![log(1, 0), log(i64::MAX as u64 + 1, 0)];
+        let _ = poll_ready(closed.logs(records, 9));
+        assert_eq!(refused_counts(&closed.counts()), [1, 0, 0]);
+        assert_eq!(set_aside_counts(&closed.counts()), [0, 0, 0]);
     }
 }
