@@ -1,5 +1,7 @@
 # A group with no data goes to a no_data Alert state
 
+Amended by ADR 0017: applies to metric Monitors only; a log Monitor never goes to `no_data`.
+
 A Monitor with `no_data = true`, the default, now moves a group that has no data to the state `no_data`. This amends ADR 0007, where a group missing from the result kept its state. That rule now holds only when `no_data = false`.
 
 1. **The state.** `no_data` is stored as text in the same column as `ok` and `firing`, so the schema does not change. An older binary that reads a `no_data` row fails at startup, so do not downgrade after a `no_data` Alert exists.

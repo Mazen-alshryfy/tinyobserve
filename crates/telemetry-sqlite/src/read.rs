@@ -18,9 +18,9 @@ use crate::{
     SEARCH_BUSY_TIMEOUT, SqliteStore,
 };
 use tinyobserve_telemetry::{
-    self as telemetry, Aggregator, AnyValue, Cursor, KeyValue, LogRecord, MetricKind, MetricLimits,
-    MetricQuery, MetricResult, Page, Point, Query, QueryError, Signal, Span, Temporality, Trace,
-    TracePage, TraceQuery, TraceRoot, TraceSummary,
+    self as telemetry, Aggregator, AnyValue, Cursor, KeyValue, LogCount, LogCountQuery, LogCounter,
+    LogRecord, MetricKind, MetricLimits, MetricQuery, MetricResult, Page, Point, Query, QueryError,
+    Signal, Span, Temporality, Trace, TracePage, TraceQuery, TraceRoot, TraceSummary,
 };
 
 impl SqliteStore {
@@ -483,6 +483,48 @@ impl SqliteStore {
             cursors,
             next: None,
         })
+    }
+
+    /// Streams the matching records of every day file into a counter. A cancelled read
+    /// returns no groups.
+    pub fn count_logs(
+        &self,
+        query: &LogCountQuery,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<LogCount>, Error> {
+        let deadline = Deadline::new(self.statement_deadline);
+        let filter = &query.query;
+        if filter.start_unix_nano >= filter.end_unix_nano {
+            return Ok(Vec::new());
+        }
+        let last = (filter.end_unix_nano - 1).min(i64::MAX as u64);
+        let start = i64::try_from(filter.start_unix_nano).unwrap_or(i64::MAX);
+        let min_severity = filter.min_severity_number.unwrap_or(i32::MIN);
+        let mut counter = LogCounter::new(query.clone());
+        for day_index in filter.start_unix_nano / NANOS_PER_DAY..=last / NANOS_PER_DAY {
+            if cancelled() {
+                return Ok(Vec::new());
+            }
+            let _guard = lock(&self.files);
+            let path = self.path(Signal::Logs, &day_name(day_index));
+            if !path.exists() {
+                continue;
+            }
+            let conn = open_read_only(&path, &deadline)?;
+            let mut select = conn.prepare(
+                "SELECT time, observed, severity_number, severity_text, scope_name, scope_version,
+                    body, attributes, resource_attributes, trace_id, span_id, flags
+                 FROM logs WHERE time >= ?1 AND time <= ?2 AND severity_number >= ?3",
+            )?;
+            let mut rows = select.query(params![start, i64::try_from(last)?, min_severity])?;
+            while let Some(row) = rows.next()? {
+                if cancelled() {
+                    return Ok(Vec::new());
+                }
+                counter.record(&read_record(row)?)?;
+            }
+        }
+        Ok(counter.finish())
     }
     /// Whether a span of `trace_id` at or above `cursor` matches `query`, so an earlier page
     /// already handled the trace. `None` when cancelled.

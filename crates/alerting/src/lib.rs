@@ -12,29 +12,32 @@ use tinyobserve_telemetry::{Aggregation, AnyValue, MetricQuery};
 mod evaluate;
 mod evaluator;
 mod notify;
+mod query;
 
 pub use evaluate::*;
 pub use evaluator::*;
 pub use notify::*;
+pub use query::*;
 
 /// The `alerting` config section: monitors and the connectors they notify.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Alert rules, each evaluated on its own schedule.
+    #[serde(deserialize_with = "monitors")]
     pub monitors: Vec<Monitor>,
     /// Notification targets, referenced by name from monitors.
     #[serde(deserialize_with = "connectors")]
     pub connectors: Vec<Connector>,
 }
 
-/// An alert rule: a metric query, a condition on its value and who to notify.
+/// An alert rule: a metric or log query, a condition on its value and who to notify.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Monitor {
     /// Unique name; identifies the monitor and its alerts.
     pub name: String,
-    /// Metric aggregated on each evaluation.
+    /// What is measured on each evaluation.
     pub query: MonitorQuery,
     /// Fires when this holds for the evaluated value.
     pub condition: Condition,
@@ -43,7 +46,8 @@ pub struct Monitor {
     /// Consecutive evaluations the condition must hold before firing, at least 1. Set as `for`.
     #[serde(rename = "for", default = "one")]
     pub for_evaluations: u32,
-    /// Whether a group without data moves to `no_data`.
+    /// Whether a group without data moves to `no_data`. A log monitor ignores it: a group without
+    /// matching lines counts 0.
     #[serde(default = "yes")]
     pub no_data: bool,
     /// Names of the connectors notified on a state change.
@@ -62,7 +66,7 @@ fn yes() -> bool {
 /// Metric query of a monitor, run over the last complete step.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MonitorQuery {
+pub struct MetricMonitorQuery {
     /// Metric name.
     pub metric: String,
     /// Filters as scalar key-value pairs, kept sorted by key.
@@ -103,7 +107,7 @@ fn attributes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, AnyValue)>
         .collect())
 }
 
-impl MonitorQuery {
+impl MetricMonitorQuery {
     /// Builds the telemetry query for `[start_unix_nano, end_unix_nano)`, with `step_secs` converted to nanoseconds.
     #[must_use]
     pub fn to_metric_query(&self, start_unix_nano: u64, end_unix_nano: u64) -> MetricQuery {
@@ -338,17 +342,23 @@ impl Config {
             if m.for_evaluations == 0 {
                 return Err(refuse(at("for"), "must be at least 1"));
             }
-            if m.query.step_secs == 0 {
+            if m.query.step_secs() == 0 {
                 return Err(refuse(at("query.step_secs"), "must be at least 1"));
             }
-            if m.query.step_secs.checked_mul(1_000_000_000).is_none() {
+            if m.query.step_secs().checked_mul(1_000_000_000).is_none() {
                 return Err(refuse(at("query.step_secs"), "is too large"));
             }
-            if m.query.metric.is_empty() {
-                return Err(refuse(at("query.metric"), "must not be empty"));
+            match &m.query {
+                MonitorQuery::Metrics(q) if q.metric.is_empty() => {
+                    return Err(refuse(at("query.metric"), "must not be empty"));
+                }
+                MonitorQuery::Logs(q) if q.service.as_deref() == Some("") => {
+                    return Err(refuse(at("query.service"), "must not be empty"));
+                }
+                _ => {}
             }
             let mut labels = HashSet::new();
-            for (j, label) in m.query.by.iter().enumerate() {
+            for (j, label) in m.query.by().iter().enumerate() {
                 if !labels.insert(label.as_str()) {
                     return Err(refuse(
                         at(&format!("query.by[{j}]")),
@@ -453,6 +463,20 @@ threshold = 1.5
         toml::from_str(FULL).unwrap()
     }
 
+    fn metric(m: &Monitor) -> &MetricMonitorQuery {
+        let MonitorQuery::Metrics(q) = &m.query else {
+            panic!("not a metrics query");
+        };
+        q
+    }
+
+    fn metric_mut(c: &mut Config) -> &mut MetricMonitorQuery {
+        let MonitorQuery::Metrics(q) = &mut c.monitors[0].query else {
+            panic!("not a metrics query");
+        };
+        q
+    }
+
     fn ntfy(config: &mut Config) -> &mut NtfyConnector {
         let Connector::Ntfy(c) = &mut config.connectors[0] else {
             panic!("not an ntfy connector");
@@ -477,7 +501,7 @@ threshold = 1.5
         assert_eq!(m.connectors, ["phone"]);
         assert_eq!(m.condition.comparison, Comparison::Ge);
         assert_eq!(m.condition.threshold, 90.0);
-        assert_eq!(m.query.aggregation, Aggregation::Avg);
+        assert_eq!(metric(m).aggregation, Aggregation::Avg);
         assert_eq!(ntfy(&mut config).token_env.as_deref(), Some("NTFY_TOKEN"));
         config.validate(env_ok).unwrap();
     }
@@ -489,8 +513,8 @@ threshold = 1.5
         assert_eq!(m.for_evaluations, 1);
         assert!(m.no_data);
         assert!(m.connectors.is_empty());
-        assert!(m.query.by.is_empty());
-        assert!(m.query.attributes.is_empty());
+        assert!(metric(m).by.is_empty());
+        assert!(metric(m).attributes.is_empty());
         assert_eq!(m.condition.comparison, Comparison::Lt);
         config.validate(env_ok).unwrap();
     }
@@ -498,7 +522,7 @@ threshold = 1.5
     #[test]
     fn maps_attribute_scalars() {
         assert_eq!(
-            full().monitors[0].query.attributes,
+            metric(&full().monitors[0]).attributes,
             [
                 ("core".to_string(), AnyValue::Int(2)),
                 ("ok".to_string(), AnyValue::Bool(true)),
@@ -670,17 +694,17 @@ token_env = "HOOK_TOKEN"
             ),
             (
                 "step",
-                |c| c.monitors[0].query.step_secs = 0,
+                |c| metric_mut(c).step_secs = 0,
                 "monitors[0].query.step_secs",
             ),
             (
                 "metric",
-                |c| c.monitors[0].query.metric.clear(),
+                |c| metric_mut(c).metric.clear(),
                 "monitors[0].query.metric",
             ),
             (
                 "by",
-                |c| c.monitors[0].query.by = vec!["a".into(), "a".into()],
+                |c| metric_mut(c).by = vec!["a".into(), "a".into()],
                 "monitors[0].query.by[1]",
             ),
             (
@@ -758,7 +782,7 @@ token_env = "HOOK_TOKEN"
             ),
             (
                 "step overflow",
-                |c| c.monitors[0].query.step_secs = u64::MAX,
+                |c| metric_mut(c).step_secs = u64::MAX,
                 "monitors[0].query.step_secs",
             ),
             ("topic", |c| ntfy(c).topic.clear(), "connectors[0].topic"),
@@ -824,7 +848,8 @@ token_env = "HOOK_TOKEN"
 
     #[test]
     fn projects_to_metric_query() {
-        let q = &full().monitors[0].query;
+        let full = full();
+        let q = metric(&full.monitors[0]);
         let metric = q.to_metric_query(1, 1_000_000_000_000);
         assert_eq!(
             metric,

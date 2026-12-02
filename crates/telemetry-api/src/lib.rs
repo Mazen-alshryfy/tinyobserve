@@ -3,7 +3,7 @@ use std::fmt::Write;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
-use tinyobserve_telemetry::{AnyValue, Cursor, KeyValue, LogRecord, Page, Query};
+use tinyobserve_telemetry::{AnyValue, Cursor, KeyValue, LogRecord, Page, Query, Severity};
 
 mod config;
 mod metrics;
@@ -54,30 +54,6 @@ struct SearchRequest {
     text: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Severity {
-    Trace,
-    Debug,
-    Info,
-    Warn,
-    Error,
-    Fatal,
-}
-
-impl Severity {
-    fn number(&self) -> i32 {
-        match self {
-            Self::Trace => 1,
-            Self::Debug => 5,
-            Self::Info => 9,
-            Self::Warn => 13,
-            Self::Error => 17,
-            Self::Fatal => 21,
-        }
-    }
 }
 
 fn decimal(text: &str) -> Option<u64> {
@@ -133,7 +109,7 @@ fn parse_request(body: &[u8]) -> Result<(Query, Option<usize>, Option<Cursor>), 
         start_unix_nano: nanos(&request.start_unix_nano, "start_unix_nano")?,
         end_unix_nano: nanos(&request.end_unix_nano, "end_unix_nano")?,
         service: request.service,
-        min_severity_number: request.min_severity.as_ref().map(Severity::number),
+        min_severity_number: request.min_severity.map(Severity::number),
         attributes,
         text: request.text,
     };

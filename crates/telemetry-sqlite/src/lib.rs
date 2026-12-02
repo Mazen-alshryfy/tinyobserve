@@ -23,8 +23,8 @@ use crate::files::{SIDECAR_EXTS, statvfs_usage, usage_from_counters};
 #[cfg(test)]
 use crate::read::{Deadline, open_read_only};
 use tinyobserve_telemetry::{
-    self as telemetry, Cursor, LogRecord, MetricQuery, MetricResult, Page, Point, Query,
-    QueryError, Signal, Span, Trace, TracePage, TraceQuery,
+    self as telemetry, Cursor, LogCount, LogCountQuery, LogRecord, MetricQuery, MetricResult, Page,
+    Point, Query, QueryError, Signal, Span, Trace, TracePage, TraceQuery,
 };
 #[cfg(test)]
 use tinyobserve_telemetry::{
@@ -145,6 +145,10 @@ enum Read {
         Option<Cursor>,
         oneshot::Sender<Result<Page, Error>>,
     ),
+    LogCount(
+        LogCountQuery,
+        oneshot::Sender<Result<Vec<LogCount>, QueryError>>,
+    ),
     Metrics(
         MetricQuery,
         oneshot::Sender<Result<MetricResult, QueryError>>,
@@ -203,6 +207,12 @@ impl SqliteLogStore {
                                 reader.search(&query, limit, after, DEFAULT_BUDGET, || {
                                     reply.is_closed()
                                 });
+                            let _ = reply.send(result);
+                        }
+                        Read::LogCount(query, reply) => {
+                            let result = reader
+                                .count_logs(&query, || reply.is_closed())
+                                .map_err(query_error);
                             let _ = reply.send(result);
                         }
                         Read::Metrics(query, reply) => {
@@ -359,6 +369,10 @@ impl telemetry::LogStore for SqliteLogStore {
         self.ask(|reply| Read::Logs(query, limit, after, reply))
             .await?
             .map_err(|err| QueryError::ReadFailed(err.into()))
+    }
+
+    async fn count(&self, query: LogCountQuery) -> Result<Vec<LogCount>, QueryError> {
+        self.ask(|reply| Read::LogCount(query, reply)).await?
     }
 }
 
