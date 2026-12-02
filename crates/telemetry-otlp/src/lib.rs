@@ -937,7 +937,7 @@ mod tests {
 
     fn ld(tag: u8, payload: &[u8]) -> Vec<u8> {
         assert!(payload.len() < 128);
-        let mut out = vec![tag, payload.len() as u8];
+        let mut out = vec![tag, u8::try_from(payload.len()).unwrap()];
         out.extend_from_slice(payload);
         out
     }
