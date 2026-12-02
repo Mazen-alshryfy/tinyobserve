@@ -1,12 +1,18 @@
 window.routeDashboards = (() => {
   "use strict";
 
+  const PARALLEL = 2;
   let built = false;
   let controller = null;
   let dashboards = null;
   let body = null;
+  let opened = null;
+  let cards = [];
+  let current = null;
 
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const libs = () => Promise.all([load("/uplot.js", LIB_ERROR), load("/charts.js", LIB_ERROR)]);
+  const heading = (panel) => panel.title ?? `${panel.query.metric}, ${AGG[panel.query.aggregation]}`;
 
   function build() {
     const notice = Object.assign(el("div", "notice"), { hidden: true });
@@ -14,11 +20,24 @@ window.routeDashboards = (() => {
     const panel = Object.assign(el("div", "error-panel"), { hidden: true });
     panel.setAttribute("role", "alert");
     const retry = Object.assign(el("button", "button", "Try again"), { type: "button" });
-    retry.addEventListener("click", load);
+    retry.addEventListener("click", definitions);
     panel.append(Object.assign(el("h2", "", "Can't load the dashboards"), { tabIndex: -1 }), el("p"), retry);
     const back = Object.assign(el("a", "dashboard-back", "All dashboards"), { href: "/dashboards", hidden: true });
-    body = { notice, panel, back, list: Object.assign(el("ul", "dashboard-list"), { hidden: true }) };
-    $("dashboards-main").append(back, notice, panel, body.list);
+    const update = Object.assign(el("button", "button dashboard-update", "Update charts"), { type: "submit" });
+    const form = Object.assign(el("form", "filters"), { noValidate: true, hidden: true });
+    form.append($("range-field"), $("custom-range"), update);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (opened) reload();
+    });
+    const grid = Object.assign(el("div", "panel-grid"), { hidden: true });
+    body = { notice, panel, back, form, grid, list: Object.assign(el("ul", "dashboard-list"), { hidden: true }) };
+    $("dashboards-main").prepend(back);
+    $("dashboards-title").after(form);
+    $("range").addEventListener("change", () => {
+      if (opened && $("range").value !== "custom") reload();
+    });
+    $("dashboards-main").append(notice, panel, body.list, grid);
   }
 
   function showNotice(heading, text) {
@@ -27,29 +46,237 @@ window.routeDashboards = (() => {
     body.notice.hidden = false;
   }
 
+  function applyRange(found) {
+    const params = new URLSearchParams(location.search);
+    const [range, from, to] = [$("range"), $("from"), $("to")];
+    range.value = found.range;
+    from.value = to.value = "";
+    const want = params.get("range");
+    if (want) {
+      range.value = want;
+      if (range.value !== want) range.value = found.range;
+    }
+    if (range.value === "custom") {
+      from.value = params.get("from") || "";
+      to.value = params.get("to") || "";
+      if (!customOk(from.value, to.value)) {
+        range.value = found.range;
+        from.value = to.value = "";
+      }
+    }
+    syncRange();
+  }
+
+  function windowOf() {
+    const invalid = [];
+    const { start, end } = readCommon(checker(invalid));
+    if (invalid.length) {
+      invalid[0].focus();
+      return null;
+    }
+    const step = autoStep((end - start) / 1000);
+    const when = $("range").value === "custom" ? null : $("range").selectedOptions[0].textContent.toLowerCase();
+    return { start, end, step, from: alignStart(start, end, step * 1000), when };
+  }
+
+  async function loadUnits(win, signal) {
+    try {
+      const response = await post("/api/metrics/names", { start_unix_nano: nanos(win.start), end_unix_nano: nanos(win.end) }, signal);
+      return response.ok ? (await response.json()).metrics : [];
+    } catch (err) {
+      return [];
+    }
+  }
+
+  function buildCard(panel, i) {
+    const title = Object.assign(el("h2", "", heading(panel)), { id: `panel-${i}-title` });
+    const card = el("section", "panel");
+    card.setAttribute("aria-labelledby", title.id);
+    const loading = el("p", "status", "Loading chart…");
+    const notice = Object.assign(el("div", "notice"), { hidden: true });
+    notice.append(el("h3", "", "No data"), el("p"));
+    const error = Object.assign(el("div", "error-panel"), { hidden: true });
+    const retry = Object.assign(el("button", "button", "Try again"), { type: "button" });
+    error.append(el("h3", "", "Can't load this chart"), el("p"), retry);
+    const box = Object.assign(el("div", "panel-chart"), { hidden: true });
+    card.append(title, loading, notice, error, box);
+    const p = { panel, card, loading, notice, error, box, chart: null, state: "loading" };
+    retry.addEventListener("click", () => rerun(p));
+    return p;
+  }
+
+  function setState(p, state) {
+    p.state = state;
+    p.card.setAttribute("aria-busy", state === "loading" ? "true" : "false");
+    p.loading.hidden = state !== "loading";
+    p.notice.hidden = state !== "empty";
+    p.error.hidden = state !== "failed";
+    if (state === "empty" || state === "failed") p.chart?.clear();
+  }
+
+  async function sentence(response) {
+    if (response.status === 400) return `The server refused the query: ${await errorMessage(response)}. Fix this Panel in the config file.`;
+    return failure(response, "query");
+  }
+
+  function fail(p, text) {
+    p.error.querySelector("p").textContent = text;
+    setState(p, "failed");
+  }
+
+  const KINDS = {
+    async timeseries(p, win, signal) {
+      const { query: q, title } = p.panel;
+      const request = {
+        name: q.metric,
+        start_unix_nano: nanos(win.from),
+        end_unix_nano: nanos(win.end),
+        step_nanos: nanos(win.step * 1000),
+        aggregation: q.aggregation,
+      };
+      if (Object.keys(q.attributes).length) request.attributes = q.attributes;
+      if (q.by.length) request.by = q.by;
+      const response = await post("/api/metrics/query", request, signal);
+      if (response.status === 401) {
+        controller.abort();
+        showSignin(flag() ? SESSION_ENDED : "");
+        return "aborted";
+      }
+      if (!response.ok) {
+        const text = await sentence(response);
+        if (signal.aborted) return "aborted";
+        fail(p, text);
+        return "failed";
+      }
+      const data = await response.json();
+      const metrics = await win.units;
+      if (data.groups.length) await libs();
+      if (signal.aborted) return "aborted";
+      if (!data.groups.length) {
+        const range = between(nanos(win.start), nanos(win.end));
+        p.notice.lastChild.textContent = `Nothing recorded for ${q.metric} between ${range}. Try a wider time range.`;
+        setState(p, "empty");
+        return "ok";
+      }
+      const hits = metrics.filter((metric) => metric.name === q.metric);
+      p.chart ??= window.makeChart(p.box);
+      p.chart.show(data, {
+        name: q.metric,
+        title,
+        unit: hits.length === 1 ? hits[0].unit : "",
+        agg: q.aggregation,
+        aggText: AGG[q.aggregation],
+        by: q.by,
+        step: win.step,
+        when: win.when,
+        span: [win.start, win.end],
+      });
+      setState(p, "ok");
+      return "ok";
+    },
+  };
+
+  async function runPanel(p, signal) {
+    const render = KINDS[p.panel.kind];
+    try {
+      return await render(p, current.win, signal);
+    } catch (err) {
+      if (signal.aborted) return "aborted";
+      fail(p, typeof err === "string" ? err : NETWORK_ERROR);
+      return "failed";
+    }
+  }
+
+  function summarize() {
+    if (cards.some((p) => p.state === "loading")) return;
+    const failed = cards.filter((p) => p.state === "failed").length;
+    const { win } = current;
+    const span = win.when ?? "between " + between(nanos(win.start), nanos(win.end));
+    setStatus(
+      failed
+        ? `${cards.length - failed} of ${plural(cards.length, "panel")} loaded. ${failed} did not load.`
+        : `${plural(cards.length, "panel")}, ${span}. Times are in ${TZ}.`,
+    );
+  }
+
+  async function rerun(p) {
+    const { signal } = current;
+    setState(p, "loading");
+    if ((await runPanel(p, signal)) !== "aborted") summarize();
+  }
+
+  async function runAll(signal) {
+    let next = 0;
+    const worker = async () => {
+      while (next < cards.length) await runPanel(cards[next++], signal);
+    };
+    await Promise.all(Array.from({ length: PARALLEL }, worker));
+    if (!signal.aborted) summarize();
+  }
+
+  function reload() {
+    const win = windowOf();
+    if (!win) return;
+    controller?.abort();
+    const mine = new AbortController();
+    controller = mine;
+    win.units = loadUnits(win, mine.signal);
+    current = { win, signal: mine.signal };
+    const url = new URLSearchParams({ name: opened.name });
+    for (const [key, value] of rangeParams($("range").value, $("from").value, $("to").value)) url.set(key, value);
+    history.replaceState(null, "", "?" + url);
+    updateNav();
+    for (const p of cards) setState(p, "loading");
+    setStatus(`Loading ${plural(cards.length, "panel")}…`);
+    runAll(mine.signal);
+  }
+
+  function open(found) {
+    opened = found;
+    $("dashboards-title").className = "";
+    $("dashboards-title").textContent = found.title;
+    document.title = `${found.title} · Dashboards · tinyobserve`;
+    body.form.hidden = false;
+    applyRange(found);
+    cards = found.panels.map(buildCard);
+    body.grid.replaceChildren(...cards.map((p) => p.card));
+    body.grid.hidden = !cards.length;
+    if (cards.length) {
+      reload();
+      return;
+    }
+    showNotice("No panels", "This dashboard has no panels yet. Add one in the config file.");
+    setStatus("");
+    updateNav();
+  }
+
   function render() {
     const name = new URLSearchParams(location.search).get("name");
     const title = $("dashboards-title");
-    body.panel.hidden = body.notice.hidden = true;
+    controller?.abort();
+    opened = null;
+    cards = [];
+    body.panel.hidden = body.notice.hidden = body.form.hidden = body.grid.hidden = true;
     body.list.hidden = name !== null;
     body.back.hidden = name === null;
     title.className = "visually-hidden";
     title.textContent = "Dashboards";
     if (name !== null) {
       const found = dashboards.find((dashboard) => dashboard.name === name);
-      if (!found) {
-        showNotice("Dashboard not found", `No dashboard is named "${name}" in the config file.`);
-        setStatus("Dashboard not found.");
+      if (found) {
+        open(found);
         return;
       }
-      title.className = "";
-      title.textContent = found.title;
-      setStatus(plural(found.panels.length, "panel") + ".");
+      showNotice("Dashboard not found", `No dashboard is named "${name}" in the config. It may have been renamed.`);
+      setStatus("");
       return;
     }
     if (!dashboards.length) {
-      showNotice("No dashboards yet", "Define one in the config file, then restart tinyobserve. See deploy/config.example.toml for an example.");
-      setStatus("No dashboards.");
+      showNotice(
+        "No dashboards yet",
+        "Dashboards are defined in the tinyobserve config file. See the commented example in deploy/config.example.toml, then restart tinyobserve.",
+      );
+      setStatus("");
       return;
     }
     body.list.replaceChildren(
@@ -65,15 +292,17 @@ window.routeDashboards = (() => {
     setStatus(plural(dashboards.length, "dashboard") + ".");
   }
 
-  function fail(sentence) {
-    body.list.hidden = body.back.hidden = body.notice.hidden = true;
+  function fatal(sentence) {
+    controller?.abort();
+    opened = null;
+    body.list.hidden = body.back.hidden = body.notice.hidden = body.form.hidden = body.grid.hidden = true;
     body.panel.querySelector("p").textContent = sentence;
     body.panel.hidden = false;
     setStatus("The dashboards did not load.");
     body.panel.querySelector("h2").focus();
   }
 
-  async function load() {
+  async function definitions() {
     controller?.abort();
     const mine = new AbortController();
     controller = mine;
@@ -86,13 +315,13 @@ window.routeDashboards = (() => {
         return;
       }
       showView("dashboards");
-      if (!response.ok) return fail(await failure(response, "request"));
+      if (!response.ok) return fatal(await failure(response, "request"));
       dashboards = (await response.json()).dashboards;
       render();
     } catch (err) {
       if (mine.signal.aborted) return;
       showView("dashboards");
-      fail(NETWORK_ERROR);
+      fatal(NETWORK_ERROR);
     }
   }
 
@@ -101,12 +330,17 @@ window.routeDashboards = (() => {
       built = true;
       build();
     }
-    load();
+    definitions();
   };
   start.reset = () => {
     controller?.abort();
     dashboards = null;
-    if (built) body.list.replaceChildren();
+    opened = null;
+    cards = [];
+    if (built) {
+      body.list.replaceChildren();
+      body.grid.replaceChildren();
+    }
   };
   return start;
 })();
