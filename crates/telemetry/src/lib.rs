@@ -3,6 +3,8 @@
 
 #![warn(missing_docs)]
 
+mod dashboard;
+pub use dashboard::*;
 mod metrics;
 pub use metrics::*;
 mod query;

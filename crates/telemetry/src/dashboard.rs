@@ -1,0 +1,345 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
+
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::{Aggregation, Scalar};
+
+/// A named page of Panels defined in the config file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dashboard {
+    /// Unique name; the stable key of the Dashboard in URLs.
+    pub name: String,
+    /// Heading shown to the reader.
+    pub title: String,
+    /// Time range the Dashboard opens on.
+    pub range: TimeRange,
+    /// Panels in display order.
+    #[serde(default, deserialize_with = "panels")]
+    pub panels: Vec<Panel>,
+}
+
+/// A time range preset of the time range picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimeRange {
+    /// Last 15 minutes.
+    #[serde(rename = "15m")]
+    Minutes15,
+    /// Last hour.
+    #[serde(rename = "1h")]
+    Hour1,
+    /// Last 6 hours.
+    #[serde(rename = "6h")]
+    Hours6,
+    /// Last 24 hours.
+    #[serde(rename = "24h")]
+    Hours24,
+    /// Last 7 days.
+    #[serde(rename = "7d")]
+    Days7,
+    /// Last 31 days.
+    #[serde(rename = "31d")]
+    Days31,
+}
+
+/// One chart or tile of a Dashboard, tagged by `kind` in the config.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Panel {
+    /// A metric drawn as lines over time.
+    Timeseries(TimeseriesPanel),
+}
+
+/// A metric drawn as lines over time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeseriesPanel {
+    /// Heading of the Panel; the metric and aggregation are shown when unset.
+    pub title: Option<String>,
+    /// What the Panel draws.
+    pub query: PanelQuery,
+}
+
+/// The metric a Panel draws. The browser picks the step from the time range.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelQuery {
+    /// Metric name.
+    pub metric: String,
+    /// How the points of a step are combined.
+    pub aggregation: Aggregation,
+    /// Attribute keys that split the metric into one line each.
+    #[serde(default)]
+    pub by: Vec<String>,
+    /// Filters as scalar key-value pairs.
+    #[serde(default)]
+    pub attributes: BTreeMap<String, Scalar>,
+}
+
+/// A Dashboard setting that the config refuses; names the setting and the problem, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("dashboards[{index}].{field} {problem}")]
+pub struct DashboardError {
+    index: usize,
+    field: String,
+    problem: &'static str,
+}
+
+/// Checks the Dashboards of a config: names are unique and not empty, titles and metrics are not empty.
+///
+/// # Errors
+/// Returns the first setting that is refused.
+pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardError> {
+    for (index, dashboard) in dashboards.iter().enumerate() {
+        let refuse = |field: String, problem| DashboardError {
+            index,
+            field,
+            problem,
+        };
+        if dashboard.name.is_empty() {
+            return Err(refuse("name".into(), "must not be empty"));
+        }
+        if dashboards[..index].iter().any(|d| d.name == dashboard.name) {
+            return Err(refuse(
+                "name".into(),
+                "is already used by another Dashboard",
+            ));
+        }
+        if dashboard.title.is_empty() {
+            return Err(refuse("title".into(), "must not be empty"));
+        }
+        for (j, panel) in dashboard.panels.iter().enumerate() {
+            let Panel::Timeseries(panel) = panel;
+            if panel.title.as_deref() == Some("") {
+                return Err(refuse(format!("panels[{j}].title"), "must not be empty"));
+            }
+            if panel.query.metric.is_empty() {
+                return Err(refuse(
+                    format!("panels[{j}].query.metric"),
+                    "must not be empty",
+                ));
+            }
+            let by = &panel.query.by;
+            if let Some(k) = (0..by.len()).find(|&k| by[..k].contains(&by[k])) {
+                return Err(refuse(
+                    format!("panels[{j}].query.by[{k}]"),
+                    "repeats an earlier entry",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads the `dashboards` list, prefixing an element error with `dashboards[i]`.
+///
+/// # Errors
+/// Fails when the list or one of its elements does not parse.
+pub fn dashboards<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Dashboard>, D::Error> {
+    indexed(d, "dashboards")
+}
+
+fn panels<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Panel>, D::Error> {
+    indexed(d, "panels")
+}
+
+fn indexed<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+    name: &'static str,
+) -> Result<Vec<T>, D::Error> {
+    struct Indexed<T>(&'static str, PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Indexed<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "a list of {}", self.0)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut items = Vec::new();
+            loop {
+                let i = items.len();
+                match seq.next_element::<T>() {
+                    Ok(Some(item)) => items.push(item),
+                    Ok(None) => return Ok(items),
+                    Err(e) => {
+                        let message = e.to_string();
+                        // A nested path already names its list: join it with a dot.
+                        let sep = if message.starts_with("panels[") {
+                            '.'
+                        } else {
+                            ' '
+                        };
+                        return Err(A::Error::custom(format!("{}[{i}]{sep}{message}", self.0)));
+                    }
+                }
+            }
+        }
+    }
+
+    d.deserialize_seq(Indexed(name, PhantomData))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default, deserialize_with = "dashboards")]
+        dashboards: Vec<Dashboard>,
+    }
+
+    fn parse(text: &str) -> Result<Vec<Dashboard>, String> {
+        toml::from_str::<File>(text)
+            .map(|f| f.dashboards)
+            .map_err(|e| e.message().to_string())
+    }
+
+    const HEAD: &str = "[[dashboards]]\nname = \"a\"\ntitle = \"A\"\nrange = \"6h\"\n";
+    const PANEL: &str = "[[dashboards.panels]]\nkind = \"timeseries\"\n[dashboards.panels.query]\nmetric = \"m\"\naggregation = \"rate\"\n";
+
+    fn rejected(extra: &str, path: &str) {
+        let err = parse(&format!("{HEAD}{extra}")).unwrap_err();
+        assert!(err.starts_with(path), "{err}");
+    }
+
+    #[test]
+    fn a_full_example_parses() {
+        let text = format!(
+            "{HEAD}[[dashboards.panels]]\nkind = \"timeseries\"\ntitle = \"Rate\"\n\
+             [dashboards.panels.query]\nmetric = \"http.requests\"\naggregation = \"p95\"\n\
+             by = [\"route\"]\n[dashboards.panels.query.attributes]\nok = true\nn = 3\nf = 1.5\ns = \"x\"\n\
+             [[dashboards]]\nname = \"b\"\ntitle = \"B\"\nrange = \"31d\"\n"
+        );
+        let found = parse(&text).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found[1].panels.is_empty());
+        let Panel::Timeseries(panel) = &found[0].panels[0];
+        assert_eq!(panel.title.as_deref(), Some("Rate"));
+        assert_eq!(panel.query.aggregation, Aggregation::P95);
+        assert_eq!(panel.query.by, ["route"]);
+        assert_eq!(
+            panel.query.attributes,
+            BTreeMap::from([
+                ("f".to_string(), Scalar::Double(1.5)),
+                ("n".to_string(), Scalar::Int(3)),
+                ("ok".to_string(), Scalar::Bool(true)),
+                ("s".to_string(), Scalar::String("x".into())),
+            ])
+        );
+        assert_eq!(validate_dashboards(&found), Ok(()));
+    }
+
+    #[test]
+    fn serde_errors_carry_the_path() {
+        rejected("bogus = 1\n", "dashboards[0] unknown field");
+        rejected(
+            &format!("{PANEL}bogus = 1\n"),
+            "dashboards[0].panels[0] unknown field",
+        );
+        rejected(
+            &PANEL.replace(
+                "[dashboards.panels.query]",
+                "[dashboards.panels.query]\nx = 1",
+            ),
+            "dashboards[0].panels[0] unknown field",
+        );
+        rejected(
+            &PANEL.replace("rate", "median"),
+            "dashboards[0].panels[0] unknown variant",
+        );
+        rejected(
+            &PANEL.replace("timeseries", "gauge"),
+            "dashboards[0].panels[0] unknown variant",
+        );
+        rejected(
+            &PANEL.replace("kind = \"timeseries\"\n", ""),
+            "dashboards[0].panels[0] missing field `kind`",
+        );
+        rejected(
+            &PANEL.replace("metric = \"m\"\n", ""),
+            "dashboards[0].panels[0] missing field `metric`",
+        );
+        rejected(
+            &format!("{PANEL}[dashboards.panels.query.attributes]\nk = [1]\n"),
+            "dashboards[0].panels[0]",
+        );
+        let err = parse(&HEAD.replace("6h", "2h")).unwrap_err();
+        assert!(err.starts_with("dashboards[0] unknown variant"), "{err}");
+    }
+
+    fn dashboard(name: &str, panel: Option<PanelQuery>) -> Dashboard {
+        Dashboard {
+            name: name.into(),
+            title: "T".into(),
+            range: TimeRange::Hour1,
+            panels: panel
+                .map(|query| Panel::Timeseries(TimeseriesPanel { title: None, query }))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn query() -> PanelQuery {
+        PanelQuery {
+            metric: "m".into(),
+            aggregation: Aggregation::Sum,
+            by: vec![],
+            attributes: BTreeMap::new(),
+        }
+    }
+
+    fn refusal(dashboards: &[Dashboard]) -> String {
+        validate_dashboards(dashboards).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn validation_names_the_setting() {
+        assert_eq!(
+            refusal(&[dashboard("", None)]),
+            "dashboards[0].name must not be empty"
+        );
+        assert_eq!(
+            refusal(&[dashboard("a", None), dashboard("a", None)]),
+            "dashboards[1].name is already used by another Dashboard"
+        );
+        let mut d = dashboard("a", None);
+        d.title.clear();
+        assert_eq!(refusal(&[d]), "dashboards[0].title must not be empty");
+        let mut d = dashboard("a", Some(query()));
+        let Panel::Timeseries(p) = &mut d.panels[0];
+        p.title = Some(String::new());
+        assert_eq!(
+            refusal(&[d]),
+            "dashboards[0].panels[0].title must not be empty"
+        );
+        let mut q = query();
+        q.metric.clear();
+        assert_eq!(
+            refusal(&[dashboard("a", Some(q))]),
+            "dashboards[0].panels[0].query.metric must not be empty"
+        );
+        let mut q = query();
+        q.by = vec!["x".into(), "y".into(), "x".into()];
+        assert_eq!(
+            refusal(&[dashboard("a", Some(q))]),
+            "dashboards[0].panels[0].query.by[2] repeats an earlier entry"
+        );
+    }
+
+    #[test]
+    fn a_dashboard_serializes_for_the_api() {
+        let mut q = query();
+        q.by = vec!["route".into()];
+        q.attributes.insert("ok".into(), Scalar::Bool(true));
+        assert_eq!(
+            serde_json::to_string(&dashboard("a", Some(q))).unwrap(),
+            r#"{"name":"a","title":"T","range":"1h","panels":[{"kind":"timeseries","title":null,"query":{"metric":"m","aggregation":"sum","by":["route"],"attributes":{"ok":true}}}]}"#
+        );
+    }
+}
