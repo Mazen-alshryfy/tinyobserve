@@ -809,9 +809,16 @@ title = "Latency p95, whole range"
 [dashboards.panels.query]
 metric = "http.server.request.duration"
 aggregation = "p95"
+
+[dashboards.panels.thresholds]
+warn = 0.5
+critical = 1
+# worse = "lower"   for a number where less is bad, like free disk
 ```
 
 A `value` Panel takes the same fields as a `timeseries` Panel. Its number follows the aggregation: `rate` is the average per second over the range, and `sum` is the total.
+
+A `value` Panel can also set `thresholds`. The keys are `warn` and `critical` (set at least one) and `worse`, which is `"higher"` (the default) or `"lower"`. The limits are in the unit of the raw query result, seconds in the example and per second for `rate`, before any `k`, `M` or `G` prefix. A value that reaches a limit counts as crossing it. The tile shows OK, Warning or Critical as text and as a coloured bar. Startup is refused, with a message that names the setting, for `thresholds` on a `timeseries` Panel, for neither limit, for a limit that is not finite, and for limits in the wrong order: `warn` must be below `critical` when higher is worse, and above it when lower is worse.
 
 An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. A change to a Dashboard needs `sudo systemctl restart tinyobserve`, because a reload does not apply it.
 
