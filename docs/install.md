@@ -219,6 +219,8 @@ tinyobserve stores gauges, sums and explicit-bucket histograms. It does not stor
 
 tinyobserve sets aside a span whose trace ID (16 bytes) or span ID (8 bytes) is missing, has the wrong length or is all zeros. It stores the rest of the batch and answers 200 with the number of rejected spans. The collector logs a partial success warning and does not retry them. tinyobserve logs `set aside N spans`. A batch that holds only such spans is acknowledged even when the disk is above its cap, because nothing is written.
 
+tinyobserve also sets aside a log record, point or span whose timestamp is older than the retention of its signal or more than 1 hour after the time tinyobserve received it. A timestamp above the signed 64-bit range counts too, and so does an observed time or a point start time or span end time that large. It stores the rest of the batch and answers 200 with the number of rejected records, so the collector does not retry them. The reply message names each reason with its count. tinyobserve logs `set aside N log records` (or `data points`, `spans`) with the reason, at most once per signal per minute. The `out_of_window` self-metric counts every record. A server clock that is badly wrong sets aside good records, which shows in that self-metric. A batch that holds only such records is acknowledged even when the disk is above its cap, because nothing is written.
+
 tinyobserve stores each span with its attributes, events, links and status. It does not store the counts of dropped attributes, events and links, the schema URLs, or the scope attributes.
 
 Restart the collector and confirm it runs:
@@ -470,10 +472,10 @@ Use `"aggregation": "rate"` for a per-second value. Replace the name with `tinyo
 | --- | --- | --- | --- | --- |
 | `tinyobserve.ingest.set_aside` | `{record}` | `counter` (cumulative, monotonic Sum) | `unsupported_point_kind` | Exponential histogram and summary points, which are not stored. |
 | | | | `invalid_span_id` | Spans with a missing or invalid trace or span ID. |
+| | | | `out_of_window` | Log records, points and spans with a timestamp older than the retention of their signal, more than 1 hour in the future, or above the signed 64-bit range. |
 | `tinyobserve.ingest.refused` | `{batch}` | `counter` (cumulative, monotonic Sum) | `disk_full` | The disk is above its cap. |
 | | | | `storage_unavailable` | The storage writer queue is full, or the writer has stopped. |
 | | | | `write_failed` | The storage commit failed. |
-| | | | `timestamp_out_of_range` | A timestamp does not fit in a signed 64-bit integer. |
 
 Every reason is written from the first flush and reads 0 until something happens.
 

@@ -106,7 +106,7 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
         anyhow::anyhow!("cannot use storage.data_dir {}: {err}", data_dir.display())
     })?;
     let cap_percent = config.telemetry.disk_cap_percent;
-    let retention = Retention::new(store.clone(), config.telemetry);
+    let retention = Retention::new(store.clone(), config.telemetry.clone());
     runtime.block_on(apply_retention(&retention));
     let mut retention_task = runtime.spawn(async move {
         let period = interval(RETENTION_INTERVAL);
@@ -195,7 +195,7 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     });
     eprintln!("alerting loaded ({})", counts(&live_alerting.borrow()));
     let ingest_addr = config.ingest.listen;
-    let ingest_service = Ingest::new(store.clone(), gate.clone());
+    let ingest_service = Ingest::new(store.clone(), gate.clone(), config.telemetry);
     let self_metrics = SelfMetrics::new(store.clone(), ingest_service.counts(), gate, now_nanos());
     runtime.spawn(async move {
         let period = interval(SELF_METRICS_INTERVAL);

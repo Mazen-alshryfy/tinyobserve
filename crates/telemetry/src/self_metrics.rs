@@ -9,16 +9,11 @@ use crate::{
 const SERVICE: &str = "tinyobserve";
 const REFUSED_NAME: &str = "tinyobserve.ingest.refused";
 const REFUSED_UNIT: &str = "{batch}";
-const REFUSED_REASONS: [&str; 4] = [
-    "disk_full",
-    "storage_unavailable",
-    "write_failed",
-    "timestamp_out_of_range",
-];
+const REFUSED_REASONS: [&str; 3] = ["disk_full", "storage_unavailable", "write_failed"];
 
 const SET_ASIDE_NAME: &str = "tinyobserve.ingest.set_aside";
 const SET_ASIDE_UNIT: &str = "{record}";
-const SET_ASIDE_REASONS: [&str; 2] = ["unsupported_point_kind", "invalid_span_id"];
+const SET_ASIDE_REASONS: [&str; 3] = ["unsupported_point_kind", "invalid_span_id", "out_of_window"];
 
 const DISK_NAME: &str = "tinyobserve.disk.used";
 const DISK_UNIT: &str = "%";
@@ -31,6 +26,7 @@ const SIZE_UNIT: &str = "By";
 pub(crate) enum SetAside {
     UnsupportedPointKind,
     InvalidSpanId,
+    OutOfWindow,
 }
 
 /// Counts of what ingest refused or set aside since the process started, shared with [`SelfMetrics`].
@@ -50,7 +46,6 @@ impl IngestCounts {
             Error::DiskFull => 0,
             Error::StorageUnavailable => 1,
             Error::WriteFailed(_) => 2,
-            Error::TimestampOutOfRange => 3,
         };
         self.refused[reason].fetch_add(1, Ordering::Relaxed);
     }

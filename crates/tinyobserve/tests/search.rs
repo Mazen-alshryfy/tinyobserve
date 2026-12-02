@@ -412,7 +412,8 @@ fn missing_wrong_or_ingest_token_is_refused() {
 #[test]
 fn timestamps_are_strings_and_accept_both_forms() {
     let server = Server::start("search_timestamps");
-    let time = 9_007_199_254_740_993u64;
+    // Odd, so an f64 cannot hold it; recent, so ingest keeps it.
+    let time = (now_nanos() - 1_000_000_000) | 1;
     server.ingest("svc", vec![record(time, 9, "exact", 200)]);
 
     for (start, end) in [
@@ -425,7 +426,7 @@ fn timestamps_are_strings_and_accept_both_forms() {
         let response = server.search(json!({"start_unix_nano": start, "end_unix_nano": end}));
         let logs = response.logs();
         assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0]["time_unix_nano"], "9007199254740993");
+        assert_eq!(logs[0]["time_unix_nano"], time.to_string());
     }
 }
 

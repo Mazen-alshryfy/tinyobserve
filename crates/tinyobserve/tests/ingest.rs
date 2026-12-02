@@ -13,12 +13,13 @@ use prost::Message;
 use tinyobserve_telemetry as telemetry;
 use tinyobserve_telemetry_otlp::any_value::Value;
 use tinyobserve_telemetry_otlp::{
-    AnyValue, Empty, ExportLogsServiceRequest, ExportMetricsServiceRequest,
-    ExportMetricsServiceResponse, ExportTraceServiceRequest, ExportTraceServiceResponse, Gauge,
-    Histogram, HistogramDataPoint, InstrumentationScope, KeyValue, LogRecord, MAX_BODY_BYTES,
-    MAX_DECODED_BYTES, MAX_ITEMS, MAX_POINTS, MAX_RECORDS, MAX_SPANS, Metric, NumberDataPoint,
-    Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs, ScopeMetrics, ScopeSpans,
-    SetAside, Span, SpanEvent, SpanLink, SpanStatus, Status, Sum, metric, number_data_point,
+    AnyValue, Empty, ExportLogsServiceRequest, ExportLogsServiceResponse,
+    ExportMetricsServiceRequest, ExportMetricsServiceResponse, ExportTraceServiceRequest,
+    ExportTraceServiceResponse, Gauge, Histogram, HistogramDataPoint, InstrumentationScope,
+    KeyValue, LogRecord, MAX_BODY_BYTES, MAX_DECODED_BYTES, MAX_ITEMS, MAX_POINTS, MAX_RECORDS,
+    MAX_SPANS, Metric, NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ResourceSpans,
+    ScopeLogs, ScopeMetrics, ScopeSpans, SetAside, Span, SpanEvent, SpanLink, SpanStatus, Status,
+    Sum, metric, number_data_point,
 };
 use tinyobserve_telemetry_sqlite::SqliteStore;
 
@@ -30,6 +31,7 @@ const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const PROTO: (&str, &str) = ("content-type", "application/x-protobuf");
 const LONG_TIMEOUT_SECS: u64 = 60;
 const DAY: u64 = 86_400_000_000_000;
+const HOUR: u64 = 3_600_000_000_000;
 const TEST_DISK_CAP_PERCENT: u8 = 99;
 #[cfg(feature = "fault-injection")]
 const FAST_TICKS: (&str, &str) = ("TINYOBSERVE_FAULT_TICK_MS", "100");
@@ -455,6 +457,20 @@ fn a_retried_multi_day_batch_stores_each_log_once() {
     let mut expected: Vec<String> = ids.into_iter().chain([warm_up]).collect();
     expected.sort();
     assert_eq!(stored, expected);
+}
+
+#[test]
+fn out_of_window_logs_are_set_aside_and_the_rest_stored() {
+    let server = Server::start("out_of_window_logs");
+    let now = now_nanos();
+    let ids = [unique_id(), unique_id(), unique_id()];
+    let body = export(vec![
+        timonier_record(0, &ids[0], now, 0),
+        timonier_record(1, &ids[1], 1_000_000_000, 0),
+        timonier_record(2, &ids[2], now + 2 * HOUR, 0),
+    ]);
+    assert_eq!(log_partial_success(&server.post_valid(&body)).0, 2);
+    assert_eq!(correlation_ids(&server.stored()), [ids[0].clone()]);
 }
 
 #[test]
@@ -1368,6 +1384,17 @@ fn export_traces(resource_spans: Vec<ResourceSpans>) -> Vec<u8> {
     ExportTraceServiceRequest { resource_spans }.encode_to_vec()
 }
 
+fn log_partial_success(response: &Response) -> (i64, String) {
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.header("content-type"),
+        Some("application/x-protobuf")
+    );
+    let reply = ExportLogsServiceResponse::decode(response.body.as_slice()).unwrap();
+    let partial = reply.partial_success.unwrap();
+    (partial.rejected_log_records, partial.error_message)
+}
+
 fn trace_partial_success(response: &Response) -> (i64, String) {
     assert_eq!(response.status, 200);
     assert_eq!(
@@ -1810,9 +1837,9 @@ const SELF_METRIC_PAIRS: [(&str, &str); 6] = [
     ("tinyobserve.ingest.refused", "disk_full"),
     ("tinyobserve.ingest.refused", "storage_unavailable"),
     ("tinyobserve.ingest.refused", "write_failed"),
-    ("tinyobserve.ingest.refused", "timestamp_out_of_range"),
     ("tinyobserve.ingest.set_aside", "unsupported_point_kind"),
     ("tinyobserve.ingest.set_aside", "invalid_span_id"),
+    ("tinyobserve.ingest.set_aside", "out_of_window"),
 ];
 
 #[cfg(feature = "fault-injection")]
@@ -1862,14 +1889,17 @@ fn set_aside_and_refused_batches_are_counted_under_tinyobserve() {
         let body = fault_batch(tinyobserve_telemetry_sqlite::FAIL_WRITE);
         assert_eq!(server.post_valid(&body).status, 503);
     }
-    let out_of_range = export(vec![timonier_record(0, &unique_id(), u64::MAX, 0)]);
-    assert_eq!(server.post_valid(&out_of_range).status, 400);
+    let out_of_window = export(vec![
+        timonier_record(0, &unique_id(), u64::MAX, 0),
+        timonier_record(1, &unique_id(), 1_000_000_000, 0),
+    ]);
+    assert_eq!(log_partial_success(&server.post_valid(&out_of_window)).0, 2);
 
     let wanted = [
         ("tinyobserve.ingest.set_aside", "unsupported_point_kind", 5),
         ("tinyobserve.ingest.set_aside", "invalid_span_id", 2),
         ("tinyobserve.ingest.refused", "write_failed", 2),
-        ("tinyobserve.ingest.refused", "timestamp_out_of_range", 1),
+        ("tinyobserve.ingest.set_aside", "out_of_window", 2),
         ("tinyobserve.ingest.refused", "disk_full", 0),
         ("tinyobserve.ingest.refused", "storage_unavailable", 0),
     ];
