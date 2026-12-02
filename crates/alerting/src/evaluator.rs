@@ -334,14 +334,9 @@ fn display_labels(labels: &[(String, Option<AnyValue>)]) -> String {
     let sorted: BTreeMap<&str, String> = labels
         .iter()
         .map(|(key, value)| {
-            let text = match value {
-                None => "(none)".to_string(),
-                Some(AnyValue::String(s)) => s.clone(),
-                Some(AnyValue::Int(i)) => i.to_string(),
-                Some(AnyValue::Double(d)) => d.to_string(),
-                Some(AnyValue::Bool(b)) => b.to_string(),
-                Some(other) => format!("{other:?}"),
-            };
+            let text = value
+                .as_ref()
+                .map_or_else(|| "(none)".to_string(), label_text);
             (key.as_str(), text)
         })
         .collect();
@@ -353,6 +348,17 @@ fn display_labels(labels: &[(String, Option<AnyValue>)]) -> String {
         .chars()
         .filter(|c| !c.is_control())
         .collect()
+}
+
+/// Text of one label value, shared by the display string and the structured group labels.
+pub(crate) fn label_text(value: &AnyValue) -> String {
+    match value {
+        AnyValue::String(s) => s.clone(),
+        AnyValue::Int(i) => i.to_string(),
+        AnyValue::Double(d) => d.to_string(),
+        AnyValue::Bool(b) => b.to_string(),
+        other => format!("{other:?}"),
+    }
 }
 
 /// Type-tagged canonical JSON of the `by` labels, a storage identity and not a display format.
@@ -385,7 +391,7 @@ fn tag(value: Option<&AnyValue>) -> Value {
 }
 
 /// Inverse of `group_key`. An unparsable key gives no labels.
-fn labels_of(key: &str) -> Vec<(String, Option<AnyValue>)> {
+pub(crate) fn labels_of(key: &str) -> Vec<(String, Option<AnyValue>)> {
     let Ok(Value::Object(map)) = serde_json::from_str(key) else {
         return Vec::new();
     };

@@ -27,6 +27,7 @@ subtle = "2.6.1"
 tinyobserve-alerting = { path = "crates/alerting" }
 tinyobserve-alerting-ntfy = { path = "crates/alerting-ntfy" }
 tinyobserve-alerting-sqlite = { path = "crates/alerting-sqlite" }
+tinyobserve-alerting-webhook = { path = "crates/alerting-webhook" }
 tinyobserve-telemetry = { path = "crates/telemetry" }
 tinyobserve-telemetry-api = { path = "crates/telemetry-api" }
 tinyobserve-telemetry-otlp = { path = "crates/telemetry-otlp" }

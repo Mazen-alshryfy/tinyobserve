@@ -53,6 +53,9 @@ impl NtfyNotifier {
         connector: &Connector,
         n: &Notification,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Connector::Ntfy(connector) = connector else {
+            return Err("not an ntfy connector".into());
+        };
         let server: Uri = connector.server.parse()?;
         let authority = server.authority().ok_or("server has no host")?;
         let path = format!(
@@ -166,7 +169,7 @@ mod tests {
     use std::thread::JoinHandle;
 
     use rcgen::{CertifiedKey, KeyPair};
-    use tinyobserve_alerting::State;
+    use tinyobserve_alerting::{NtfyConnector, State};
     use tokio_rustls::rustls::crypto::ring;
     use tokio_rustls::rustls::pki_types::PrivateKeyDer;
     use tokio_rustls::rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -258,12 +261,12 @@ mod tests {
     }
 
     fn connector(server: &str, topic: &str, token_env: Option<&str>) -> Connector {
-        Connector {
+        Connector::Ntfy(NtfyConnector {
             name: "a".into(),
             server: server.into(),
             topic: topic.into(),
             token_env: token_env.map(Into::into),
-        }
+        })
     }
 
     fn notification(to: State) -> Notification {
@@ -272,6 +275,8 @@ mod tests {
             connector: "a".into(),
             monitor: "hot".into(),
             labels: "host=a".into(),
+            group: r#"{"host":{"s":"a"}}"#.into(),
+            from: State::Ok,
             to,
             created_unix_nano: 0,
             next_unix_nano: 0,
