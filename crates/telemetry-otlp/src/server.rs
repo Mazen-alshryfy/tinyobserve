@@ -181,7 +181,7 @@ fn decode_batch(signal: Signal, body: Bytes, gzip: bool) -> Result<Batch, Decode
         Signal::Metrics => {
             let decoded = crate::decode_metrics(&body, gzip)?;
             drop(body);
-            let (points, set_aside) = crate::into_points(decoded)?;
+            let (points, set_aside, _named) = crate::into_points(decoded)?;
             Ok(Batch::Metrics(points, set_aside))
         }
         Signal::Traces => {
