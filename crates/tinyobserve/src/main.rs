@@ -181,7 +181,8 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             ticks.tick().await;
             if last_prune.is_none_or(|at| at.elapsed() >= prune_every) {
                 last_prune = Some(tokio::time::Instant::now());
-                let before = now_nanos().saturating_sub(KEEP.as_nanos() as u64);
+                let before =
+                    now_nanos().saturating_sub(u64::try_from(KEEP.as_nanos()).unwrap_or(u64::MAX));
                 if let Err(err) = alert_store.prune(before).await {
                     eprintln!("notification prune failed: {err}");
                 }
