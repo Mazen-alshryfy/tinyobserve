@@ -1,11 +1,10 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
 use serde_json::{Value, json};
@@ -16,6 +15,8 @@ use tinyobserve_telemetry_otlp::{
     NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs,
     ScopeMetrics, ScopeSpans, Span, SpanStatus, Sum, metric, number_data_point,
 };
+
+mod common;
 
 const DAY: u64 = 86_400_000_000_000;
 const INGEST_AUTH: (&str, &str) = ("authorization", "Bearer secret");
@@ -52,32 +53,13 @@ impl Server {
         )
         .unwrap();
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
-            .arg("--config")
-            .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        let (mut ingest, mut api) = (None, None);
-        let mut line = String::new();
-        while ingest.is_none() || api.is_none() {
-            line.clear();
-            assert!(stderr.read_line(&mut line).unwrap() > 0, "server exited");
-            let line = line.trim();
-            if let Some(addr) = line.strip_prefix("api listening on ") {
-                api = Some(addr.parse().unwrap());
-            } else if let Some(addr) = line.strip_prefix("listening on ") {
-                ingest = Some(addr.parse().unwrap());
-            }
-        }
-        thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
+        command.arg("--config").arg(&config);
+        let (mut child, lines) = common::spawn(command);
+        let (ingest, api) = common::listening(&mut child, &lines, true);
         Self {
             child,
-            ingest: ingest.unwrap(),
+            ingest,
             api: api.unwrap(),
         }
     }
@@ -182,9 +164,7 @@ fn request(
     }
     head.push_str("\r\n");
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
     let _ = stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(body));
