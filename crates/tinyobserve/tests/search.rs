@@ -1164,3 +1164,76 @@ fn the_ingest_token_cannot_query_traces() {
         assert_eq!(response.status, 401, "{path}");
     }
 }
+
+#[test]
+fn oversized_span_names_page_trace_search_under_the_response_cap() {
+    let server = Server::start("traces_response_cap");
+    let base = yesterday();
+    let big = "\u{1}".repeat(300_000);
+    for id in 1..=6u8 {
+        let start = base + u64::from(id) * SEC;
+        server.ingest_traces("svc", vec![trace_span(id, 1, 0, &big, start, start + 1)]);
+    }
+
+    // Each summary alone is under the cap, so the first-item exception does not apply.
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut cut = false;
+    for _ in 0..10 {
+        let mut body = json!({
+            "start_unix_nano": base.to_string(),
+            "end_unix_nano": (base + DAY).to_string(),
+            "limit": 10,
+        });
+        if let Some(cursor) = &cursor {
+            body["cursor"] = json!(cursor);
+        }
+        let response = server.api_post("/api/traces/search", &[READER_AUTH], &body);
+        assert_eq!(response.status, 200, "{}", response.text());
+        assert!(response.body.len() <= tinyobserve_telemetry_api::MAX_RESPONSE_BYTES);
+        let json: Value = serde_json::from_slice(&response.body).unwrap();
+        let traces = json["traces"].as_array().unwrap();
+        seen.extend(trace_ids(traces).into_iter().map(str::to_owned));
+        cursor = json["next_cursor"].as_str().map(str::to_owned);
+        cut |= traces.len() < 10 && cursor.is_some();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(cut, "no response was cut by the cap");
+    let expected: Vec<String> = (1..=6).rev().map(trace_hex).collect();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_very_large_trace_stays_under_the_response_cap() {
+    let server = Server::start("trace_get_response_cap");
+    let base = yesterday();
+    let big = "\u{1}".repeat(300_000);
+    let spans = (1..=6u8)
+        .map(|id| {
+            let start = base + u64::from(id) * SEC;
+            trace_span(1, id, u8::from(id > 1), &big, start, start + 1)
+        })
+        .collect();
+    server.ingest_traces("svc", spans);
+
+    let response = server.trace_get(&trace_hex(1));
+    assert_eq!(response.status, 200);
+    assert!(response.body.len() <= tinyobserve_telemetry_api::MAX_RESPONSE_BYTES);
+    let trace: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(trace["truncated"], true);
+    assert_eq!(trace["incomplete"], true);
+    assert_eq!(trace["span_count"], 6);
+    let ids: Vec<&str> = trace["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|span| span["span_id"].as_str().unwrap())
+        .collect();
+    assert!((1..=5).contains(&ids.len()), "{} spans", ids.len());
+    let expected: Vec<String> = (1..=ids.len() as u8)
+        .map(|id| format!("{id:02x}").repeat(8))
+        .collect();
+    assert_eq!(ids, expected);
+}

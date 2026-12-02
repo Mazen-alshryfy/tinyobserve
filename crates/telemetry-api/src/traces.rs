@@ -132,27 +132,76 @@ fn span_json(span: &Span) -> Value {
     })
 }
 
-pub(crate) fn encode_trace_page(page: TracePage) -> Vec<u8> {
-    let traces: Vec<Value> = page
-        .traces
-        .iter()
-        .map(|summary| Value::Object(summary_json(summary, summary.incomplete)))
-        .collect();
-    let next_cursor = page
-        .next
-        .map(|cursor| format!("{}.{}", cursor.time_unix_nano, cursor.sequence));
-    serde_json::to_vec(&serde_json::json!({ "traces": traces, "next_cursor": next_cursor }))
-        .unwrap_or_default()
+pub(crate) fn encode_trace_page(page: TracePage, max_bytes: usize) -> Vec<u8> {
+    crate::encode_capped(
+        br#"{"traces":["#,
+        &page.traces,
+        &page.cursors,
+        page.next,
+        max_bytes,
+        |summary| Value::Object(summary_json(summary, summary.incomplete)),
+    )
 }
 
-pub(crate) fn encode_trace(trace: Trace) -> Vec<u8> {
-    let mut json = summary_json(&trace.summary, trace.incomplete());
-    json.insert("truncated".into(), Value::Bool(trace.truncated()));
-    json.insert(
-        "spans".into(),
-        Value::Array(trace.spans.iter().map(span_json).collect()),
-    );
-    serde_json::to_vec(&Value::Object(json)).unwrap_or_default()
+const SPANS_OPEN: &[u8] = br#","spans":["#;
+const SPANS_CLOSE: &[u8] = b"]}";
+
+/// The summary object without its closing brace, ready for the spans to be appended.
+fn trace_header(summary: &TraceSummary, incomplete: bool, truncated: bool) -> Vec<u8> {
+    let mut json = summary_json(summary, incomplete);
+    json.insert("truncated".into(), Value::Bool(truncated));
+    let mut out = serde_json::to_vec(&Value::Object(json)).unwrap_or_default();
+    out.pop();
+    out
+}
+
+/// Keeps the longest prefix of spans that fits `max_bytes`, possibly none, and shortens the
+/// root names if the header alone does not fit.
+pub(crate) fn encode_trace(mut trace: Trace, max_bytes: usize) -> Vec<u8> {
+    let overhead = SPANS_OPEN.len() + SPANS_CLOSE.len();
+    let mut blank = trace.summary.clone();
+    if let Some(root) = &mut blank.root {
+        root.name.clear();
+        root.service = root.service.as_ref().map(|_| String::new());
+    }
+    let fixed = trace_header(&blank, false, false).len() + overhead;
+    let mut worst = trace_header(&trace.summary, false, false).len() + overhead;
+    if worst > max_bytes {
+        // ponytail: conservative /6 cut, measure the escaped length if names matter at the cap
+        let cut = max_bytes.saturating_sub(fixed) / 2 / 6;
+        if let Some(root) = &mut trace.summary.root {
+            root.name.truncate(root.name.floor_char_boundary(cut));
+            if let Some(service) = &mut root.service {
+                service.truncate(service.floor_char_boundary(cut));
+            }
+        }
+        worst = trace_header(&trace.summary, false, false).len() + overhead;
+    }
+
+    let mut spans = Vec::new();
+    let mut kept = 0;
+    for span in &trace.spans {
+        let mark = spans.len();
+        if kept > 0 {
+            spans.push(b',');
+        }
+        let mut writer = crate::Bounded {
+            out: &mut spans,
+            limit: max_bytes.saturating_sub(worst),
+        };
+        if serde_json::to_writer(&mut writer, &span_json(span)).is_err() {
+            spans.truncate(mark);
+            break;
+        }
+        kept += 1;
+    }
+    trace.spans.truncate(kept);
+
+    let mut out = trace_header(&trace.summary, trace.incomplete(), trace.truncated());
+    out.extend_from_slice(SPANS_OPEN);
+    out.extend_from_slice(&spans);
+    out.extend_from_slice(SPANS_CLOSE);
+    out
 }
 
 #[cfg(test)]
@@ -274,13 +323,26 @@ mod tests {
             service: None,
             name: "GET /".into(),
         };
-        let json: Value = serde_json::from_slice(&encode_trace_page(TracePage {
-            traces: vec![summary(Some(root), false), summary(None, true)],
-            next: Some(Cursor {
-                time_unix_nano: 5,
-                sequence: 7,
-            }),
-        }))
+        let json: Value = serde_json::from_slice(&encode_trace_page(
+            TracePage {
+                traces: vec![summary(Some(root), false), summary(None, true)],
+                cursors: vec![
+                    Cursor {
+                        time_unix_nano: 5,
+                        sequence: 7,
+                    },
+                    Cursor {
+                        time_unix_nano: 4,
+                        sequence: 6,
+                    },
+                ],
+                next: Some(Cursor {
+                    time_unix_nano: 5,
+                    sequence: 7,
+                }),
+            },
+            usize::MAX,
+        ))
         .unwrap();
         assert_eq!(json["next_cursor"], "5.7");
         assert_eq!(
@@ -297,12 +359,96 @@ mod tests {
         );
         assert_eq!(json["traces"][1]["root"], Value::Null);
         assert_eq!(json["traces"][1]["incomplete"], true);
-        let last: Value = serde_json::from_slice(&encode_trace_page(TracePage {
-            traces: Vec::new(),
-            next: None,
-        }))
+        let last: Value = serde_json::from_slice(&encode_trace_page(
+            TracePage {
+                traces: Vec::new(),
+                cursors: Vec::new(),
+                next: None,
+            },
+            usize::MAX,
+        ))
         .unwrap();
         assert_eq!(last, serde_json::json!({"traces": [], "next_cursor": null}));
+    }
+
+    fn cursor(n: u64) -> Cursor {
+        Cursor {
+            time_unix_nano: n,
+            sequence: n,
+        }
+    }
+
+    fn named(name: &str) -> TraceSummary {
+        summary(
+            Some(TraceRoot {
+                service: None,
+                name: name.into(),
+            }),
+            false,
+        )
+    }
+
+    fn encoded(traces: &[TraceSummary], next: Option<Cursor>, max_bytes: usize) -> Vec<u8> {
+        let cursors = (1..=traces.len() as u64).map(cursor).collect();
+        encode_trace_page(
+            TracePage {
+                traces: traces.to_vec(),
+                cursors,
+                next,
+            },
+            max_bytes,
+        )
+    }
+
+    fn parsed(body: &[u8]) -> Value {
+        serde_json::from_slice(body).unwrap()
+    }
+
+    #[test]
+    fn page_under_the_cap_is_encoded_whole() {
+        let traces = [named("a"), named("b")];
+        for next in [None, Some(cursor(9))] {
+            let expected = serde_json::json!({
+                "traces": traces.iter().map(|s| Value::Object(summary_json(s, s.incomplete))).collect::<Vec<_>>(),
+                "next_cursor": next.map(|c| format!("{}.{}", c.time_unix_nano, c.sequence)),
+            });
+            assert_eq!(parsed(&encoded(&traces, next, 1 << 20)), expected);
+        }
+    }
+
+    #[test]
+    fn cap_counts_the_trailing_cursor_exactly() {
+        let long = "x".repeat(200);
+        let traces = [named(&long), named(&long), named(&long)];
+        let two = encoded(&traces[..2], Some(cursor(2)), usize::MAX);
+
+        assert_eq!(parsed(&encoded(&traces, None, two.len())), parsed(&two));
+        let short = parsed(&encoded(&traces, None, two.len() - 1));
+        assert_eq!(short["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(short["next_cursor"], "1.1");
+    }
+
+    #[test]
+    fn last_item_uses_the_store_cursor() {
+        let long = "x".repeat(200);
+        let traces = [named(&long), named(&long)];
+        let full = encoded(&traces, None, usize::MAX);
+
+        let kept = parsed(&encoded(&traces, None, full.len()));
+        assert_eq!(kept["traces"].as_array().unwrap().len(), 2);
+        assert_eq!(kept["next_cursor"], Value::Null);
+        let cut = parsed(&encoded(&traces, None, full.len() - 1));
+        assert_eq!(cut["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(cut["next_cursor"], "1.1");
+    }
+
+    #[test]
+    fn an_oversized_first_summary_is_sent_alone_with_its_cursor() {
+        // intentional, same as log search: the first item is always kept so paging progresses
+        let traces = [named(&"x".repeat(200)), named("b")];
+        let body = parsed(&encoded(&traces, None, 10));
+        assert_eq!(body["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(body["next_cursor"], "1.1");
     }
 
     fn span() -> Span {
@@ -353,7 +499,7 @@ mod tests {
             summary: summary(Some(root), false),
             spans: vec![span()],
         };
-        let json: Value = serde_json::from_slice(&encode_trace(trace)).unwrap();
+        let json: Value = serde_json::from_slice(&encode_trace(trace, usize::MAX)).unwrap();
         assert_eq!(json["truncated"], true);
         assert_eq!(json["incomplete"], true);
         assert_eq!(json["root"]["service"], "svc");
@@ -396,8 +542,128 @@ mod tests {
             },
             spans: vec![span()],
         };
-        let json: Value = serde_json::from_slice(&encode_trace(trace)).unwrap();
+        let json: Value = serde_json::from_slice(&encode_trace(trace, usize::MAX)).unwrap();
         assert_eq!(json["truncated"], false);
         assert_eq!(json["incomplete"], false);
+    }
+
+    fn trace_of(count: u8, name: &str) -> Trace {
+        let mut summary = summary(
+            Some(TraceRoot {
+                service: Some("svc".into()),
+                name: "root".into(),
+            }),
+            false,
+        );
+        summary.span_count = u64::from(count);
+        Trace {
+            summary,
+            spans: (1..=count)
+                .map(|i| Span {
+                    span_id: vec![i; 8],
+                    name: name.into(),
+                    ..span()
+                })
+                .collect(),
+        }
+    }
+
+    fn span_ids(json: &Value) -> Vec<String> {
+        json["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|span| span["span_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn trace_under_the_cap_encodes_whole() {
+        let trace = trace_of(3, "op");
+        let mut expected = summary_json(&trace.summary, trace.incomplete());
+        expected.insert("truncated".into(), Value::Bool(trace.truncated()));
+        expected.insert(
+            "spans".into(),
+            Value::Array(trace.spans.iter().map(span_json).collect()),
+        );
+        let body = encode_trace(trace, 1 << 20);
+        assert_eq!(parsed(&body), Value::Object(expected));
+    }
+
+    #[test]
+    fn trace_cap_keeps_the_earliest_prefix_that_fits() {
+        let trace = trace_of(3, "op");
+        let full = encode_trace(trace.clone(), usize::MAX);
+        let fit = parsed(&encode_trace(trace.clone(), full.len()));
+        assert_eq!(span_ids(&fit).len(), 3);
+        assert_eq!(
+            (&fit["truncated"], &fit["incomplete"]),
+            (&false.into(), &false.into())
+        );
+
+        let body = encode_trace(trace.clone(), full.len() - 1);
+        assert!(body.len() < full.len());
+        let cut = parsed(&body);
+        let ids = span_ids(&cut);
+        assert!(ids.len() < 3);
+        let all = span_ids(&parsed(&full));
+        assert_eq!(ids, all[..ids.len()]);
+        assert_eq!(
+            (&cut["truncated"], &cut["incomplete"]),
+            (&true.into(), &true.into())
+        );
+        assert_eq!(cut["span_count"], 3);
+    }
+
+    #[test]
+    fn trace_cap_below_one_span_keeps_none() {
+        let trace = trace_of(2, "op");
+        let header = encode_trace(
+            Trace {
+                spans: Vec::new(),
+                ..trace.clone()
+            },
+            usize::MAX,
+        )
+        .len();
+        let body = encode_trace(trace, header);
+        assert!(body.len() <= header);
+        let json = parsed(&body);
+        assert_eq!(json["spans"], serde_json::json!([]));
+        assert_eq!(json["truncated"], true);
+    }
+
+    #[test]
+    fn trace_cap_measures_escaped_span_names() {
+        let trace = trace_of(2, &"\u{1}".repeat(500));
+        let one = encode_trace(
+            Trace {
+                spans: trace.spans[..1].to_vec(),
+                ..trace.clone()
+            },
+            usize::MAX,
+        );
+        let body = encode_trace(trace, one.len() + 10);
+        assert!(body.len() <= one.len() + 10);
+        assert_eq!(span_ids(&parsed(&body)).len(), 1);
+    }
+
+    #[test]
+    fn oversized_root_names_are_cut_to_fit() {
+        let mut trace = trace_of(2, &"\u{1}".repeat(2000));
+        trace.summary.root = Some(TraceRoot {
+            service: Some("s".repeat(100_000)),
+            name: "\u{1}".repeat(100_000),
+        });
+        let original = trace.summary.root.clone().unwrap();
+        let body = encode_trace(trace, 10_000);
+        assert!(body.len() <= 10_000);
+        let json = parsed(&body);
+        assert_eq!(json["spans"], serde_json::json!([]));
+        assert_eq!(json["truncated"], true);
+        let name = json["root"]["name"].as_str().unwrap();
+        let service = json["root"]["service"].as_str().unwrap();
+        assert!(name.len() < original.name.len() && original.name.starts_with(name));
+        assert!(service.len() < 100_000 && original.service.unwrap().starts_with(service));
     }
 }
