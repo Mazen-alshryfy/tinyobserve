@@ -2,6 +2,7 @@ window.routeDashboards = (() => {
   "use strict";
 
   const PARALLEL = 2;
+  const LOG_LIMIT = 20;
   const UNITS_WAIT_MS = 1500;
   let built = false;
   let controller = null;
@@ -13,7 +14,15 @@ window.routeDashboards = (() => {
 
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const libs = () => Promise.all([load("/uplot.js", LIB_ERROR), load("/charts.js", LIB_ERROR)]);
-  const heading = (panel) => panel.title ?? `${panel.query.metric}, ${AGG[panel.query.aggregation]}`;
+  const TEXT = {
+    timeseries: ["Loading chart…", "No data", "Can't load this chart"],
+    logs: ["Loading logs…", "No logs found", "Can't load these logs"],
+  };
+  function heading(panel) {
+    if (panel.title) return panel.title;
+    if (panel.kind === "logs") return panel.query.service ? `Logs from ${panel.query.service}` : "Logs";
+    return `${panel.query.metric}, ${AGG[panel.query.aggregation]}`;
+  }
 
   function build() {
     const notice = Object.assign(el("div", "notice"), { hidden: true });
@@ -93,17 +102,43 @@ window.routeDashboards = (() => {
     const title = Object.assign(el("h2", "", heading(panel)), { id: `panel-${i}-title`, tabIndex: -1 });
     const card = el("section", "panel");
     card.setAttribute("aria-labelledby", title.id);
-    const loading = el("p", "status", "Loading chart…");
+    const [loadingText, emptyText, errorText] = TEXT[panel.kind];
+    const loading = el("p", "status", loadingText);
     const notice = Object.assign(el("div", "notice"), { hidden: true });
-    notice.append(el("h3", "", "No data"), el("p"));
+    notice.append(el("h3", "", emptyText), el("p"));
     const error = Object.assign(el("div", "error-panel"), { hidden: true });
     const retry = Object.assign(el("button", "button", "Try again"), { type: "button" });
-    error.append(el("h3", "", "Can't load this chart"), el("p"), retry);
+    error.append(el("h3", "", errorText), el("p"), retry);
     const box = Object.assign(el("div", "panel-chart"), { hidden: true });
     card.append(title, loading, notice, error, box);
     const p = { panel, card, loading, notice, error, box, chart: null, state: "loading" };
+    if (panel.kind === "logs") logsCard(p, title);
     retry.addEventListener("click", () => rerun(p));
     return p;
+  }
+
+  function logsCard(p, title) {
+    p.card.classList.add("panel-logs");
+    p.link = Object.assign(el("a", "dashboard-back panel-link", "Open in Logs"), { href: "/?" + logsParams(p.panel.query) });
+    p.link.setAttribute("aria-describedby", title.id);
+    const head = el("div", "panel-head");
+    head.append(title, p.link);
+    p.list = el("ol", "logs");
+    p.list.setAttribute("aria-label", "Log lines, newest first");
+    p.note = Object.assign(el("p", "muted", "Older lines may match too. Open in Logs to see them."), { hidden: true });
+    p.card.prepend(head);
+    p.box.replaceWith(p.list, p.note);
+  }
+
+  function logsParams(q) {
+    const params = rangeParams($("range").value, $("from").value, $("to").value);
+    for (const [key, value] of [["service", q.service], ["severity", q.min_severity], ["text", q.text]]) {
+      if (value) params.set(key, value);
+    }
+    for (const [key, v] of Object.entries(q.attributes ?? {})) {
+      params.append("attr", `${key}=${typeof v === "string" && typed(v) !== v ? `"${v}"` : v}`);
+    }
+    return params;
   }
 
   function setState(p, state) {
@@ -112,12 +147,16 @@ window.routeDashboards = (() => {
     p.loading.hidden = state !== "loading";
     p.notice.hidden = state !== "empty";
     p.error.hidden = state !== "failed";
-    if (state === "empty" || state === "failed") p.chart?.clear();
+    if (state === "empty" || state === "failed") {
+      p.chart?.clear();
+      p.list?.replaceChildren();
+    }
+    if (state !== "ok" && p.note) p.note.hidden = true;
   }
 
-  async function sentence(response) {
-    if (response.status === 400) return `The server refused the query: ${await errorMessage(response)}. Fix this Panel in the config file.`;
-    return failure(response, "query");
+  async function sentence(response, noun = "query") {
+    if (response.status === 400) return `The server refused the ${noun}: ${await errorMessage(response)}. Fix this Panel in the config file.`;
+    return failure(response, noun);
   }
 
   function fail(p, text) {
@@ -175,7 +214,41 @@ window.routeDashboards = (() => {
       setState(p, "ok");
       return "ok";
     },
+    logs,
   };
+
+  async function logs(p, win, signal) {
+    const q = p.panel.query;
+    const request = { start_unix_nano: nanos(win.start), end_unix_nano: nanos(win.end), limit: LOG_LIMIT };
+    if (q.service) request.service = q.service;
+    if (q.min_severity) request.min_severity = q.min_severity;
+    if (q.text) request.text = q.text;
+    if (Object.keys(q.attributes ?? {}).length) request.attributes = q.attributes;
+    const response = await post("/api/logs/search", request, signal);
+    if (response.status === 401) {
+      controller.abort();
+      showSignin(flag() ? SESSION_ENDED : "");
+      return "aborted";
+    }
+    if (!response.ok) {
+      const text = await sentence(response, "search");
+      if (signal.aborted) return "aborted";
+      fail(p, text);
+      return "failed";
+    }
+    const data = await response.json();
+    if (signal.aborted) return "aborted";
+    if (!data.logs.length) {
+      p.notice.lastChild.textContent = `Nothing matches between ${between(nanos(win.start), nanos(win.end))}. Try a wider time range.`;
+      setState(p, "empty");
+      return "ok";
+    }
+    p.list.replaceChildren(...data.logs.map((log) => row(log)));
+    for (const h of p.list.querySelectorAll(".detail h2")) h.replaceWith(el("h3", "", h.textContent));
+    p.note.hidden = (data.next_cursor ?? null) === null;
+    setState(p, "ok");
+    return "ok";
+  }
 
   async function runPanel(p, signal) {
     const render = KINDS[p.panel.kind];
@@ -229,6 +302,7 @@ window.routeDashboards = (() => {
     for (const [key, value] of rangeParams($("range").value, $("from").value, $("to").value)) url.set(key, value);
     history.replaceState(null, "", "?" + url);
     updateNav();
+    for (const p of cards) if (p.link) p.link.href = "/?" + logsParams(p.panel.query);
     for (const p of cards) setState(p, "loading");
     setStatus(`Loading ${plural(cards.length, "panel")}…`);
     runAll(mine.signal);
