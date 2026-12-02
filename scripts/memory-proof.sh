@@ -7,6 +7,15 @@ COLLECTOR=otel/opentelemetry-collector-contrib:0.166.0
 TOOLS=alpine:3.24
 IMAGE=tinyobserve:memory-proof
 
+SOURCES=20
+LOG_RATE=5
+METRIC_RATE=8.3333
+TRACE_RATE=2.5
+SERIES_WINDOW=60s
+SAMPLE_INTERVAL=10
+DRAIN_TIMEOUT=600
+FLUSH_WAIT=70
+
 DURATION="${1:-3600}"
 cd "$(dirname "$0")/.."
 
@@ -185,6 +194,132 @@ CgroupDriver: {{.CgroupDriver}}'
   } > "$OUT/run.txt"
 }
 
+start_generator() {
+  local signal="$1" n="$2"
+  shift 2
+  docker run -d --name "$(printf '%s-%s-%02d' "$RUN" "$signal" "$n")" --network "$RUN" \
+    --label "$LABEL" "$TELEMETRYGEN" "$signal" --otlp-endpoint mp-collector:4317 --otlp-insecure \
+    --service "$(printf 'src-%02d' "$n")" --duration "${DURATION}s" --allow-export-failures \
+    "$@" >/dev/null
+}
+
+run_load() {
+  local n=1
+  START="$(date +%s)"
+  while [ "$n" -le "$SOURCES" ]; do
+    start_generator logs "$n" --rate "$LOG_RATE"
+    start_generator metrics "$n" --rate "$METRIC_RATE" --unique-timeseries \
+      --unique-timeseries-duration "$SERIES_WINDOW"
+    start_generator traces "$n" --rate "$TRACE_RATE"
+    n=$((n + 1))
+  done
+}
+
+generators_running() {
+  [ -n "$(docker ps -q --filter "name=$RUN-(logs|metrics|traces)-")" ]
+}
+
+warn_failed_generators() {
+  local failed="" name code
+  for name in $(docker ps -a --format '{{.Names}}' --filter "name=$RUN-(logs|metrics|traces)-"); do
+    code="$(docker inspect -f '{{.State.ExitCode}}' "$name")"
+    [ "$code" = 0 ] || failed="$failed $name($code)"
+  done
+  [ -z "$failed" ] || echo "warning: generators exited non-zero:$failed" >&2
+}
+
+save_logs() {
+  mkdir -p "$OUT"
+  docker logs "$TINY" > "$OUT/tinyobserve.log" 2>&1 || true
+  docker logs "$COLL" > "$OUT/collector.log" 2>&1 || true
+}
+
+abort_if_stopped() {
+  [ "$(docker inspect -f '{{.State.Running}}' "$TINY")" = true ] && return 0
+  echo "tinyobserve is not running: OOMKilled=$(docker inspect -f '{{.State.OOMKilled}}' "$TINY") ExitCode=$(docker inspect -f '{{.State.ExitCode}}' "$TINY")" >&2
+  save_logs
+  exit 1
+}
+
+stats_of() {
+  docker stats --no-stream --format '{{.MemUsage}},{{.CPUPerc}}' "$1"
+}
+
+sample() {
+  local stat cpu oom began=$SECONDS left
+  abort_if_stopped
+  stat="$(cgroup_read memory.stat | awk '$1 == "anon" {a = $2} $1 == "file" {f = $2} END {print a "," f}')"
+  cpu="$(cgroup_read cpu.stat | awk '$1 == "usage_usec" {u = $2} $1 == "nr_periods" {p = $2} $1 == "nr_throttled" {t = $2} $1 == "throttled_usec" {tu = $2} END {print u "," p "," t "," tu}')"
+  oom="$(cgroup_read memory.events | awk '$1 == "oom_kill" {print $2}')"
+  echo "$(date +%s),$(cgroup_read memory.current),$(cgroup_read memory.peak),$stat,$cpu,$oom,$(stats_of "$TINY"),$(stats_of "$COLL")" >> "$OUT/samples.csv"
+  left=$((SAMPLE_INTERVAL - (SECONDS - began)))
+  [ "$left" -le 0 ] || sleep "$left"
+}
+
+sample_for() {
+  local end=$((SECONDS + $1))
+  while [ "$SECONDS" -lt "$end" ]; do
+    sample
+  done
+}
+
+sample_load() {
+  echo "epoch,memory_current,memory_peak,anon,file,usage_usec,nr_periods,nr_throttled,throttled_usec,oom_kill,tinyobserve_mem,tinyobserve_cpu,collector_mem,collector_cpu" > "$OUT/samples.csv"
+  while generators_running; do
+    sample
+  done
+  LOAD_SECS=$(($(date +%s) - START))
+}
+
+collector_metrics() {
+  docker exec "$HELPER" curl -fsS http://mp-collector:8888/metrics
+}
+
+metric_sum() {
+  echo "$2" | awk -v re="^$1" '$0 ~ re {s += $NF} END {printf "%.0f", s}'
+}
+
+sent_totals() {
+  local m
+  m="$(collector_metrics)"
+  echo "$(metric_sum otelcol_exporter_sent_log_records "$m") $(metric_sum otelcol_exporter_sent_metric_points "$m") $(metric_sum otelcol_exporter_sent_spans "$m")"
+}
+
+queue_size() {
+  metric_sum otelcol_exporter_queue_size "$(collector_metrics)"
+}
+
+drain() {
+  local deadline=$((SECONDS + DRAIN_TIMEOUT)) prev="" cur
+  while :; do
+    cur="$(sent_totals)"
+    if [ "$cur" = "$prev" ] && [ "$(queue_size)" = 0 ]; then
+      break
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "warning: collector queue not drained after ${DRAIN_TIMEOUT}s" >&2
+      break
+    fi
+    prev="$cur"
+    sample_for "$SAMPLE_INTERVAL"
+  done
+  sample_for "$FLUSH_WAIT"
+  collector_metrics > "$OUT/collector-metrics.txt"
+  save_logs
+}
+
+report_rates() {
+  local logs metrics spans
+  read -r logs metrics spans <<< "$(sent_totals)"
+  awk -v l="$logs" -v m="$metrics" -v s="$spans" -v t="$DURATION" -v w="$LOAD_SECS" -v n="$SOURCES" \
+    -v lr="$LOG_RATE" -v mr="$METRIC_RATE" -v sr="$TRACE_RATE" 'BEGIN {
+      printf "generators ran %ds each, load wall time %ds (staggered start)\n", t, w
+      printf "logs/s    achieved %.1f target %.1f\n", l / t, n * lr
+      printf "points/s  achieved %.1f target %.1f\n", m / t, n * mr
+      printf "spans/s   achieved %.1f target %.1f\n", s / t, n * sr
+    }'
+}
+
 main() {
   TMP="$(mktemp -d)"
   build
@@ -201,7 +336,12 @@ main() {
   wait_ready
   docker pull -q "$TELEMETRYGEN" >/dev/null
   write_run_info
-  echo "run $RUN ready, results in $OUT (no load yet)"
+  run_load
+  sample_load
+  warn_failed_generators
+  drain
+  report_rates
+  echo "run $RUN done, results in $OUT"
 }
 
 main
