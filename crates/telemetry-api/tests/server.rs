@@ -12,7 +12,7 @@ use tinyobserve_telemetry::{
     MetricName, MetricNameKind, MetricQuery, MetricResult, MetricStore, Page, Point, Query,
     QueryError, Search, Span, Trace, TracePage, TraceQuery, TraceRoot, TraceStore, TraceSummary,
 };
-use tinyobserve_telemetry_api::{Alerts, Assets, Config, MAX_BODY_BYTES, run};
+use tinyobserve_telemetry_api::{Alerts, AlertsError, Assets, Config, MAX_BODY_BYTES, run};
 
 const AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const JSON: (&str, &str) = ("content-type", "application/json");
@@ -208,18 +208,22 @@ fn fake_asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     (path == "/").then_some((b"<p>hi</p>", "text/html; charset=utf-8"))
 }
 
-struct FakeAlerts(Result<Vec<u8>, String>);
+struct FakeAlerts(Result<Vec<u8>, &'static str>);
 
 impl Alerts for FakeAlerts {
-    fn list(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
-        std::future::ready(self.0.clone())
+    fn list(&self) -> impl Future<Output = Result<Vec<u8>, AlertsError>> + Send {
+        std::future::ready(
+            self.0
+                .clone()
+                .map_err(|message| AlertsError::Store(message.into())),
+        )
     }
 }
 
 struct PendingAlerts;
 
 impl Alerts for PendingAlerts {
-    fn list(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
+    fn list(&self) -> impl Future<Output = Result<Vec<u8>, AlertsError>> + Send {
         std::future::pending()
     }
 }
@@ -1236,7 +1240,7 @@ fn alerts_failure_is_500() {
         LONG_TIMEOUT_SECS,
         LONG_TIMEOUT_SECS,
         None,
-        FakeAlerts(Err("boom".into())),
+        FakeAlerts(Err("boom")),
     );
     let response = post_to(ALERTS, addr, &[AUTH, JSON], "");
     assert_eq!(response.status, 500);
