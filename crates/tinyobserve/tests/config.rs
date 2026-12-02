@@ -196,6 +196,20 @@ fn an_invalid_log_monitor_stops_startup() {
 }
 
 #[test]
+fn an_invalid_dashboard_stops_startup() {
+    let dir = tmp("config_bad_dashboard");
+    let dashboards = "[[dashboards]]\nname = \"a\"\ntitle = \"A\"\nrange = \"1h\"\n[[dashboards.panels]]\nkind = \"timeseries\"\n[dashboards.panels.query]\nmetric = \"m\"\naggregation = \"median\"\n";
+    let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), dashboards);
+    let out = run(&config);
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr.contains("dashboards[0].panels[0]"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
 fn no_data_on_a_log_monitor_stops_startup() {
     let dir = tmp("config_log_monitor_no_data");
     let alerting = "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\nno_data = false\ncondition = { comparison = \">\", threshold = 1 }\nquery = { signal = \"logs\", step_secs = 60 }\n";
