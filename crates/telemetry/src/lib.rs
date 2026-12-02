@@ -1568,7 +1568,7 @@ mod tests {
     }
 
     #[test]
-    fn an_all_set_aside_batch_is_counted_even_when_the_disk_is_full() {
+    fn direct_ingest_of_an_empty_input_counts_its_set_aside_records_with_the_gate_closed() {
         let metrics = Ingest::new(
             MetricFake::default(),
             DiskGate::default(),
