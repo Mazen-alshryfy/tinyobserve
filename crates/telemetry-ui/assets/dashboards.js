@@ -166,6 +166,14 @@ window.routeDashboards = (() => {
     return { data, unit: hits.length === 1 ? hits[0].unit : "" };
   }
 
+  const LEVELS = { ok: "OK", warn: "Warning", critical: "Critical" };
+
+  function levelOf(v, t) {
+    if (!t || v === null) return "";
+    const crossed = (limit) => limit !== null && (t.worse === "lower" ? v <= limit : v >= limit);
+    return crossed(t.critical) ? "critical" : crossed(t.warn) ? "warn" : "ok";
+  }
+
   const KINDS = {
     async timeseries(p, win, signal) {
       const { query: q, title } = p.panel;
@@ -197,10 +205,12 @@ window.routeDashboards = (() => {
       if (signal.aborted) return "aborted";
       const unit = makeChart.unitLabel(got.unit, q.aggregation);
       const tiles = got.data.groups.map((g) => {
-        const tile = el("li", "tile");
-        if (q.by.length) tile.append(el("span", "tile-label", makeChart.groupName(g.labels, q.metric)));
-        const text = el("p", "tile-value");
         const v = g.values[0];
+        const level = levelOf(v, p.panel.thresholds);
+        const tile = el("li", level ? `tile tile-${level}` : "tile");
+        if (q.by.length) tile.append(el("span", "tile-label", makeChart.groupName(g.labels, q.metric)));
+        if (level) tile.append(el("span", "tile-level", LEVELS[level]));
+        const text = el("p", "tile-value");
         if (v === null) {
           text.append(el("span", "", "No data"));
         } else {

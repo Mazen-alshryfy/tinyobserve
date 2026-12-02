@@ -132,6 +132,29 @@
   overflow-wrap: anywhere;
 }
 
+.tile-level {
+  color: var(--level);
+  font-family: var(--font-sans);
+  font-size: var(--text-small);
+  font-weight: var(--weight-bold);
+}
+
+.tile-ok {
+  --level: var(--color-ok);
+}
+
+.tile-warn {
+  --level: var(--color-sev-warn);
+}
+
+.tile-critical {
+  --level: var(--color-sev-error);
+}
+
+:is(.tile-ok, .tile-warn, .tile-critical) {
+  box-shadow: inset var(--space-1) 0 0 var(--level);
+}
+
 .tile-value {
   color: var(--color-text);
   font-size: var(--text-value);
