@@ -1,6 +1,6 @@
 # tinyobserve
 
-A low-footprint observability backend that receives logs, metrics and traces from an OpenTelemetry Collector, stores them, and lets people query them. Monitors and alerts exist. Dashboards are planned.
+A low-footprint observability backend that receives logs, metrics and traces from an OpenTelemetry Collector, stores them, and lets people query them. Monitors and alerts exist. Dashboards are defined in the config file and shown on a web page.
 
 ## Language
 
@@ -49,11 +49,11 @@ _Avoid_: channel, integration, notifier, sink
 ### Dashboards
 
 **Dashboard**:
-A titled, ordered list of Panels with a default time range and at most one Variable. Planned, not built yet.
+A named, titled, ordered list of Panels with a default time range, defined in the config file and applied at startup. It will get at most one Variable.
 _Avoid_: board, screen, view
 
 **Panel**:
-One Query shown with one visualization: `timeseries`, `value`, `logs` or `table`. A Panel never sends Notifications. Planned, not built yet.
+One Query shown with one visualization, set by its `kind`: `timeseries`, `value` or `logs`. Only `timeseries` is built. A Panel never sends Notifications. Its Query has no Step: the Step follows the time range.
 _Avoid_: widget, tile, chart
 
 **Variable**:

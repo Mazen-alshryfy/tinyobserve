@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
-use tinyobserve_telemetry::{Aggregation, AnyValue, MetricQuery};
+use tinyobserve_telemetry::{Aggregation, AnyValue, MetricQuery, Scalar};
 
 mod evaluate;
 mod evaluator;
@@ -79,15 +79,6 @@ pub struct MetricMonitorQuery {
     pub aggregation: Aggregation,
     /// Step width in seconds, at least 1.
     pub step_secs: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Scalar {
-    Bool(bool),
-    Int(i64),
-    Double(f64),
-    String(String),
 }
 
 // A sorted map keeps the attribute order stable.

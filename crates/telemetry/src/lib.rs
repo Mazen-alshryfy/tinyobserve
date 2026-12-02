@@ -3,6 +3,8 @@
 
 #![warn(missing_docs)]
 
+mod dashboard;
+pub use dashboard::*;
 mod metrics;
 pub use metrics::*;
 mod query;
@@ -18,6 +20,7 @@ pub use tokens::*;
 mod traces;
 pub use traces::*;
 
+use serde::{Deserialize, Serialize};
 use std::num::TryFromIntError;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -77,6 +80,20 @@ pub enum AnyValue {
     KeyValueList(Vec<KeyValue>),
     /// Raw bytes.
     Bytes(Vec<u8>),
+}
+
+/// A config attribute value: a boolean, number or string.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Scalar {
+    /// Boolean.
+    Bool(bool),
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// 64-bit float.
+    Double(f64),
+    /// UTF-8 text.
+    String(String),
 }
 
 /// `None` is an absent value, `Some(AnyValue::Empty)` a present but empty one.

@@ -903,9 +903,11 @@ name = "tinyobserve-telemetry"
 version = "0.5.0"
 dependencies = [
  "serde",
+ "serde_json",
  "sha2",
  "subtle",
  "thiserror",
+ "toml",
 ]
 
 [[package]]

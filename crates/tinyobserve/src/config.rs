@@ -14,6 +14,8 @@ pub struct Config {
     pub telemetry: tinyobserve_telemetry::Config,
     #[serde(default)]
     pub alerting: tinyobserve_alerting::Config,
+    #[serde(default, deserialize_with = "tinyobserve_telemetry::dashboards")]
+    pub dashboards: Vec<tinyobserve_telemetry::Dashboard>,
 }
 
 impl Config {
@@ -35,6 +37,7 @@ impl Config {
         config.ingest.validate()?;
         config.telemetry.validate()?;
         config.alerting.validate(env)?;
+        tinyobserve_telemetry::validate_dashboards(&config.dashboards)?;
         refuse_example_tokens("ingest", &config.ingest.tokens)?;
         if let Some(api) = &config.api {
             api.validate()?;
@@ -80,7 +83,7 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
         .next()
         .map(|first| first.trim_end_matches([':', ',']))
         .filter(|first| {
-            first.starts_with("alerting.")
+            (first.starts_with("alerting.") || first.starts_with("dashboards["))
                 && first
                     .chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
@@ -94,7 +97,11 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
     });
     // Only fixed phrases are emitted, except a vetted field name.
     let reason = if let Some(after) = rest.strip_prefix("missing field") {
+        // A nested error carries extra context lines after the field name.
         match after
+            .lines()
+            .next()
+            .unwrap_or_default()
             .trim()
             .strip_prefix('`')
             .and_then(|name| name.strip_suffix('`'))
@@ -181,6 +188,35 @@ mod tests {
 
     fn parse_err(text: &str) -> String {
         Config::parse(text).unwrap_err().to_string()
+    }
+
+    const DASHBOARD: &str = "[ingest]\ntokens = [\"t\"]\n[storage]\ndata_dir = \"/d\"\n[[dashboards]]\nname = \"a\"\ntitle = \"A\"\nrange = \"1h\"\n[[dashboards.panels]]\nkind = \"timeseries\"\n[dashboards.panels.query]\nmetric = \"m\"\naggregation = \"sum\"\n";
+
+    #[test]
+    fn no_dashboards_is_an_empty_list() {
+        assert!(config("[\"t\"]").dashboards.is_empty());
+    }
+
+    #[test]
+    fn a_dashboard_error_names_the_panel() {
+        for text in [
+            DASHBOARD.replace(
+                "[dashboards.panels.query]",
+                "[dashboards.panels.query]\nbogus = 1",
+            ),
+            DASHBOARD.replace("sum", "median"),
+            DASHBOARD.replace("metric = \"m\"\n", ""),
+        ] {
+            let err = parse_err(&text);
+            assert!(err.contains("dashboards[0].panels[0]"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_duplicate_dashboard_name_names_the_setting() {
+        let text =
+            format!("{DASHBOARD}[[dashboards]]\nname = \"a\"\ntitle = \"B\"\nrange = \"1h\"\n");
+        assert!(parse_err(&text).contains("dashboards[1].name"));
     }
 
     #[test]
@@ -611,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn example_with_alerting_uncommented_parses() {
+    fn example_uncommented_parses() {
         let text: String = EXAMPLE
             .replace("replace-with-", "own-")
             .lines()
@@ -625,5 +661,6 @@ mod tests {
         let config = Config::parse_with_env(&text, env).unwrap();
         assert_eq!(config.alerting.monitors.len(), 1);
         assert_eq!(config.alerting.connectors.len(), 1);
+        assert_eq!(config.dashboards.len(), 1);
     }
 }

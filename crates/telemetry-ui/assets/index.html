@@ -31,7 +31,7 @@
 <a class="skip-link" href="#status">Skip to results</a>
 <header class="bar"><div class="bar-inner">
 <span class="brand">tinyobserve</span>
-<nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a><a href="/traces" data-page="traces">Traces</a></nav>
+<nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a><a href="/traces" data-page="traces">Traces</a><a href="/dashboards" data-page="dashboards">Dashboards</a></nav>
 <button type="button" class="button" id="signout-button">Sign out</button>
 </div></header>
 <main class="page">
@@ -124,7 +124,7 @@
 <a class="skip-link" href="#metrics-status">Skip to results</a>
 <header class="bar"><div class="bar-inner">
 <span class="brand">tinyobserve</span>
-<nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a><a href="/traces" data-page="traces">Traces</a></nav>
+<nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a><a href="/traces" data-page="traces">Traces</a><a href="/dashboards" data-page="dashboards">Dashboards</a></nav>
 <button type="button" class="button" id="metrics-signout-button">Sign out</button>
 </div></header>
 <main class="page">
@@ -177,20 +177,7 @@
 <p id="metrics-error-text"></p>
 <button type="button" class="button" id="metrics-retry">Try again</button>
 </div>
-<div id="chart-region" hidden>
-<p class="hint" id="unit" hidden></p>
-<div id="chart" role="img"></div>
-<p class="readout" id="readout"></p>
-<ul class="legend" id="legend"></ul>
-<details class="more-filters" id="more-lines">
-<summary id="more-lines-summary"></summary>
-<ul class="legend" id="more-legend"></ul>
-</details>
-<details class="more-filters" id="data-table">
-<summary>Show data as a table</summary>
-<div class="table-box" id="table-box" role="region" aria-label="Data table" tabindex="0"></div>
-</details>
-</div>
+<div id="chart-region" hidden></div>
 </main>
 </div>
 
@@ -198,12 +185,25 @@
 <a class="skip-link" href="#traces-status">Skip to results</a>
 <header class="bar"><div class="bar-inner">
 <span class="brand">tinyobserve</span>
-<nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a><a href="/traces" data-page="traces">Traces</a></nav>
+<nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a><a href="/traces" data-page="traces">Traces</a><a href="/dashboards" data-page="dashboards">Dashboards</a></nav>
 <button type="button" class="button" id="traces-signout-button">Sign out</button>
 </div></header>
 <main class="page" id="traces-main">
 <h1 id="traces-title" class="visually-hidden" tabindex="-1">Traces</h1>
 <p class="status" id="traces-status" role="status" tabindex="-1"></p>
+</main>
+</div>
+
+<div id="dashboards-view" hidden>
+<a class="skip-link" href="#dashboards-status">Skip to results</a>
+<header class="bar"><div class="bar-inner">
+<span class="brand">tinyobserve</span>
+<nav class="pages" aria-label="Pages"><a href="/" data-page="logs">Logs</a><a href="/metrics" data-page="metrics">Metrics</a><a href="/traces" data-page="traces">Traces</a><a href="/dashboards" data-page="dashboards">Dashboards</a></nav>
+<button type="button" class="button" id="dashboards-signout-button">Sign out</button>
+</div></header>
+<main class="page" id="dashboards-main">
+<h1 id="dashboards-title" class="visually-hidden" tabindex="-1">Dashboards</h1>
+<p class="status" id="dashboards-status" role="status" tabindex="-1"></p>
 </main>
 </div>
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::ops::Range;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::query::has;
 use crate::{AnyValue, Histogram, KeyValue, Number, PointValue, QueryError, Temporality};
@@ -11,7 +11,7 @@ use crate::{AnyValue, Histogram, KeyValue, Number, PointValue, QueryError, Tempo
 pub const MAX_STEPS: u64 = 1000;
 
 /// How the points of one step are combined into a single value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Aggregation {
     /// Sum of the points in the step.

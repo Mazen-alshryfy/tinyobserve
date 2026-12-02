@@ -214,16 +214,21 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("cannot listen on ingest.listen {ingest_addr}: {err}"))
     };
     let watched = store.clone();
+    let dashboards = config.dashboards;
     let servers = async move {
         match config.api {
             Some(api) => {
                 let api_addr = api.listen;
                 let search = async move {
-                    tinyobserve_telemetry_api::serve(api, Search::new(store), assets(), alert_list)
-                        .await
-                        .map_err(|err| {
-                            anyhow::anyhow!("cannot listen on api.listen {api_addr}: {err}")
-                        })
+                    tinyobserve_telemetry_api::serve(
+                        api,
+                        Search::new(store),
+                        assets(),
+                        alert_list,
+                        dashboards,
+                    )
+                    .await
+                    .map_err(|err| anyhow::anyhow!("cannot listen on api.listen {api_addr}: {err}"))
                 };
                 tokio::try_join!(ingest, search).map(|_| ())
             }

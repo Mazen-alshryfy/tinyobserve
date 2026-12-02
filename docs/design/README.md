@@ -1,10 +1,10 @@
 # tinyobserve design system
 
-The web UI is static HTML, CSS and plain JavaScript embedded in the binary. There is no framework, no build step and no request to any other host. This file is the whole design system: every screen uses these tokens, components and rules. Feature specs live next to it: `logs-page.md`, `metrics-page.md` and `traces-page.md`.
+The web UI is static HTML, CSS and plain JavaScript embedded in the binary. There is no framework, no build step and no request to any other host. This file is the whole design system: every screen uses these tokens, components and rules. Feature specs live next to it: `logs-page.md`, `metrics-page.md`, `traces-page.md` and `dashboards-page.md`.
 
 ## Constraints
 
-- One HTML page with an always-loaded stylesheet and script (`index.html`, `app.css`, `app.js`), plus per-page assets that load only where they are used: the vendored chart library `uplot.js` (uPlot, MIT, about 51 KB) on `/metrics`, and `traces.js` with `traces.css` on `/traces`. The always-loaded files, with `favicon.svg`, stay under 60 KB before compression (61,440 B in the test; 60,335 B today). `traces.js` and `traces.css` have their own cap of 40 KiB (35,633 B today). They are separate so that logs and metrics do not download the trace view, as with uPlot. The hard ceiling from story #7 is a few hundred KB.
+- One HTML page with an always-loaded stylesheet and script (`index.html`, `app.css`, `app.js`), plus per-page assets that load only where they are used: the vendored chart library `uplot.js` (uPlot, MIT, about 51 KB) and `charts.js` (the chart region: legend, readout, data table, one instance per chart box) on `/metrics`, `traces.js` with `traces.css` on `/traces`, and `dashboards.js` with `dashboards.css` on `/dashboards`. The always-loaded files, with `favicon.svg`, stay under 60 KB before compression (61,440 B in the test; 54,653 B today). `charts.js` has its own cap of 12 KiB (8,764 B today). `traces.js` and `traces.css` have their own cap of 40 KiB (35,633 B today). `dashboards.js` and `dashboards.css` have their own cap of 24 KiB together (14,220 B today). They are separate so that logs and metrics do not download the trace view, as with uPlot. The hard ceiling from story #7 is a few hundred KB.
 - No web fonts, icon fonts, images or CDN. Use the system font stacks below and text labels instead of icons.
 - No animation and no transition. Nothing needs `prefers-reduced-motion` handling as a result.
 - The page works from 320 CSS px wide up to wide desktop screens, and at 200% zoom.
@@ -113,7 +113,7 @@ All components are plain HTML elements with classes. There is no component libra
 | Status line | `<p class="status" role="status">` | Polite live region for loading and result counts. |
 | Severity badge | `<span class="sev sev-error">ERROR</span>` | See the severity rules below. |
 | Visually hidden | `.visually-hidden` | Text for screen readers only. |
-| Page nav | `<nav aria-label="Pages">` in the header with one `<a>` per page (Logs, Metrics, Traces) | The current page has `aria-current="page"`, `--weight-bold` and a 2 px `--color-accent` bottom border. Wraps to its own header row in the narrow layout. |
+| Page nav | `<nav aria-label="Pages">` in the header with one `<a>` per page (Logs, Metrics, Traces, Dashboards) | The current page has `aria-current="page"`, `--weight-bold` and a 2 px `--color-accent` bottom border. Wraps to its own header row in the narrow layout. |
 
 States every interactive element must have:
 
