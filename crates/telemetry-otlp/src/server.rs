@@ -88,11 +88,13 @@ pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static>(
                 let state = Arc::clone(&state);
                 async move { Ok::<_, Infallible>(handle(&state, request).await) }
             });
+            // An idle connection hitting the header read timeout is routine, not a failure.
             if let Err(err) = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(read_timeout)
                 .serve_connection(TokioIo::new(stream), service)
                 .await
+                && !err.is_timeout()
             {
                 eprintln!("connection failed: {err}");
             }
