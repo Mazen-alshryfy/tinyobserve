@@ -1,6 +1,6 @@
 # Install tinyobserve on a Linux VM
 
-This guide installs a release as a hardened systemd service, connects an OpenTelemetry Collector that sends logs, metrics and traces to it, and checks that logs arrive. tinyobserve speaks plain HTTP. Keep both listeners on loopback and reach the UI through an SSH tunnel.
+This guide installs a release as a hardened systemd service, connects an OpenTelemetry Collector that sends logs, metrics and traces to it, and checks that logs arrive. tinyobserve speaks plain HTTP. Keep both listeners on loopback and reach the UI through an SSH tunnel. To run it as a container instead, follow section 10.
 
 ## Prerequisites
 
@@ -701,3 +701,72 @@ sudo apt remove tinyobserve
 This stops and disables the service. It keeps the config and the data. To delete `/etc/tinyobserve` and the data as well, run `sudo apt purge tinyobserve`.
 
 For a manual install, run `sudo systemctl disable --now tinyobserve`, then delete `/usr/bin/tinyobserve`, `/etc/systemd/system/tinyobserve.service`, `/etc/tinyobserve` and `/var/lib/private/tinyobserve`.
+
+## 10. Run as a container
+
+Use this path to run tinyobserve with Docker Compose instead of systemd. You need Docker with Compose v2 on a 64-bit host (amd64 or arm64, so 64-bit Raspberry Pi OS). There is no 32-bit build, and sections 1 and 2 do not apply.
+
+The image is `ghcr.io/jdrouet/tinyobserve`, with the tags `X.Y.Z` (the release version without the `v`) and `latest`. It is built for `linux/amd64` and `linux/arm64` from the same static binaries as the release. It is a scratch image of under 10 MB with no shell. It runs as uid 10001.
+
+### Start it
+
+Set `VERSION` as in the prerequisites. Download the Compose file and the container config, and replace the placeholder tokens as in section 2:
+
+```sh
+RAW="https://raw.githubusercontent.com/jdrouet/tinyobserve/$VERSION"
+mkdir -m0700 tinyobserve && cd tinyobserve
+curl -fsSL "$RAW/deploy/compose.example.yaml" -o compose.yaml
+curl -fsSL "$RAW/deploy/config.container.toml" -o config.toml
+INGEST_TOKEN="$(openssl rand -hex 32)"
+API_TOKEN="$(openssl rand -hex 32)"
+sed -i \
+  -e "s/replace-with-ingest-token/$INGEST_TOKEN/" \
+  -e "s/replace-with-api-token/$API_TOKEN/" \
+  config.toml
+chmod 0644 config.toml
+echo "TINYOBSERVE_IMAGE=ghcr.io/jdrouet/tinyobserve:${VERSION#v}" > .env
+docker compose up -d
+```
+
+The `.env` file pins the image to the release whose files you downloaded.
+
+tinyobserve refuses to start while a token still has its example value or when the two tokens are equal. The container user (uid 10001) must read `config.toml`, so the file is mode 0644 and the 0700 directory keeps other host users out. To keep mode 0600 instead, run `sudo chown 10001:10001 config.toml`.
+
+Run `docker compose logs`. It shows `listening on 0.0.0.0:4318` and `api listening on 0.0.0.0:8080`. Then run the checks of section 3 with the same variables. Without a token, the status is 401. With the ingest token and `rec.bin`, it is 200.
+
+The Compose file publishes both ports on `127.0.0.1` only, because tinyobserve has no TLS. Inside the container it listens on `0.0.0.0`. A collector in the same Compose project reaches it at `http://tinyobserve:4318`. Sections 4 to 7 apply unchanged, including the SSH tunnel for the UI.
+
+### Data, stop and restart
+
+Data lives in the named volume `data`, mounted at `/var/lib/tinyobserve`. It survives `docker compose down` and image upgrades. `docker compose down -v` deletes it. For a bind mount, run `sudo chown 10001:10001` on the host directory first.
+
+SIGTERM and SIGINT make tinyobserve exit 0 within about a second, so the default 10 second grace period is enough. Every batch that got a 200 is already committed, as described in section 3. A batch in flight at the stop gets no 200, and the collector retries it.
+
+`restart: unless-stopped` brings the container back after an exit with status 1, which happens when the storage writer or reader stops, like `Restart=on-failure` in the systemd unit. There is no healthcheck, because the image has no shell or `curl` and tinyobserve has no health command. Use the restart policy and the checks above.
+
+After you edit `config.toml`, run `docker compose restart`. The single-file mount does not follow an editor that replaces the file. A change to `[alerting]` also applies with `docker compose kill -s HUP tinyobserve`.
+
+### Upgrade
+
+Set `VERSION` to the new release. Download `compose.yaml` again as above. Download `config.container.toml` to a new name, not over `config.toml`, because that file holds your tokens. Compare the two and copy over any change. Then update the image and restart:
+
+```sh
+echo "TINYOBSERVE_IMAGE=ghcr.io/jdrouet/tinyobserve:${VERSION#v}" > .env
+docker compose pull && docker compose up -d
+```
+
+### Build the image locally
+
+From a repository checkout:
+
+```sh
+docker build -t tinyobserve .
+```
+
+This compiles in a Rust Alpine stage and builds for the host architecture. For another architecture, run it under emulation with `docker buildx build --platform linux/amd64 --load -t tinyobserve .`. Run the Compose file with the local image:
+
+```sh
+TINYOBSERVE_IMAGE=tinyobserve docker compose up -d --pull never
+```
+
+To limit memory, add `mem_limit: 256m` to the service in Compose, or pass `--memory 256m` to `docker run`.

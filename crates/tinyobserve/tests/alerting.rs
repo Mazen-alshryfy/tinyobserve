@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,6 +18,11 @@ use tinyobserve_telemetry_otlp::{
     ResourceMetrics, ScopeMetrics, metric, number_data_point,
 };
 
+mod common;
+
+use common::eventually;
+
+const NTFY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SEC: u64 = 1_000_000_000;
 
 struct Server {
@@ -45,60 +50,26 @@ impl Server {
         )
         .unwrap();
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
+        command
             .arg("--config")
             .arg(&config)
             .env("NTFY_TOKEN", "secret")
-            .envs(env.iter().copied())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let (sender, lines) = mpsc::channel();
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        thread::spawn(move || {
-            for line in stderr.lines().map_while(Result::ok) {
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut server = Self {
+            .envs(env.iter().copied());
+        let (mut child, lines) = common::spawn(command);
+        let (ingest, api) = common::listening(&mut child, &lines, true);
+        Self {
             child,
             dir: dir.to_path_buf(),
-            ingest: "127.0.0.1:0".parse().unwrap(),
-            api: "127.0.0.1:0".parse().unwrap(),
+            ingest,
+            api: api.unwrap(),
             lines,
-        };
-        let (mut ingest, mut api) = (None, None);
-        (server.ingest, server.api) = server
-            .wait_for(Duration::from_secs(15), |line| {
-                if let Some(addr) = line.strip_prefix("api listening on ") {
-                    api = Some(addr.parse().unwrap());
-                } else if let Some(addr) = line.strip_prefix("listening on ") {
-                    ingest = Some(addr.parse().unwrap());
-                }
-                ingest.zip(api)
-            })
-            .expect("server did not start");
-        server
+        }
     }
 
     /// Returns the first line `pick` accepts, or `None` once `timeout` passes.
-    fn wait_for<T>(&self, timeout: Duration, mut pick: impl FnMut(&str) -> Option<T>) -> Option<T> {
-        let end = Instant::now() + timeout;
-        loop {
-            let left = end.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) => {
-                    if let Some(found) = pick(&line) {
-                        return Some(found);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => return None,
-                Err(RecvTimeoutError::Disconnected) => panic!("server exited"),
-            }
-        }
+    fn wait_for<T>(&self, timeout: Duration, pick: impl FnMut(&str) -> Option<T>) -> Option<T> {
+        common::wait_for(&self.lines, timeout, pick)
     }
 
     /// Rewrites the config, sends SIGHUP and returns the "config reloaded" log line.
@@ -112,7 +83,7 @@ impl Server {
         let status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
         assert!(status.success());
         let line = self
-            .wait_for(Duration::from_secs(10), |line| {
+            .wait_for(common::TIMEOUT, |line| {
                 line.starts_with("config reload").then(|| line.to_string())
             })
             .expect("no config reload line");
@@ -170,9 +141,7 @@ fn exchange(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8])
     }
     head.push_str("\r\n");
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
     let _ = stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(body));
@@ -247,7 +216,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, false);
     let start = now_nanos() - 3 * SEC;
-    let points: Vec<(u64, &str, i64)> = (0..330u64)
+    let points: Vec<(u64, &str, i64)> = (0..630u64)
         .flat_map(|n| {
             let time = start + n * SEC / 10;
             [(time, "a", 90), (time, "b", 10)]
@@ -262,7 +231,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     }
 
     let mut b_fired = false;
-    let a_fired = server.wait_for(Duration::from_secs(15), |line| {
+    let a_fired = server.wait_for(common::TIMEOUT, |line| {
         b_fired |= fired("b")(line).is_some();
         fired("a")(line)
     });
@@ -271,14 +240,10 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     drop(server);
 
     let server = Server::start(&dir, ntfy.addr, false);
-    let start = now_nanos() - SEC;
-    let hot_b = (0..60u64)
-        .map(|n| temperature(start + n * SEC / 10, "b", 90))
-        .collect();
-    server.ingest_metrics(vec![gauge(hot_b)]);
+    feed(&server, "b", 90, now_nanos() - SEC, 60);
     // b firing proves the evaluator ran after the restart, so a stayed quiet on purpose.
     let mut a_again = false;
-    let b_fired = server.wait_for(Duration::from_secs(15), |line| {
+    let b_fired = server.wait_for(common::TIMEOUT, |line| {
         a_again |= fired("a")(line).is_some();
         fired("b")(line)
     });
@@ -315,9 +280,7 @@ impl FakeNtfy {
         let (status, posts) = (Arc::clone(&fake.status), Arc::clone(&fake.posts));
         thread::spawn(move || {
             for mut stream in listener.incoming().map_while(Result::ok) {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
+                stream.set_read_timeout(Some(NTFY_READ_TIMEOUT)).unwrap();
                 let mut seen = Vec::new();
                 let mut buf = [0u8; 1024];
                 loop {
@@ -338,9 +301,9 @@ impl FakeNtfy {
                 let code = status.load(Ordering::SeqCst);
                 let reply =
                     format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-                let _ = stream.write_all(reply.as_bytes());
                 let text = String::from_utf8_lossy(&seen).to_lowercase();
                 posts.lock().unwrap().push((text, code));
+                let _ = stream.write_all(reply.as_bytes());
             }
         });
         fake
@@ -357,13 +320,35 @@ impl FakeNtfy {
     }
 }
 
-fn hot(server: &Server, host: &str) {
-    let start = now_nanos() - 3 * SEC;
-    // Points reach into the future so a late flush still leaves data in the evaluated Step.
-    let points = (0..100u64)
-        .map(|n| temperature(start + n * SEC / 10, host, 90))
+/// Ingests one point every 0.1 s over `[from, from + secs)`.
+fn feed(server: &Server, host: &str, value: i64, from: u64, secs: u64) {
+    let points: Vec<_> = (0..secs * 10)
+        .map(|n| temperature(from + n * SEC / 10, host, value))
         .collect();
-    server.ingest_metrics(vec![gauge(points)]);
+    for batch in points.chunks(200) {
+        server.ingest_metrics(vec![gauge(batch.to_vec())]);
+    }
+}
+
+/// Feeds again every 2 s until `pick` accepts a log line.
+fn until_seen<T>(server: &Server, feed: impl Fn(), mut pick: impl FnMut(&str) -> Option<T>) -> T {
+    let end = Instant::now() + common::TIMEOUT;
+    while Instant::now() < end {
+        feed();
+        if let Some(found) = server.wait_for(Duration::from_secs(2), &mut pick) {
+            return found;
+        }
+    }
+    panic!("the expected log line never showed up");
+}
+
+fn group_created(line: &str) -> Option<()> {
+    (line.starts_with("alert hot ") && line.ends_with("ok -> ok")).then_some(())
+}
+
+// Points reach into the future so a late flush still leaves data in the evaluated Step.
+fn hot(server: &Server, host: &str) {
+    feed(server, host, 90, now_nanos() - 3 * SEC, 60);
 }
 
 fn cold(server: &Server, host: &str) {
@@ -389,7 +374,7 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
 
     let server = Server::start(&dir, ntfy.addr, false);
     hot(&server, "a");
-    let retrying = server.wait_for(Duration::from_secs(15), |line| {
+    let retrying = server.wait_for(common::TIMEOUT, |line| {
         (line.starts_with("notification 1 to phone failed, retrying")).then_some(())
     });
     assert!(retrying.is_some(), "the failed send was never logged");
@@ -411,10 +396,7 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     let server = Server::start(&dir, ntfy.addr, false);
     assert!(
         server
-            .wait_for(
-                Duration::from_secs(15),
-                delivered_title("hot firing: host=a")
-            )
+            .wait_for(common::TIMEOUT, delivered_title("hot firing: host=a"))
             .is_some(),
         "the notification was never delivered"
     );
@@ -429,10 +411,7 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     hot(&server, "b");
     assert!(
         server
-            .wait_for(
-                Duration::from_secs(15),
-                delivered_title("hot firing: host=b")
-            )
+            .wait_for(common::TIMEOUT, delivered_title("hot firing: host=b"))
             .is_some(),
         "host b was never notified"
     );
@@ -445,12 +424,8 @@ fn start_firing(name: &str) -> Server {
     fs::create_dir_all(&dir).unwrap();
     let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
     // The evaluator reads only the last complete second, so the points reach into the future.
-    let start = now_nanos();
-    let hot = (0..200u64)
-        .map(|n| temperature(start + n * SEC / 10, "a", 90))
-        .collect();
-    server.ingest_metrics(vec![gauge(hot)]);
-    let fired = server.wait_for(Duration::from_secs(15), fired("a"));
+    feed(&server, "a", 90, now_nanos(), 60);
+    let fired = server.wait_for(common::TIMEOUT, fired("a"));
     assert!(fired.is_some(), "host a never fired");
     server
 }
@@ -486,21 +461,15 @@ fn a_silent_host_goes_no_data_and_recovers() {
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, true);
 
-    cold(&server, "a");
-    let no_data = server.wait_for(
-        Duration::from_secs(15),
-        delivered_title("hot no data: host=a"),
-    );
+    until_seen(&server, || cold(&server, "a"), group_created);
+    let no_data = server.wait_for(common::TIMEOUT, delivered_title("hot no data: host=a"));
     assert!(no_data.is_some(), "the silent host never went no data");
     let (status, body) = server.alerts(&[("authorization", "Bearer reader")]);
     assert_eq!(status, 200);
     assert_eq!(body["monitors"][0]["alerts"][0]["state"], "no_data");
 
-    cold(&server, "a");
-    let recovered = server.wait_for(
-        Duration::from_secs(15),
-        delivered_title("hot recovered: host=a"),
-    );
+    feed(&server, "a", 10, now_nanos(), 60);
+    let recovered = server.wait_for(common::TIMEOUT, delivered_title("hot recovered: host=a"));
     assert!(recovered.is_some(), "the host never recovered");
     let paged = ntfy.accepted("hot no data: host=a");
     assert_eq!(paged.len(), 1);
@@ -518,17 +487,12 @@ fn with_no_data_off_a_silent_host_sends_nothing() {
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, false);
 
-    cold(&server, "a");
-    let created = server.wait_for(Duration::from_secs(15), |line| {
-        (line.starts_with("alert hot ") && line.ends_with("ok -> ok")).then_some(())
-    });
-    assert!(created.is_some(), "host a never appeared");
-    // Long enough for a silent Step to be judged if no_data were on.
-    thread::sleep(Duration::from_secs(4));
+    until_seen(&server, || cold(&server, "a"), group_created);
 
-    hot(&server, "b");
+    // b starts after a's last point, so b firing proves a silent Step was judged.
+    feed(&server, "b", 90, now_nanos() + 4 * SEC, 60);
     let mut saw_no_data = false;
-    let b_fired = server.wait_for(Duration::from_secs(15), |line| {
+    let b_fired = server.wait_for(common::TIMEOUT, |line| {
         saw_no_data |= line.ends_with("-> no_data");
         delivered_title("hot firing: host=b")(line)
     });
@@ -553,7 +517,7 @@ fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
     });
     assert_eq!(line, "config reloaded (monitors: 2, connectors: 1)");
 
-    let judged = server.wait_for(Duration::from_secs(20), |line| {
+    let judged = server.wait_for(common::TIMEOUT, |line| {
         line.starts_with("alert quiet ").then(|| line.to_string())
     });
     assert_eq!(
@@ -565,17 +529,6 @@ fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
         sent.elapsed() >= Duration::from_secs(5),
         "judged before a full Step"
     );
-}
-
-fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
-    let end = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(found) = attempt() {
-            return found;
-        }
-        assert!(Instant::now() < end, "condition never became true");
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn count(db: &Path, sql: &str) -> i64 {
@@ -614,7 +567,7 @@ fn a_notification_failing_for_24_hours_is_marked_failed() {
     let ntfy = FakeNtfy::start(500);
     let server = Server::start(&dir, ntfy.addr, false);
     hot(&server, "a");
-    let retrying = server.wait_for(Duration::from_secs(15), |line| {
+    let retrying = server.wait_for(common::TIMEOUT, |line| {
         line.starts_with("notification 1 to phone failed, retrying")
             .then_some(())
     });
