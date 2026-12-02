@@ -1,10 +1,10 @@
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use tinyobserve_telemetry::{Cursor, Span, Trace, TracePage, TraceQuery, TraceSummary};
 
 use crate::session::unhex;
-use crate::{BadRequest, hex, key_values_json, nanos, parse_cursor};
+use crate::{BadRequest, attribute, hex, key_values_json, nanos, parse_cursor};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +14,8 @@ struct TracesRequest {
     service: Option<String>,
     operation: Option<String>,
     min_duration_nanos: Option<Value>,
+    #[serde(default)]
+    attributes: Map<String, Value>,
     #[serde(default)]
     errors_only: bool,
     limit: Option<usize>,
@@ -31,6 +33,11 @@ pub(crate) fn parse_traces_request(
     body: &[u8],
 ) -> Result<(TraceQuery, Option<usize>, Option<Cursor>), BadRequest> {
     let request: TracesRequest = serde_json::from_slice(body)?;
+    let attributes = request
+        .attributes
+        .into_iter()
+        .map(|(key, value)| attribute(&key, value).map(|value| (key, value)))
+        .collect::<Result<Vec<_>, _>>()?;
     let after = request
         .cursor
         .map(|text| parse_cursor(&text).ok_or(BadRequest::Cursor))
@@ -44,7 +51,7 @@ pub(crate) fn parse_traces_request(
             .min_duration_nanos
             .map(|value| nanos(&value, "min_duration_nanos"))
             .transpose()?,
-        attributes: Vec::new(),
+        attributes,
         errors_only: request.errors_only,
     };
     Ok((query, request.limit, after))
@@ -166,6 +173,7 @@ mod tests {
         assert_eq!((query.start_unix_nano, query.end_unix_nano), (1, 2));
         assert!(query.service.is_none() && query.operation.is_none());
         assert!(query.min_duration_nanos.is_none() && !query.errors_only);
+        assert!(query.attributes.is_empty());
         assert!(limit.is_none() && after.is_none());
     }
 
@@ -173,13 +181,22 @@ mod tests {
     fn full_body() {
         let (query, limit, after) = parse(
             r#"{"start_unix_nano":1,"end_unix_nano":2,"service":"api","operation":"GET /",
-                "min_duration_nanos":"500","errors_only":true,"limit":5,"cursor":"10.3"}"#,
+                "min_duration_nanos":"500","errors_only":true,"limit":5,"cursor":"10.3",
+                "attributes":{"http.route":"/cart","n":7,"ok":true}}"#,
         )
         .unwrap();
         assert_eq!(query.service.as_deref(), Some("api"));
         assert_eq!(query.operation.as_deref(), Some("GET /"));
         assert_eq!(query.min_duration_nanos, Some(500));
         assert!(query.errors_only);
+        assert_eq!(
+            query.attributes,
+            [
+                ("http.route".to_owned(), AnyValue::String("/cart".into())),
+                ("n".to_owned(), AnyValue::Int(7)),
+                ("ok".to_owned(), AnyValue::Bool(true)),
+            ]
+        );
         assert_eq!(limit, Some(5));
         assert_eq!(
             after,
@@ -202,6 +219,9 @@ mod tests {
             r#""min_duration_nanos":1.5"#,
             r#""errors_only":"yes""#,
             r#""limit":-1"#,
+            r#""attributes":{"a":null}"#,
+            r#""attributes":{"a":[1]}"#,
+            r#""attributes":{"a":{}}"#,
         ] {
             assert!(parse(&format!("{{{rest},{extra}}}")).is_err(), "{extra}");
         }
