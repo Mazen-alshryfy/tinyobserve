@@ -20,6 +20,39 @@ pub struct Query {
     pub text: Option<String>,
 }
 
+/// Named severity level of a log record, as accepted in search filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    /// OTLP severity numbers 1 to 4.
+    Trace,
+    /// OTLP severity numbers 5 to 8.
+    Debug,
+    /// OTLP severity numbers 9 to 12.
+    Info,
+    /// OTLP severity numbers 13 to 16.
+    Warn,
+    /// OTLP severity numbers 17 to 20.
+    Error,
+    /// OTLP severity numbers 21 to 24.
+    Fatal,
+}
+
+impl Severity {
+    /// Lowest OTLP severity number of the level.
+    #[must_use]
+    pub fn number(self) -> i32 {
+        match self {
+            Self::Trace => 1,
+            Self::Debug => 5,
+            Self::Info => 9,
+            Self::Warn => 13,
+            Self::Error => 17,
+            Self::Fatal => 21,
+        }
+    }
+}
+
 /// Position of a record in a search, used to resume right after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
