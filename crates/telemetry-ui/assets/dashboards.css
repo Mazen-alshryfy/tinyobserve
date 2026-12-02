@@ -90,6 +90,7 @@
 
 .panel-logs {
   grid-column: 1 / -1;
+  min-width: 0;
 }
 
 .panel-head {
@@ -109,7 +110,19 @@
 }
 
 .panel .logs {
+  min-width: 0;
   border-top: 1px solid var(--color-border);
+}
+
+@media (max-width: 47.99rem) {
+  .panel .logs summary {
+    grid-template-columns: auto minmax(0, auto) calc(5ch + 2 * var(--space-1)) minmax(0, 1fr);
+  }
+
+  .panel .logs time {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .panel .logs:empty {
