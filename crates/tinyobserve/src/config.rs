@@ -80,15 +80,11 @@ fn refuse_example_tokens(section: &str, tokens: &[String]) -> anyhow::Result<()>
 }
 
 /// toml errors echo the offending line or value, which may be a token, so
-/// only the line number and a setting name are reported.
+/// only the line number, a fixed reason and a setting name are reported.
 fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
     let line = err
         .span()
         .map(|span| text[..span.start.min(text.len())].matches('\n').count());
-    let mut message = match line {
-        Some(line) => format!("invalid config at line {}", line + 1),
-        None => "invalid config".to_string(),
-    };
     // The alerting deserializer prefixes its messages with a path built from
     // the index; the rest of the message may hold a value and is dropped.
     let path = err
@@ -102,6 +98,39 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
                     .chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
         });
+    let rest = err.message();
+    let rest = path.map_or(rest, |path| {
+        rest.trim_start()
+            .strip_prefix(path)
+            .unwrap_or(rest)
+            .trim_start_matches([':', ',', ' '])
+    });
+    // Only fixed phrases are emitted, except a vetted field name.
+    let reason = if let Some(after) = rest.strip_prefix("missing field") {
+        match after
+            .trim()
+            .strip_prefix('`')
+            .and_then(|name| name.strip_suffix('`'))
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+            }) {
+            Some(name) => format!("missing setting `{name}`"),
+            None => "missing setting".to_string(),
+        }
+    } else if rest.starts_with("unknown field") {
+        "unknown setting".to_string()
+    } else if rest.starts_with("unknown variant") {
+        "unknown value".to_string()
+    } else if rest.starts_with("invalid type") {
+        "wrong type".to_string()
+    } else if rest.starts_with("invalid value") || rest.starts_with("invalid length") {
+        "invalid value".to_string()
+    } else {
+        "syntax error or invalid value".to_string()
+    };
     // A multi-line value puts the error below the line that owns the key.
     let key = line
         .and_then(|line| {
@@ -120,6 +149,10 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
                     .chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
         });
+    let mut message = match line {
+        Some(line) => format!("invalid config at line {}: {reason}", line + 1),
+        None => format!("invalid config: {reason}"),
+    };
     if let Some(setting) = path.or(key) {
         let _ = write!(message, " (setting `{setting}`)");
     }
@@ -176,6 +209,24 @@ mod tests {
         let err = parse_err("# caf\u{e9}\r\n[ingest]\r\ntokens = [\"secret\" \"x\"]\r\n");
         assert!(err.contains("line 3") && err.contains("`tokens`"), "{err}");
         assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn reasons_are_fixed_phrases() {
+        let err = parse_err("[ingest]\ntokens = [\"a\"]");
+        assert!(err.contains("missing setting `storage`"), "{err}");
+        let err = parse_err("[ingest]\ntokens = [\"a\"]\n[storage]");
+        assert!(err.contains("missing setting `data_dir`"), "{err}");
+        let err = parse_err("[ingest]\ntokens = [\"a\"]\nextra = 1\n[storage]\ndata_dir = \"/d\"");
+        assert!(
+            err.contains("unknown setting") && err.contains("line 3"),
+            "{err}"
+        );
+        assert!(err.contains("`extra`"), "{err}");
+        let err = parse_err("[ingest]\ntokens = [\"secret-abc\" \"x\"]");
+        assert!(err.contains("syntax error or invalid value"), "{err}");
+        let err = parse_err("[ingest]\ntokens = \"secret-abc\"\n[storage]\ndata_dir = \"/d\"");
+        assert!(err.contains("wrong type"), "{err}");
     }
 
     #[test]
