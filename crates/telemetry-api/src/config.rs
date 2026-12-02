@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use serde::Deserialize;
 use tinyobserve_telemetry::TokenError;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_listen")]
@@ -13,6 +13,23 @@ pub struct Config {
     pub read_timeout_secs: u64,
     #[serde(default = "default_timeout_secs")]
     pub search_timeout_secs: u64,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            listen,
+            tokens,
+            read_timeout_secs,
+            search_timeout_secs,
+        } = self;
+        f.debug_struct("Config")
+            .field("listen", listen)
+            .field("tokens", &tinyobserve_telemetry::Redacted(tokens))
+            .field("read_timeout_secs", read_timeout_secs)
+            .field("search_timeout_secs", search_timeout_secs)
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -121,5 +138,17 @@ mod tests {
         assert!(!config.accepts(Some(b"Basic secret")));
         assert!(!config.accepts(Some(b"Bearer secre")));
         assert!(!config.accepts(Some(b"secret")));
+    }
+
+    #[test]
+    fn debug_hides_tokens() {
+        let config = config(&["api-token-b41e2d"]);
+        for shown in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!shown.contains("api-token-b41e2d"));
+            assert!(shown.contains("[1 redacted]"));
+            assert!(shown.contains("listen"));
+            assert!(shown.contains("read_timeout_secs"));
+            assert!(shown.contains("search_timeout_secs"));
+        }
     }
 }
