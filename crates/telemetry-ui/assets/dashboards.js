@@ -204,7 +204,8 @@ window.routeDashboards = (() => {
         if (v === null) {
           text.append(el("span", "", "No data"));
         } else {
-          text.append(Math.abs(v) >= 1e3 && Math.abs(v) < 1e4 ? String(Math.round(v)) : makeChart.fmt(v, ""));
+          const n = Math.round(v);
+          text.append(Math.abs(v) >= 1e3 && Math.abs(n) < 1e4 ? String(n) : makeChart.fmt(v, ""));
           if (unit) text.append(" ", el("span", "", unit));
         }
         tile.append(text);
