@@ -254,6 +254,17 @@ impl<S: LogStore> Search<S> {
         query.end_unix_nano = checked_range(query.start_unix_nano, query.end_unix_nano)?;
         self.store.scan(query, limit.min(MAX_LIMIT), after).await
     }
+
+    /// Counts matching logs per group. Rejects an invalid range and repeated `by` keys.
+    pub async fn log_counts(&self, mut query: LogCountQuery) -> Result<Vec<LogCount>, QueryError> {
+        query.query.end_unix_nano =
+            checked_range(query.query.start_unix_nano, query.query.end_unix_nano)?;
+        let by = &query.by;
+        if by.iter().enumerate().any(|(i, key)| by[..i].contains(key)) {
+            return Err(QueryError::InvalidQuery("by labels must be distinct"));
+        }
+        self.store.count(query).await
+    }
 }
 
 pub(crate) fn has(attributes: &[KeyValue], key: &str, value: &AnyValue) -> bool {

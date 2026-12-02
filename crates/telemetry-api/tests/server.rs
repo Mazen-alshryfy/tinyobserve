@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tinyobserve_telemetry::{
-    AnyValue, Cursor, Error, KeyValue, LogRecord, LogStore, MetricGroup, MetricName,
-    MetricNameKind, MetricQuery, MetricResult, MetricStore, Page, Point, Query, QueryError, Search,
-    Span, Trace, TracePage, TraceQuery, TraceRoot, TraceStore, TraceSummary,
+    AnyValue, Cursor, Error, KeyValue, LogCount, LogCountQuery, LogRecord, LogStore, MetricGroup,
+    MetricName, MetricNameKind, MetricQuery, MetricResult, MetricStore, Page, Point, Query,
+    QueryError, Search, Span, Trace, TracePage, TraceQuery, TraceRoot, TraceStore, TraceSummary,
 };
 use tinyobserve_telemetry_api::{Alerts, Assets, Config, MAX_BODY_BYTES, run};
 
@@ -66,6 +66,13 @@ impl LogStore for Fake {
             Some("broken") => Err(QueryError::ReadFailed("boom".into())),
             _ => Ok(page()),
         }
+    }
+
+    fn count(
+        &self,
+        _: LogCountQuery,
+    ) -> impl Future<Output = Result<Vec<LogCount>, QueryError>> + Send {
+        std::future::ready(Ok(Vec::new()))
     }
 }
 

@@ -3261,3 +3261,110 @@ fn full_reader_queue_rejects_a_stored_size_read() {
         Err(QueryError::StorageUnavailable)
     ));
 }
+
+fn log_count_query(start: u64, end: u64, by: &[&str]) -> LogCountQuery {
+    LogCountQuery {
+        query: Query {
+            start_unix_nano: start,
+            end_unix_nano: end,
+            service: None,
+            min_severity_number: None,
+            attributes: Vec::new(),
+            text: None,
+        },
+        by: by.iter().map(|key| (*key).to_owned()).collect(),
+    }
+}
+
+fn append_logs(store: &SqliteLogStore, records: Vec<LogRecord>) {
+    block_on(telemetry::LogStore::append(store, records)).unwrap();
+}
+
+type Counted = Vec<(Option<String>, u64)>;
+
+fn counted(store: &SqliteLogStore, query: LogCountQuery) -> Result<Counted, QueryError> {
+    let mut groups: Counted = block_on(telemetry::LogStore::count(store, query))?
+        .into_iter()
+        .map(|g| {
+            let label = g.labels.first().and_then(|(_, value)| match value {
+                Some(AnyValue::String(text)) => Some(text.clone()),
+                _ => None,
+            });
+            (label, g.count)
+        })
+        .collect();
+    groups.sort();
+    Ok(groups)
+}
+
+#[test]
+fn counts_span_day_files_with_filters_and_groups() {
+    let dir = temp_dir("count_logs");
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let (a, b) = (attrs("a"), attrs("b"));
+    let mut quiet = record(DAY + 20, &a);
+    quiet.severity_number = 5;
+    append_logs(
+        &store,
+        vec![record(10, &a), record(20, &a), record(DAY + 10, &b), quiet],
+    );
+    let all = log_count_query(0, 2 * DAY, &["service.name"]);
+    assert_eq!(
+        counted(&store, all.clone()).unwrap(),
+        vec![(Some("a".into()), 3), (Some("b".into()), 1)]
+    );
+
+    let mut loud = all.clone();
+    loud.query.min_severity_number = Some(9);
+    assert_eq!(
+        counted(&store, loud).unwrap(),
+        vec![(Some("a".into()), 2), (Some("b".into()), 1)]
+    );
+
+    let mut only_b = all;
+    only_b.query.service = Some("b".into());
+    assert_eq!(
+        counted(&store, only_b).unwrap(),
+        vec![(Some("b".into()), 1)]
+    );
+
+    let mut text = log_count_query(0, 2 * DAY, &[]);
+    text.query.text = Some("MSG 8640".into());
+    assert_eq!(counted(&store, text).unwrap(), vec![(None, 2)]);
+}
+
+#[test]
+fn count_range_is_half_open() {
+    let dir = temp_dir("count_logs_range");
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let r = attrs("a");
+    append_logs(&store, vec![record(10, &r), record(20, &r)]);
+    let count = |start, end| counted(&store, log_count_query(start, end, &[])).unwrap();
+    assert_eq!(count(10, 20), vec![(None, 1)]);
+    assert_eq!(count(10, 21), vec![(None, 2)]);
+    assert!(count(11, 20).is_empty());
+}
+
+#[test]
+fn too_many_count_groups_are_refused() {
+    let dir = temp_dir("count_logs_groups");
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let records = (0..=telemetry::MAX_LOG_GROUPS)
+        .map(|n| record(10, &attrs(&n.to_string())))
+        .collect();
+    append_logs(&store, records);
+    let err = counted(&store, log_count_query(0, DAY, &["service.name"])).unwrap_err();
+    assert!(matches!(err, QueryError::InvalidQuery(_)));
+}
+
+#[test]
+fn an_interrupted_count_times_out_and_the_reader_survives() {
+    let dir = temp_dir("count_logs_timeout");
+    let store = SqliteLogStore::start_with(&dir, Duration::ZERO).unwrap();
+    let r = attrs("a");
+    append_logs(&store, (0..5000).map(|n| record(10 + n, &r)).collect());
+    let err = counted(&store, log_count_query(0, DAY, &[])).unwrap_err();
+    assert!(matches!(err, QueryError::TimedOut));
+    let empty = block_on(telemetry::MetricStore::names(&store, 5 * DAY, 6 * DAY, 10));
+    assert!(empty.unwrap().is_empty());
+}
