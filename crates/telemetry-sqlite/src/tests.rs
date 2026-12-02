@@ -2190,6 +2190,7 @@ fn tquery(start: u64, end: u64) -> TraceQuery {
         service: None,
         operation: None,
         min_duration_nanos: None,
+        attributes: Vec::new(),
         errors_only: false,
     }
 }

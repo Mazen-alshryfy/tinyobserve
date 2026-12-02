@@ -538,6 +538,7 @@ impl SqliteStore {
                     u64::try_from(row.get::<_, i64>(1)?)?,
                     &row.get::<_, String>(2)?,
                     &resource,
+                    &[],
                 ) {
                     return Ok(Some(true));
                 }
@@ -625,6 +626,7 @@ impl SqliteStore {
                     u64::try_from(row.get::<_, i64>(2)?)?,
                     &row.get::<_, String>(3)?,
                     &resource,
+                    &[],
                 ) && !seen.contains(&trace_id);
                 if candidate {
                     seen.insert(trace_id.clone());

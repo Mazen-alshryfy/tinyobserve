@@ -44,6 +44,7 @@ pub(crate) fn parse_traces_request(
             .min_duration_nanos
             .map(|value| nanos(&value, "min_duration_nanos"))
             .transpose()?,
+        attributes: Vec::new(),
         errors_only: request.errors_only,
     };
     Ok((query, request.limit, after))
