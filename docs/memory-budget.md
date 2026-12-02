@@ -91,7 +91,7 @@ The data verdict passes only when all of these hold. The script prints each chec
 - For each signal, the collector confirmed at least 90% of the target rate over the run duration: 100 logs per second, 166.7 metric points per second and 50 Spans per second. This stops a run with a weak load from passing.
 - The number of Series named `gen` in the largest day file is between 9000 and 11000. A run that crosses UTC midnight splits Series over two files, so the script takes the largest file, not the sum.
 
-Delivery is at least once (see [ADR 0010](adr/0010-storage-failures-stop-the-process.md) and the collector retries), so a retry can store a record twice. The script reports duplicates as raw rows minus distinct rows. Duplicates are not a failure, but they can hide a lost record, so the summary prints them next to the counts.
+Delivery is at least once, because the collector retries. [ADR 0016](adr/0016-a-retried-batch-is-stored-once.md) makes tinyobserve store a retried Batch once, except for records that have no timestamp, so duplicates are not expected in this test. The script reports duplicates as raw rows minus distinct rows. Duplicates are not a failure, but they can hide a lost record, so the summary prints them next to the counts.
 
 The summary prints a `WARNING` line when `send_failed` is above 0, when `tinyobserve.ingest.refused` is above 0, or when `tinyobserve.ingest.set_aside` is above 0. None of these is a failure by itself, and none is ignored.
 
