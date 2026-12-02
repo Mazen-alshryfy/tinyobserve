@@ -125,46 +125,55 @@ window.routeDashboards = (() => {
     setState(p, "failed");
   }
 
+  async function metricData(p, win, from, stepMs, signal) {
+    const q = p.panel.query;
+    const request = {
+      name: q.metric,
+      start_unix_nano: nanos(from),
+      end_unix_nano: nanos(win.end),
+      step_nanos: nanos(stepMs),
+      aggregation: q.aggregation,
+    };
+    if (Object.keys(q.attributes).length) request.attributes = q.attributes;
+    if (q.by.length) request.by = q.by;
+    const response = await post("/api/metrics/query", request, signal);
+    if (response.status === 401) {
+      controller.abort();
+      showSignin(flag() ? SESSION_ENDED : "");
+      return "aborted";
+    }
+    if (!response.ok) {
+      const text = await sentence(response);
+      if (signal.aborted) return "aborted";
+      fail(p, text);
+      return "failed";
+    }
+    const data = await response.json();
+    const metrics = await Promise.race([win.units, new Promise((done) => setTimeout(() => done([]), UNITS_WAIT_MS))]);
+    if (signal.aborted) return "aborted";
+    if (!data.groups.length) {
+      const range = between(nanos(win.start), nanos(win.end));
+      p.notice.lastChild.textContent = `Nothing recorded for ${q.metric} between ${range}. Try a wider time range.`;
+      setState(p, "empty");
+      return "ok";
+    }
+    const hits = metrics.filter((metric) => metric.name === q.metric);
+    return { data, unit: hits.length === 1 ? hits[0].unit : "" };
+  }
+
   const KINDS = {
     async timeseries(p, win, signal) {
       const { query: q, title } = p.panel;
-      const request = {
-        name: q.metric,
-        start_unix_nano: nanos(win.from),
-        end_unix_nano: nanos(win.end),
-        step_nanos: nanos(win.step * 1000),
-        aggregation: q.aggregation,
-      };
-      if (Object.keys(q.attributes).length) request.attributes = q.attributes;
-      if (q.by.length) request.by = q.by;
-      const response = await post("/api/metrics/query", request, signal);
-      if (response.status === 401) {
-        controller.abort();
-        showSignin(flag() ? SESSION_ENDED : "");
-        return "aborted";
-      }
-      if (!response.ok) {
-        const text = await sentence(response);
-        if (signal.aborted) return "aborted";
-        fail(p, text);
-        return "failed";
-      }
-      const data = await response.json();
-      const metrics = await Promise.race([win.units, new Promise((done) => setTimeout(() => done([]), UNITS_WAIT_MS))]);
-      if (data.groups.length) await libs();
+      const got = await metricData(p, win, win.from, win.step * 1000, signal);
+      if (typeof got === "string") return got;
+      await libs();
       if (signal.aborted) return "aborted";
-      if (!data.groups.length) {
-        const range = between(nanos(win.start), nanos(win.end));
-        p.notice.lastChild.textContent = `Nothing recorded for ${q.metric} between ${range}. Try a wider time range.`;
-        setState(p, "empty");
-        return "ok";
-      }
-      const hits = metrics.filter((metric) => metric.name === q.metric);
+      const { data, unit } = got;
       p.chart ??= window.makeChart(p.box);
       p.chart.show(data, {
         name: q.metric,
         title,
-        unit: hits.length === 1 ? hits[0].unit : "",
+        unit,
         agg: q.aggregation,
         aggText: AGG[q.aggregation],
         by: q.by,
