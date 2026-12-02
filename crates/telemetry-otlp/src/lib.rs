@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -23,6 +25,9 @@ pub const MAX_POINTS: usize = 50_000;
 pub const MAX_EXPANDED_BYTES: usize = 16 << 20;
 // A span is about twice a log record in memory, so this holds the same memory as 50,000 records.
 pub const MAX_SPANS: usize = 25_000;
+// Caps the distinct set-aside metrics listed per request.
+pub const MAX_NAMED_SET_ASIDE: usize = 1024;
+const MAX_NAME_BYTES: usize = 128;
 const MAX_DEPTH: usize = 100;
 
 #[derive(Clone, PartialEq, Message)]
@@ -627,16 +632,64 @@ fn number(value: Option<number_data_point::Value>) -> telemetry::Number {
     }
 }
 
-/// Stored points plus the count of exponential histogram and summary points set aside.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SetAsideMetric {
+    pub service: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub points: u64,
+}
+
+fn truncated(text: &str) -> String {
+    text[..text.floor_char_boundary(MAX_NAME_BYTES)].to_owned()
+}
+
+fn service_name(attributes: &[KeyValue]) -> String {
+    let name = attributes.iter().find_map(|kv| match &kv.value {
+        Some(AnyValue {
+            value: Some(any_value::Value::StringValue(name)),
+        }) if kv.key == "service.name" => Some(name.as_str()),
+        _ => None,
+    });
+    truncated(name.unwrap_or("unknown_service"))
+}
+
+type SetAsideKey = (String, String, &'static str);
+
+fn note_set_aside(
+    named: &mut HashMap<SetAsideKey, u64>,
+    service: &str,
+    name: &str,
+    kind: &'static str,
+    points: usize,
+) {
+    if points == 0 {
+        return;
+    }
+    let key = (service.to_owned(), truncated(name), kind);
+    let full = named.len() >= MAX_NAMED_SET_ASIDE;
+    match named.entry(key) {
+        Entry::Occupied(mut entry) => *entry.get_mut() += points as u64,
+        Entry::Vacant(entry) if !full => {
+            entry.insert(points as u64);
+        }
+        Entry::Vacant(_) => {}
+    }
+}
+
+/// Stored points, the count of exponential histogram and summary points set aside,
+/// and those set-aside metrics by name.
 pub fn into_points(
     req: ExportMetricsServiceRequest,
-) -> Result<(Vec<telemetry::Point>, u64), DecodeError> {
+) -> Result<(Vec<telemetry::Point>, u64, Vec<SetAsideMetric>), DecodeError> {
     let mut out = Vec::new();
     let mut set_aside = 0u64;
+    let mut named = HashMap::new();
     let mut expanded = 0usize;
     for resource_metrics in req.resource_metrics {
         let resource = resource_metrics.resource.unwrap_or_default();
         let resource_len = resource.encoded_len();
+        let service = service_name(&resource.attributes);
         let resource: Arc<[telemetry::KeyValue]> =
             resource.attributes.into_iter().map(key_value).collect();
         for metric in resource_metrics
@@ -646,10 +699,26 @@ pub fn into_points(
         {
             let stored = match &metric.data {
                 None => continue,
-                Some(
-                    metric::Data::ExponentialHistogram(points) | metric::Data::Summary(points),
-                ) => {
+                Some(metric::Data::ExponentialHistogram(points)) => {
                     set_aside += points.data_points.len() as u64;
+                    note_set_aside(
+                        &mut named,
+                        &service,
+                        &metric.name,
+                        "exponential histogram",
+                        points.data_points.len(),
+                    );
+                    continue;
+                }
+                Some(metric::Data::Summary(points)) => {
+                    set_aside += points.data_points.len() as u64;
+                    note_set_aside(
+                        &mut named,
+                        &service,
+                        &metric.name,
+                        "summary",
+                        points.data_points.len(),
+                    );
                     continue;
                 }
                 Some(metric::Data::Gauge(gauge)) => gauge.data_points.len(),
@@ -731,7 +800,16 @@ pub fn into_points(
             }
         }
     }
-    Ok((out, set_aside))
+    let named = named
+        .into_iter()
+        .map(|((service, name, kind), points)| SetAsideMetric {
+            service,
+            name,
+            kind,
+            points,
+        })
+        .collect();
+    Ok((out, set_aside, named))
 }
 
 fn valid_id(id: &[u8], len: usize) -> bool {
@@ -1402,7 +1480,7 @@ mod tests {
             "svc",
             vec![metric_of("g", Some(metric::Data::Gauge(gauge)))],
         )]);
-        let (points, set_aside) = into_points(req).unwrap();
+        let (points, set_aside, _) = into_points(req).unwrap();
         assert_eq!(set_aside, 0);
         assert_eq!(&*points[0].name, "g");
         assert_eq!(&*points[0].unit, "u");
@@ -1440,7 +1518,7 @@ mod tests {
             "svc",
             vec![metric_of("g", Some(metric::Data::Gauge(gauge)))],
         )]);
-        let (points, _) = into_points(req).unwrap();
+        let (points, _, _) = into_points(req).unwrap();
         assert!(matches!(
             points[0].value,
             telemetry::PointValue::Gauge(telemetry::Number::Double(v)) if v.is_nan()
@@ -1464,7 +1542,7 @@ mod tests {
                 metric_of("c", sum(false, 0)),
             ],
         )]);
-        let (points, _) = into_points(req).unwrap();
+        let (points, _, _) = into_points(req).unwrap();
         let expected = |monotonic, temporality| telemetry::PointValue::Sum {
             value: telemetry::Number::Int(1),
             monotonic,
@@ -1507,7 +1585,7 @@ mod tests {
             "svc",
             vec![metric_of("h", Some(metric::Data::Histogram(histogram)))],
         )]);
-        let (points, _) = into_points(req).unwrap();
+        let (points, _, _) = into_points(req).unwrap();
         let expected = |sum, min, max| telemetry::PointValue::Histogram {
             histogram: telemetry::Histogram {
                 count: 3,
@@ -1534,7 +1612,7 @@ mod tests {
             resource_metrics("a", vec![metric_of("x", gauge()), metric_of("y", gauge())]),
             resource_metrics("b", vec![metric_of("x", gauge())]),
         ]);
-        let (points, _) = into_points(req).unwrap();
+        let (points, _, _) = into_points(req).unwrap();
         assert!(Arc::ptr_eq(
             &points[0].resource_attributes,
             &points[3].resource_attributes
@@ -1560,9 +1638,103 @@ mod tests {
                 metric_of("none", None),
             ],
         )]);
-        let (points, count) = into_points(req).unwrap();
+        let (points, count, mut named) = into_points(req).unwrap();
         assert!(points.is_empty());
         assert_eq!(count, 6);
+        named.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            named,
+            [
+                set_aside_metric("svc", "e", "exponential histogram", 3),
+                set_aside_metric("svc", "s", "summary", 3),
+            ]
+        );
+    }
+
+    fn set_aside_metric(
+        service: &str,
+        name: &str,
+        kind: &'static str,
+        points: u64,
+    ) -> SetAsideMetric {
+        SetAsideMetric {
+            service: service.into(),
+            name: name.into(),
+            kind,
+            points,
+        }
+    }
+
+    fn summary(name: &str, points: usize) -> Metric {
+        metric_of(
+            name,
+            Some(metric::Data::Summary(SetAside {
+                data_points: vec![Empty {}; points],
+            })),
+        )
+    }
+
+    fn named_for(resource_metrics: ResourceMetrics) -> Vec<SetAsideMetric> {
+        into_points(metrics_request(vec![resource_metrics]))
+            .unwrap()
+            .2
+    }
+
+    #[test]
+    fn repeated_set_aside_metric_aggregates() {
+        let named = named_for(resource_metrics(
+            "svc",
+            vec![summary("s", 2), summary("s", 3)],
+        ));
+        assert_eq!(named, [set_aside_metric("svc", "s", "summary", 5)]);
+    }
+
+    #[test]
+    fn set_aside_service_falls_back_and_first_string_wins() {
+        let with_attributes = |attributes| ResourceMetrics {
+            resource: Some(Resource { attributes }),
+            scope_metrics: vec![ScopeMetrics {
+                scope: None,
+                metrics: vec![summary("s", 1)],
+            }],
+        };
+        let service_of = |attributes| named_for(with_attributes(attributes))[0].service.clone();
+        assert_eq!(service_of(vec![]), "unknown_service");
+        assert_eq!(
+            service_of(vec![kv("service.name", Value::IntValue(1))]),
+            "unknown_service"
+        );
+        assert_eq!(
+            service_of(vec![
+                kv("service.name", Value::IntValue(1)),
+                kv("service.name", Value::StringValue("a".into())),
+                kv("service.name", Value::StringValue("b".into())),
+            ]),
+            "a"
+        );
+    }
+
+    #[test]
+    fn set_aside_names_are_truncated() {
+        let named = named_for(resource_metrics(
+            &"x".repeat(1 << 20),
+            vec![summary(&"é".repeat(200), 1)],
+        ));
+        assert!(named[0].service.len() <= 128);
+        assert!(named[0].name.len() <= 128);
+        assert!(!named[0].name.is_empty());
+        assert!(named[0].name.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn set_aside_list_is_capped_but_total_is_not() {
+        let metrics = (0..=MAX_NAMED_SET_ASIDE)
+            .map(|i| summary(&format!("m{i}"), 1))
+            .collect();
+        let req = metrics_request(vec![resource_metrics("svc", metrics)]);
+        let (_, total, named) = into_points(req).unwrap();
+        assert_eq!(total, MAX_NAMED_SET_ASIDE as u64 + 1);
+        assert_eq!(named.len(), MAX_NAMED_SET_ASIDE);
     }
 
     #[test]
