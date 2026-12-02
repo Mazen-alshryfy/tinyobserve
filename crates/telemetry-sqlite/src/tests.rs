@@ -264,6 +264,46 @@ fn failure_while_opening_stores_nothing() {
     }
 }
 
+#[test]
+fn failure_while_opening_stores_no_metrics() {
+    let dir = temp_dir("preopen-metrics");
+    let mut store = SqliteStore::open(&dir).unwrap();
+    fs::create_dir(dir.join("metrics/1970-01-02.sqlite")).unwrap();
+    let resource = attrs("svc");
+
+    let result = store.append_metrics(&[gauge("m", 1, &resource), gauge("m", DAY + 1, &resource)]);
+    assert!(result.is_err());
+
+    let first = dir.join("metrics/1970-01-01.sqlite");
+    if first.exists() {
+        let rows: i64 = Connection::open(first)
+            .unwrap()
+            .query_row("SELECT count(*) FROM points", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+}
+
+#[test]
+fn failure_while_opening_stores_no_spans() {
+    let dir = temp_dir("preopen-spans");
+    let mut store = SqliteStore::open(&dir).unwrap();
+    fs::create_dir(dir.join("traces/1970-01-02.sqlite")).unwrap();
+    let resource = attrs("svc");
+
+    let result = store.append_traces(&[span(1, 1, &resource), span(2, DAY + 1, &resource)]);
+    assert!(result.is_err());
+
+    let first = dir.join("traces/1970-01-01.sqlite");
+    if first.exists() {
+        let rows: i64 = Connection::open(first)
+            .unwrap()
+            .query_row("SELECT count(*) FROM spans", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+}
+
 fn block_on<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .build()
