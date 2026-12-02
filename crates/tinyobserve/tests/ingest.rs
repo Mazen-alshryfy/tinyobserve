@@ -414,12 +414,47 @@ fn valid_token_is_accepted_and_stored() {
 #[test]
 fn every_configured_token_is_accepted() {
     let server = Server::start("two_tokens");
-    let body = timonier_batch(&[&unique_id()]);
     for token in ["Bearer secret", "Bearer other"] {
+        let body = timonier_batch(&[&unique_id()]);
         let response = server.post(&[("authorization", token), PROTO], &body);
         assert_eq!(response.status, 200);
     }
     assert_eq!(server.stored().len(), 2);
+}
+
+#[test]
+fn a_retried_multi_day_batch_stores_each_log_once() {
+    let server = Server::start("retried_multi_day_batch");
+    let warm_up = unique_id();
+    assert_eq!(server.post_valid(&timonier_batch(&[&warm_up])).status, 200);
+    let today_file = server
+        .data_dir
+        .join("logs")
+        .join(&server.day_files("logs")[0]);
+    let conn = rusqlite::Connection::open(today_file).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON logs BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .unwrap();
+
+    let now = now_nanos();
+    let ids = [unique_id(), unique_id(), unique_id(), unique_id()];
+    let body = export(
+        ids.iter()
+            .enumerate()
+            .map(|(index, id)| timonier_record(index, id, now - (index as u64 % 2) * DAY, 0))
+            .collect(),
+    );
+    assert_eq!(server.post_valid(&body).status, 503);
+
+    conn.execute_batch("DROP TRIGGER fail").unwrap();
+    assert_eq!(server.post_valid(&body).status, 200);
+
+    let mut stored = correlation_ids(&server.stored());
+    stored.sort();
+    let mut expected: Vec<String> = ids.into_iter().chain([warm_up]).collect();
+    expected.sort();
+    assert_eq!(stored, expected);
 }
 
 #[test]

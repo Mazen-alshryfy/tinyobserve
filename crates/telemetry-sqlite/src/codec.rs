@@ -155,13 +155,20 @@ pub(crate) fn series_id(point: &Point, resource: &[u8], attributes: &[u8]) -> i6
         resource,
         attributes,
     ];
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut hash = FNV_OFFSET;
     for field in fields {
-        for byte in (field.len() as u64).to_le_bytes().iter().chain(field) {
-            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
-        }
+        hash = fnv(hash, &(field.len() as u64).to_le_bytes());
+        hash = fnv(hash, field);
     }
     hash.cast_signed()
+}
+
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+pub(crate) fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 fn number_to_sql(number: Number) -> rusqlite::types::Value {
@@ -323,4 +330,31 @@ pub(crate) fn read_record(row: &rusqlite::Row<'_>) -> Result<LogRecord, Error> {
         span_id: row.get(10)?,
         flags: u32::try_from(row.get::<_, i64>(11)?)?,
     })
+}
+
+#[cfg(test)]
+mod series_id_tests {
+    use super::*;
+
+    #[test]
+    fn series_id_is_pinned() {
+        let point = Point {
+            name: "http.requests".into(),
+            unit: "1".into(),
+            resource_attributes: Arc::from(vec![]),
+            attributes: vec![],
+            start_time_unix_nano: 0,
+            time_unix_nano: 0,
+            flags: 0,
+            value: PointValue::Sum {
+                value: Number::Int(1),
+                monotonic: true,
+                temporality: Temporality::Cumulative,
+            },
+        };
+        assert_eq!(
+            series_id(&point, b"res", b"attrs"),
+            4_718_263_856_945_159_666
+        );
+    }
 }

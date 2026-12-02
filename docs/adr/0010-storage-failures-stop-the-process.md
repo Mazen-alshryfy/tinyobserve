@@ -1,5 +1,7 @@
 # A storage thread that stops ends the process, and systemd restarts it
 
+Amended by ADR 0016: a retry does not store again the rows a day file already committed, except records stored with a receipt time.
+
 A Batch is acknowledged with 200 only after its transaction is committed. When storage fails, tinyobserve refuses the Batch and, if a storage thread dies, exits so that the service manager brings it back with fresh threads.
 
 1. **Durable before acknowledged.** Each day file uses WAL and `synchronous=FULL`. The `storage-writer` thread commits a Batch and only then answers the request. Its queue holds `QUEUE_DEPTH` (4) jobs. A full queue or a stopped writer is `StorageUnavailable`, and a failed write is `WriteFailed`. Both reply 503 with OTLP code 14 and `Retry-After: 1`, so the collector retries from its sending queue.
@@ -10,8 +12,8 @@ A Batch is acknowledged with 200 only after its transaction is committed. When s
 
 Consequences:
 
-- Delivery is at least once. If the process exits after a commit but before the 200 reaches the collector, the retry stores the Batch again.
-- A Batch that spans several UTC days commits one day file at a time. A failure after the first commit makes a retry store the earlier days twice.
+- If the process exits after a commit but before the 200 reaches the collector, the retry does not store the committed rows again (ADR 0016). The exception is a record stored with a receipt time, which a retry stores twice.
+- A Batch that spans several UTC days commits one day file at a time. A failure after the first commit leaves the earlier days committed, and the retry skips them (ADR 0016).
 - A writer that hangs without dying is not detected. Neither is a retention or disk cap task that is stuck without dying.
 - After startup, errors on `alerting.sqlite` do not stop the process. The evaluator and the Notification outbox log them and retry at the next interval. A failed read for `/api/alerts` is logged and answered with a 500. Failing to open the file at startup stops the process.
 
