@@ -97,7 +97,11 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
     });
     // Only fixed phrases are emitted, except a vetted field name.
     let reason = if let Some(after) = rest.strip_prefix("missing field") {
+        // A nested error carries extra context lines after the field name.
         match after
+            .lines()
+            .next()
+            .unwrap_or_default()
             .trim()
             .strip_prefix('`')
             .and_then(|name| name.strip_suffix('`'))

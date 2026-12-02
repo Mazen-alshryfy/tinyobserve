@@ -210,6 +210,39 @@ fn an_invalid_dashboard_stops_startup() {
 }
 
 #[test]
+fn each_dashboard_mistake_names_the_panel_and_hides_values() {
+    let panel = |query: &str| {
+        format!(
+            "[[dashboards]]\nname = \"a\"\ntitle = \"A\"\nrange = \"1h\"\n[[dashboards.panels]]\nkind = \"timeseries\"\n[dashboards.panels.query]\n{query}[dashboards.panels.query.attributes]\nk = \"SECRETVAL\"\n"
+        )
+    };
+    let cases = [
+        (
+            "metric = \"m\"\naggregation = \"sum\"\nbogus = 1\n",
+            "unknown setting",
+        ),
+        (
+            "metric = \"m\"\naggregation = \"median\"\n",
+            "unknown value",
+        ),
+        ("aggregation = \"sum\"\n", "missing setting `metric`"),
+    ];
+    for (i, (query, reason)) in cases.into_iter().enumerate() {
+        let dir = tmp(&format!("config_dashboard_mistake_{i}"));
+        let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), &panel(query));
+        let out = run(&config);
+        assert_eq!(out.code, Some(1), "{}", out.stderr);
+        assert!(
+            out.stderr.contains("dashboards[0].panels[0]"),
+            "{}",
+            out.stderr
+        );
+        assert!(out.stderr.contains(reason), "{}", out.stderr);
+        assert!(!out.stderr.contains("SECRETVAL"), "{}", out.stderr);
+    }
+}
+
+#[test]
 fn no_data_on_a_log_monitor_stops_startup() {
     let dir = tmp("config_log_monitor_no_data");
     let alerting = "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\nno_data = false\ncondition = { comparison = \">\", threshold = 1 }\nquery = { signal = \"logs\", step_secs = 60 }\n";
