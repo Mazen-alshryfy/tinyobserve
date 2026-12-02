@@ -357,7 +357,9 @@ jobs:
           docker image ls tinyobserve:ci
       - name: Check both platforms build
         if: matrix.arch == 'amd64'
-        run: docker buildx build --platform linux/amd64,linux/arm64 --build-arg BINARY=prebuilt .
+        run: |
+          docker buildx create --name multi --driver docker-container --use
+          docker buildx build --platform linux/amd64,linux/arm64 --build-arg BINARY=prebuilt .
       - name: Smoke test the container and the Compose example
         shell: bash
         run: |
