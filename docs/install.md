@@ -625,7 +625,7 @@ A metric Monitor also has:
 - `query.metric`: required. The metric name.
 - `query.aggregation`: required. One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`.
 
-A log Monitor also has these optional keys. Its value is the number of matching lines, so it has no aggregation. `no_data` is accepted and ignored.
+A log Monitor also has these optional keys. Its value is the number of matching lines, so it has no aggregation. A log Monitor refuses `no_data`, set to `true` or `false`: the load fails with `alerting.monitors[N].no_data does not apply to log Monitors, which count 0 when no line matches: remove it`.
 
 - `query.service`: the `service.name` resource attribute a line must have. Must not be empty.
 - `query.min_severity`: the lowest severity counted. One of `trace` (1), `debug` (5), `info` (9), `warn` (13), `error` (17) or `fatal` (21). A line without a severity never matches.
