@@ -1,6 +1,7 @@
 use crate::{
     AnyValue, DEFAULT_TRACE_LIMIT, KeyValue, LogRecord, LogStore, MAX_STEPS, MAX_TRACE_LIMIT,
     MetricQuery, MetricResult, MetricStore, Trace, TracePage, TraceQuery, TraceStore,
+    metrics::first_value,
 };
 
 /// Filters for a log search; every filter that is set must match.
@@ -18,6 +19,39 @@ pub struct Query {
     pub attributes: Vec<(String, AnyValue)>,
     /// Case-insensitive substring the string body must contain.
     pub text: Option<String>,
+}
+
+/// Named severity level of a log record, as accepted in search filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    /// OTLP severity numbers 1 to 4.
+    Trace,
+    /// OTLP severity numbers 5 to 8.
+    Debug,
+    /// OTLP severity numbers 9 to 12.
+    Info,
+    /// OTLP severity numbers 13 to 16.
+    Warn,
+    /// OTLP severity numbers 17 to 20.
+    Error,
+    /// OTLP severity numbers 21 to 24.
+    Fatal,
+}
+
+impl Severity {
+    /// Lowest OTLP severity number of the level.
+    #[must_use]
+    pub fn number(self) -> i32 {
+        match self {
+            Self::Trace => 1,
+            Self::Debug => 5,
+            Self::Info => 9,
+            Self::Warn => 13,
+            Self::Error => 17,
+            Self::Fatal => 21,
+        }
+    }
 }
 
 /// Position of a record in a search, used to resume right after it.
@@ -220,6 +254,17 @@ impl<S: LogStore> Search<S> {
         query.end_unix_nano = checked_range(query.start_unix_nano, query.end_unix_nano)?;
         self.store.scan(query, limit.min(MAX_LIMIT), after).await
     }
+
+    /// Counts matching logs per group. Rejects an invalid range and repeated `by` keys.
+    pub async fn log_counts(&self, mut query: LogCountQuery) -> Result<Vec<LogCount>, QueryError> {
+        query.query.end_unix_nano =
+            checked_range(query.query.start_unix_nano, query.query.end_unix_nano)?;
+        let by = &query.by;
+        if by.iter().enumerate().any(|(i, key)| by[..i].contains(key)) {
+            return Err(QueryError::InvalidQuery("by labels must be distinct"));
+        }
+        self.store.count(query).await
+    }
 }
 
 pub(crate) fn has(attributes: &[KeyValue], key: &str, value: &AnyValue) -> bool {
@@ -250,6 +295,90 @@ impl Query {
                 matches!(&record.body, Some(AnyValue::String(body))
                     if body.to_lowercase().contains(&text.to_lowercase()))
             })
+    }
+}
+
+/// Log records to count: those matching `query`, grouped by the `by` keys.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogCountQuery {
+    /// Filters a record must satisfy to be counted.
+    pub query: Query,
+    /// Keys whose values split the count into groups.
+    pub by: Vec<String>,
+}
+
+/// Number of matching records sharing the same `by` values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogCount {
+    /// One entry per `by` key, `None` when the record has no such attribute.
+    pub labels: Vec<(String, Option<AnyValue>)>,
+    /// Matching records in the group.
+    pub count: u64,
+}
+
+/// Most groups a log count may produce.
+pub const MAX_LOG_GROUPS: usize = 100;
+
+/// Counts the log records it is given, grouped like a metric aggregation.
+pub struct LogCounter {
+    query: LogCountQuery,
+    groups: Vec<LogCount>,
+}
+
+impl LogCounter {
+    /// Starts an empty count for `query`.
+    #[must_use]
+    pub fn new(query: LogCountQuery) -> Self {
+        Self {
+            query,
+            groups: Vec::new(),
+        }
+    }
+
+    /// Counts the record if it matches. Errors when it would start a group beyond `MAX_LOG_GROUPS`.
+    pub fn record(&mut self, record: &LogRecord) -> Result<(), QueryError> {
+        if !self.query.query.matches(record) {
+            return Ok(());
+        }
+        let labels: Vec<(&str, Option<&AnyValue>)> = self
+            .query
+            .by
+            .iter()
+            .map(|key| {
+                (
+                    key.as_str(),
+                    first_value(key, [&record.attributes, &record.resource_attributes]),
+                )
+            })
+            .collect();
+        // ponytail: linear search, fine under the 100-group ceiling
+        let same = |g: &LogCount| {
+            g.labels
+                .iter()
+                .zip(&labels)
+                .all(|((k, v), (key, value))| k.as_str() == *key && v.as_ref() == *value)
+        };
+        if let Some(group) = self.groups.iter_mut().find(|g| same(g)) {
+            group.count += 1;
+            return Ok(());
+        }
+        if self.groups.len() >= MAX_LOG_GROUPS {
+            return Err(QueryError::InvalidQuery(
+                "query produces too many groups, add filters or fewer by labels",
+            ));
+        }
+        let labels = labels
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.cloned()))
+            .collect();
+        self.groups.push(LogCount { labels, count: 1 });
+        Ok(())
+    }
+
+    /// The groups in first-seen order.
+    #[must_use]
+    pub fn finish(self) -> Vec<LogCount> {
+        self.groups
     }
 }
 
@@ -467,5 +596,145 @@ mod tests {
             ..q
         };
         assert!(!q.matches(&record()));
+    }
+
+    fn count(by: &[&str], q: Query, records: &[LogRecord]) -> Result<Vec<LogCount>, QueryError> {
+        let mut counter = LogCounter::new(LogCountQuery {
+            query: q,
+            by: by.iter().map(|k| (*k).to_owned()).collect(),
+        });
+        for r in records {
+            counter.record(r)?;
+        }
+        Ok(counter.finish())
+    }
+
+    fn service(name: &str) -> LogRecord {
+        let mut r = record();
+        r.resource_attributes = Arc::from(vec![kv("service.name", s(name))]);
+        r
+    }
+
+    fn group(key: &str, value: Option<AnyValue>, count: u64) -> LogCount {
+        LogCount {
+            labels: vec![(key.into(), value)],
+            count,
+        }
+    }
+
+    #[test]
+    fn counts_per_resource_attribute() {
+        let records = [service("api"), service("db"), service("api")];
+        assert_eq!(
+            count(&["service.name"], query(), &records).unwrap(),
+            vec![
+                group("service.name", Some(s("api")), 2),
+                group("service.name", Some(s("db")), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn record_attribute_wins_over_resource_attribute() {
+        let mut r = service("api");
+        r.attributes = vec![kv("service.name", s("override"))];
+        assert_eq!(
+            count(&["service.name"], query(), &[r]).unwrap(),
+            vec![group("service.name", Some(s("override")), 1)]
+        );
+    }
+
+    #[test]
+    fn missing_label_is_its_own_group() {
+        let records = [service("api"), record()];
+        assert_eq!(
+            count(&["host"], query(), &records).unwrap(),
+            vec![group("host", None, 2)]
+        );
+        assert_eq!(
+            count(&["region"], query(), &[record(), service("api")]).unwrap(),
+            vec![group("region", Some(s("eu")), 1), group("region", None, 1)]
+        );
+    }
+
+    #[test]
+    fn filters_decide_what_is_counted() {
+        let mut low = service("api");
+        low.severity_number = 5;
+        let mut unset = service("api");
+        unset.severity_number = 0;
+        let mut other = service("db");
+        other.attributes = vec![kv("k", s("z"))];
+        let records = [service("api"), low, unset, other];
+        let total = |q: Query| {
+            count(&[], q, &records)
+                .unwrap()
+                .first()
+                .map_or(0, |g| g.count)
+        };
+
+        assert_eq!(total(query()), 4);
+        assert_eq!(
+            total(Query {
+                service: Some("api".into()),
+                ..query()
+            }),
+            3
+        );
+        assert_eq!(
+            total(Query {
+                min_severity_number: Some(9),
+                ..query()
+            }),
+            2
+        );
+        assert_eq!(
+            total(Query {
+                text: Some("DISK".into()),
+                ..query()
+            }),
+            4
+        );
+        assert_eq!(total(attr("k", s("z"))), 1);
+    }
+
+    #[test]
+    fn the_101st_group_is_refused() {
+        let records: Vec<_> = (0..=MAX_LOG_GROUPS)
+            .map(|i| service(&i.to_string()))
+            .collect();
+        assert_eq!(
+            count(&["service.name"], query(), &records[..MAX_LOG_GROUPS])
+                .unwrap()
+                .len(),
+            MAX_LOG_GROUPS
+        );
+        assert!(matches!(
+            count(&["service.name"], query(), &records),
+            Err(QueryError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
+    fn no_records_gives_no_groups() {
+        assert!(count(&["service.name"], query(), &[]).unwrap().is_empty());
+        assert!(count(&[], query(), &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ungrouped_is_one_total_only_when_something_matched() {
+        let records = [service("api"), service("db")];
+        assert_eq!(
+            count(&[], query(), &records).unwrap(),
+            vec![LogCount {
+                labels: Vec::new(),
+                count: 2
+            }]
+        );
+        let none = Query {
+            service: Some("nope".into()),
+            ..query()
+        };
+        assert!(count(&[], none, &records).unwrap().is_empty());
     }
 }

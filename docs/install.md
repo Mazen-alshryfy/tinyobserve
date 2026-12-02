@@ -556,6 +556,22 @@ by = ["host"]
 state = "user"
 ```
 
+A log Monitor counts the log lines that match its filters. This one fires when a service logs at least one error in a Step, and keeps one Alert per service:
+
+```toml
+[[alerting.monitors]]
+name = "errors"
+interval_secs = 60
+connectors = ["phone"]
+condition = { comparison = ">=", threshold = 1 }
+
+[alerting.monitors.query]
+signal = "logs"
+min_severity = "error"
+by = ["service.name"]
+step_secs = 60
+```
+
 A webhook Connector looks like this:
 
 ```toml
@@ -598,11 +614,27 @@ A Monitor has these keys:
 - `no_data`: `true` by default. When `true`, a group with no data in a Step goes to `no_data` and sends a Notification. Set it to `false` to keep the previous state instead.
 - `connectors`: names of Connectors to notify. The list may be empty, and it is empty by default.
 - `condition`: required. A `comparison` (`>`, `>=`, `<` or `<=`) and a finite number `threshold`, both required.
-- `query.metric`: required. The metric name.
-- `query.aggregation`: required. One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`.
+- `query.signal`: `metrics` or `logs`. Metrics by default, so a query without it is a metric query.
 - `query.step_secs`: required. The width of one step, at least 1.
 - `query.by`: optional labels to group by. A label must not repeat.
-- `query.attributes`: optional table of attributes that a point must have. Values are strings, booleans or numbers.
+- `query.attributes`: optional table of attributes that a point or a log line must have. Values are strings, booleans or numbers.
+
+A metric Monitor also has:
+
+- `query.metric`: required. The metric name.
+- `query.aggregation`: required. One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`.
+
+A log Monitor also has these optional keys. Its value is the number of matching lines, so it has no aggregation. `no_data` is accepted and ignored.
+
+- `query.service`: the `service.name` resource attribute a line must have. Must not be empty.
+- `query.min_severity`: the lowest severity counted. One of `trace` (1), `debug` (5), `info` (9), `warn` (13), `error` (17) or `fatal` (21). A line without a severity never matches.
+- `query.text`: a case-insensitive text that the string body of a line must contain.
+
+A key of the other signal is refused, for example `aggregation` on a log Monitor:
+
+```
+alerting.monitors[0] unknown field `aggregation`, expected one of `service`, `min_severity`, `attributes`, `text`, `by`, `step_secs`
+```
 
 An invalid `[alerting]` section stops startup. The message starts with `alerting.` and names the setting, for example `alerting.monitors[0].connectors[0] "phone" is not a configured connector`.
 
@@ -616,11 +648,14 @@ A Monitor is evaluated every `interval_secs`. Each evaluation reads one Step: th
 - Only Steps that start after the Monitor was first tracked are judged for no data (the first evaluation after a start, a reload that adds the Monitor, or an edit of its query), so a restart or a new Monitor is not judged on a Step that began before it. A Monitor without `query.by` whose metric never reports goes to `no_data` at its first judged Step.
 - A grouped Alert that stays in `no_data` for 7 days is forgotten without notice, and its change history is kept. If the group returns, it is a new Alert. An Alert of a Monitor without `query.by` is never forgotten.
 - A failed query never means no data.
+- A log Monitor never goes to `no_data`. A Step with no matching line is a count of 0, and the condition judges it. Each group already known, including those restored after a restart, is judged with 0 when it has no line, so a firing group recovers and a `<` condition can fire. A log Monitor without `query.by` always judges its one Alert. The groups are kept until the Monitor is removed or its query is edited, and never forgotten by age, so avoid a `by` label with many values.
+- A log evaluation counts at most 100 groups. Beyond that it fails, and the Alerts stay unchanged: add filters or use fewer `by` labels. It reads every line of the Step that passes `min_severity`, so keep `step_secs` small and `min_severity` set on a busy service.
+- A line that arrives after its Step was evaluated is not counted, so keep `step_secs` above the export interval for logs too.
 - Points that arrive late can cause a false `no_data` followed by a recovery. Keep `step_secs` above the interval at which your sources export.
 - Alert states are stored in `alerting.sqlite` in `storage.data_dir`. Retention and the disk cap never delete this file, so include it in your backups. The count of matching Steps is kept in memory only, so after a restart a firing Alert stays firing, and an Alert that was about to fire can fire up to `for` minus 1 Steps later.
 - Removing or renaming a Monitor deletes its Alerts without notice. Changing its `query` does the same. Changing only the `condition`, `for`, `interval_secs` or `connectors` keeps the Alerts and restarts the count. A change of `query` made together with a restart is not detected, and the old Alerts stay.
 - A failed query or store write leaves the Alert unchanged and is retried at the next interval.
-- Evaluations queue behind searches, and a metric query that runs longer than 10 seconds is stopped.
+- Evaluations queue behind searches, and a metric query or a log count that runs longer than 10 seconds is stopped.
 
 Each state change is logged. The line is `alert {monitor} {group} {from} -> {to}`, for example `alert hot {"host":{"s":"a"}} ok -> firing`, or `alert hot {"host":{"s":"a"}} ok -> no_data`. The group is an encoded form of the label values and is stable but not meant for display. A failed evaluation logs `monitor {name} evaluation failed: {error}`.
 

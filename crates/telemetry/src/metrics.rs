@@ -354,7 +354,7 @@ fn labels_size(labels: &[(&str, Option<&AnyValue>)]) -> usize {
         .sum()
 }
 
-fn first_value<'a>(key: &str, lists: [&'a [KeyValue]; 2]) -> Option<&'a AnyValue> {
+pub(crate) fn first_value<'a>(key: &str, lists: [&'a [KeyValue]; 2]) -> Option<&'a AnyValue> {
     lists
         .iter()
         .find_map(|list| list.iter().find(|kv| kv.key == key))

@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
-use tinyobserve_telemetry::{AnyValue, KeyValue, MetricStore, Search};
+use tinyobserve_telemetry::{AnyValue, KeyValue, LogStore, MetricStore, Search};
 
-use crate::{Alert, AlertStore, Change, Config, Error, Monitor, State};
+use crate::{Alert, AlertStore, Change, Config, Error, Monitor, MonitorQuery, State};
 
 const NANOS: u64 = 1_000_000_000;
 const FORGET_AFTER: u64 = 7 * 24 * 3600 * NANOS;
@@ -38,7 +38,7 @@ pub struct Ticked {
     pub failures: Vec<(String, Error)>,
 }
 
-/// Evaluates monitors against metrics on each tick and records alert state changes.
+/// Evaluates monitors against metrics and logs on each tick and records alert state changes.
 pub struct Evaluator<M, A> {
     search: Search<M>,
     alerts: A,
@@ -46,7 +46,7 @@ pub struct Evaluator<M, A> {
     groups: HashMap<String, HashMap<String, Group>>,
 }
 
-impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
+impl<M: MetricStore + LogStore, A: AlertStore> Evaluator<M, A> {
     /// Loads the stored alerts so evaluation resumes from the saved states.
     pub async fn start(metrics: M, alerts: A) -> Result<Self, Error> {
         let mut groups: HashMap<String, HashMap<String, Group>> = HashMap::new();
@@ -196,7 +196,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
         started: u64,
         last_step_end: Option<u64>,
     ) -> Result<Option<Evaluation>, Error> {
-        let step = monitor.query.step_secs.saturating_mul(NANOS);
+        let step = monitor.query.step_secs().saturating_mul(NANOS);
         let Some(end) = now.checked_div(step).map(|n| n * step) else {
             return Ok(None);
         };
@@ -206,10 +206,6 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
         if last_step_end == Some(end) {
             return Ok(None);
         }
-        let result = self
-            .search
-            .metrics(monitor.query.to_metric_query(start, end))
-            .await?;
         let known = self.groups.get(&monitor.name);
         let mut done = Evaluation {
             step_end: end,
@@ -218,51 +214,98 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
             forgotten: Vec::new(),
         };
         let mut seen = HashSet::new();
+        let query = match &monitor.query {
+            MonitorQuery::Metrics(query) => query,
+            MonitorQuery::Logs(query) => {
+                let counts = self
+                    .search
+                    .log_counts(query.to_log_count_query(start, end))
+                    .await?;
+                for count in counts {
+                    let key = group_key(&count.labels);
+                    let value = count.count as f64;
+                    seen.insert(key.clone());
+                    judge(monitor, known, key, &count.labels, value, now, &mut done);
+                }
+                // A log group without lines counts 0 and stays tracked.
+                let mut absent: BTreeSet<String> = known
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, _)| key.clone())
+                    .filter(|key| !seen.contains(key))
+                    .collect();
+                if query.by.is_empty() && !seen.contains("{}") {
+                    absent.insert("{}".into());
+                }
+                for key in absent {
+                    let labels = labels_of(&key);
+                    judge(monitor, known, key, &labels, 0.0, now, &mut done);
+                }
+                return Ok(Some(done));
+            }
+        };
+        let result = self
+            .search
+            .metrics(query.to_metric_query(start, end))
+            .await?;
         for group in result.groups {
             let Some(value) = group.values.first().copied().flatten() else {
                 continue;
             };
             let key = group_key(&group.labels);
             seen.insert(key.clone());
-            let prev = known.and_then(|k| k.get(&key)).copied();
-            let (state, streak) = prev.map_or((State::Ok, 0), |p| (p.state, p.streak));
-            let (next, streak) = if monitor.condition.holds(value) {
-                let streak = streak.saturating_add(1);
-                let fires = state == State::Firing || streak >= monitor.for_evaluations;
-                (if fires { State::Firing } else { State::Ok }, streak)
-            } else {
-                (State::Ok, 0)
-            };
-            let changed = prev.is_none() || next != state;
-            if changed {
-                done.changes.push(Change {
-                    monitor: monitor.name.clone(),
-                    group: key.clone(),
-                    from: prev.map(|p| p.state),
-                    to: next,
-                    at_unix_nano: now,
-                    connectors: unique_connectors(monitor),
-                    labels: display_labels(&group.labels),
-                });
-            }
-            done.groups.push((
-                key,
-                Group {
-                    state: next,
-                    streak,
-                    since: if changed {
-                        now
-                    } else {
-                        prev.map_or(now, |p| p.since)
-                    },
-                },
-            ));
+            judge(monitor, known, key, &group.labels, value, now, &mut done);
         }
         if start >= started && monitor.no_data {
             self.judge_no_data(monitor, now, &seen, &mut done);
         }
         Ok(Some(done))
     }
+}
+
+/// Judges one group against the condition and records its new state in `done`.
+fn judge(
+    monitor: &Monitor,
+    known: Option<&HashMap<String, Group>>,
+    key: String,
+    labels: &[(String, Option<AnyValue>)],
+    value: f64,
+    now: u64,
+    done: &mut Evaluation,
+) {
+    let prev = known.and_then(|k| k.get(&key)).copied();
+    let (state, streak) = prev.map_or((State::Ok, 0), |p| (p.state, p.streak));
+    let (next, streak) = if monitor.condition.holds(value) {
+        let streak = streak.saturating_add(1);
+        let fires = state == State::Firing || streak >= monitor.for_evaluations;
+        (if fires { State::Firing } else { State::Ok }, streak)
+    } else {
+        (State::Ok, 0)
+    };
+    let changed = prev.is_none() || next != state;
+    if changed {
+        done.changes.push(Change {
+            monitor: monitor.name.clone(),
+            group: key.clone(),
+            from: prev.map(|p| p.state),
+            to: next,
+            at_unix_nano: now,
+            connectors: unique_connectors(monitor),
+            labels: display_labels(labels),
+        });
+    }
+    done.groups.push((
+        key,
+        Group {
+            state: next,
+            streak,
+            since: if changed {
+                now
+            } else {
+                prev.map_or(now, |p| p.since)
+            },
+        },
+    ));
 }
 
 impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
@@ -275,7 +318,7 @@ impl<M: MetricStore, A: AlertStore> Evaluator<M, A> {
         done: &mut Evaluation,
     ) {
         let known = self.groups.get(&monitor.name);
-        let grouped = !monitor.query.by.is_empty();
+        let grouped = !monitor.query.by().is_empty();
         let mut absent: BTreeSet<String> = known
             .into_iter()
             .flatten()
@@ -456,11 +499,12 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use tinyobserve_telemetry::{
-        Aggregation, MetricGroup, MetricName, MetricQuery, MetricResult, Point, QueryError,
+        Aggregation, Cursor, LogCount, LogCountQuery, LogRecord, MetricGroup, MetricName,
+        MetricQuery, MetricResult, Page, Point, Query, QueryError, Severity,
     };
 
     use super::*;
-    use crate::{Comparison, Condition, MonitorQuery};
+    use crate::{Comparison, Condition, LogMonitorQuery, MetricMonitorQuery};
 
     const S: u64 = NANOS;
 
@@ -468,7 +512,43 @@ mod tests {
     struct Metrics {
         queries: Arc<Mutex<Vec<MetricQuery>>>,
         groups: Arc<Mutex<Vec<MetricGroup>>>,
+        counts: Arc<Mutex<Vec<LogCount>>>,
+        count_queries: Arc<Mutex<Vec<LogCountQuery>>>,
         fail: Arc<AtomicBool>,
+    }
+
+    impl LogStore for Metrics {
+        fn append(
+            &self,
+            _: Vec<LogRecord>,
+        ) -> impl Future<Output = Result<(), tinyobserve_telemetry::Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn scan(
+            &self,
+            _: Query,
+            _: usize,
+            _: Option<Cursor>,
+        ) -> impl Future<Output = Result<Page, QueryError>> + Send {
+            std::future::ready(Ok(Page {
+                records: Vec::new(),
+                cursors: Vec::new(),
+                next: None,
+            }))
+        }
+
+        fn count(
+            &self,
+            query: LogCountQuery,
+        ) -> impl Future<Output = Result<Vec<LogCount>, QueryError>> + Send {
+            self.count_queries.lock().unwrap().push(query);
+            std::future::ready(if self.fail.load(Ordering::SeqCst) {
+                Err(QueryError::StorageUnavailable)
+            } else {
+                Ok(self.counts.lock().unwrap().clone())
+            })
+        }
     }
 
     impl MetricStore for Metrics {
@@ -567,13 +647,13 @@ mod tests {
     fn monitor(for_evaluations: u32) -> Monitor {
         Monitor {
             name: "hot".into(),
-            query: MonitorQuery {
+            query: MonitorQuery::Metrics(MetricMonitorQuery {
                 metric: "temp".into(),
                 attributes: Vec::new(),
                 by: vec!["host".into()],
                 aggregation: Aggregation::Max,
                 step_secs: 60,
-            },
+            }),
             condition: Condition {
                 comparison: Comparison::Gt,
                 threshold: 50.0,
@@ -583,6 +663,27 @@ mod tests {
             no_data: true,
             connectors: Vec::new(),
         }
+    }
+
+    fn metric_of(m: &Monitor) -> &MetricMonitorQuery {
+        let MonitorQuery::Metrics(q) = &m.query else {
+            panic!("not a metrics query");
+        };
+        q
+    }
+
+    fn metric_mut(m: &mut Monitor) -> &mut MetricMonitorQuery {
+        let MonitorQuery::Metrics(q) = &mut m.query else {
+            panic!("not a metrics query");
+        };
+        q
+    }
+
+    fn log_mut(m: &mut Monitor) -> &mut LogMonitorQuery {
+        let MonitorQuery::Logs(q) = &mut m.query else {
+            panic!("not a logs query");
+        };
+        q
     }
 
     fn config(monitors: Vec<Monitor>) -> Config {
@@ -663,7 +764,7 @@ mod tests {
         tick(&mut ev, &config(vec![m.clone()]), 125 * S);
         assert_eq!(
             *metrics.queries.lock().unwrap(),
-            [m.query.to_metric_query(60 * S, 120 * S)]
+            [metric_of(&m).to_metric_query(60 * S, 120 * S)]
         );
     }
 
@@ -849,7 +950,7 @@ mod tests {
             State::Firing
         );
 
-        m.query.by = vec!["host".into(), "zone".into()];
+        metric_mut(&mut m).by = vec!["host".into(), "zone".into()];
         tick(&mut ev, &config(vec![m]), 305 * S);
         assert_eq!(*alerts.forgotten.lock().unwrap(), ["hot"]);
     }
@@ -874,7 +975,7 @@ mod tests {
         assert!(alerts.recorded.lock().unwrap().is_empty());
         assert!(alerts.forgotten.lock().unwrap().is_empty());
 
-        m.query.by = vec!["host".into(), "zone".into()];
+        metric_mut(&mut m).by = vec!["host".into(), "zone".into()];
         tick(&mut ev, &config(vec![m]), 245 * S);
         assert_eq!(*alerts.forgotten.lock().unwrap(), ["hot"]);
         assert!(
@@ -901,7 +1002,7 @@ mod tests {
 
     fn ungrouped() -> Monitor {
         let mut m = monitor(1);
-        m.query.by = Vec::new();
+        metric_mut(&mut m).by = Vec::new();
         m
     }
 
@@ -1203,12 +1304,244 @@ mod tests {
         tick(&mut ev, &config(vec![m.clone()]), 125 * S);
         tick(&mut ev, &config(vec![m.clone()]), 245 * S);
         assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
-        m.query.metric = "other".into();
+        metric_mut(&mut m).metric = "other".into();
         let cfg = config(vec![m]);
         tick(&mut ev, &cfg, 605 * S);
         tick(&mut ev, &cfg, 665 * S);
         assert_eq!(alerts.recorded.lock().unwrap().len(), 1);
         tick(&mut ev, &cfg, 725 * S);
         assert_eq!(alerts.recorded.lock().unwrap().len(), 2);
+    }
+
+    fn log_monitor(for_evaluations: u32, by: &[&str]) -> Monitor {
+        Monitor {
+            name: "lines".into(),
+            query: MonitorQuery::Logs(LogMonitorQuery {
+                service: Some("api".into()),
+                min_severity: Some(Severity::Error),
+                attributes: Vec::new(),
+                text: None,
+                by: by.iter().map(|b| (*b).to_owned()).collect(),
+                step_secs: 60,
+            }),
+            condition: Condition {
+                comparison: Comparison::Gt,
+                threshold: 5.0,
+            },
+            interval_secs: 10,
+            for_evaluations,
+            no_data: true,
+            connectors: Vec::new(),
+        }
+    }
+
+    fn service_labels(service: &str) -> Vec<(String, Option<AnyValue>)> {
+        vec![(
+            "service.name".into(),
+            Some(AnyValue::String(service.into())),
+        )]
+    }
+
+    fn lines(service: &str, count: u64) -> LogCount {
+        LogCount {
+            labels: service_labels(service),
+            count,
+        }
+    }
+
+    fn total(count: u64) -> LogCount {
+        LogCount {
+            labels: Vec::new(),
+            count,
+        }
+    }
+
+    fn states(alerts: &Alerts) -> Vec<(String, Option<State>, State)> {
+        alerts
+            .recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| (c.group.clone(), c.from, c.to))
+            .collect()
+    }
+
+    #[test]
+    fn a_log_monitor_counts_the_last_step_and_honours_for() {
+        let (mut ev, metrics, alerts) = start(Alerts::default());
+        let m = log_monitor(2, &[]);
+        let cfg = config(vec![m.clone()]);
+        *metrics.counts.lock().unwrap() = vec![total(9)];
+        tick(&mut ev, &cfg, 125 * S);
+        assert_eq!(
+            *metrics.count_queries.lock().unwrap(),
+            [log_query(&m).to_log_count_query(60 * S, 120 * S)]
+        );
+        assert!(metrics.queries.lock().unwrap().is_empty());
+        tick(&mut ev, &cfg, 185 * S);
+        *metrics.counts.lock().unwrap() = vec![total(1)];
+        tick(&mut ev, &cfg, 245 * S);
+        assert_eq!(
+            states(&alerts),
+            [
+                ("{}".to_string(), None, State::Ok),
+                ("{}".to_string(), Some(State::Ok), State::Firing),
+                ("{}".to_string(), Some(State::Firing), State::Ok),
+            ]
+        );
+    }
+
+    fn log_query(m: &Monitor) -> &LogMonitorQuery {
+        let MonitorQuery::Logs(q) = &m.query else {
+            panic!("not a logs query");
+        };
+        q
+    }
+
+    #[test]
+    fn a_grouped_log_monitor_has_one_alert_per_group() {
+        let (mut ev, metrics, alerts) = start(Alerts::default());
+        *metrics.counts.lock().unwrap() = vec![lines("a", 9), lines("b", 1)];
+        let cfg = config(vec![log_monitor(1, &["service.name"])]);
+        let ticked = tick(&mut ev, &cfg, 125 * S);
+        assert_eq!(ticked.changes.len(), 2);
+        assert_eq!(
+            states(&alerts),
+            [
+                (group_key(&service_labels("a")), None, State::Firing),
+                (group_key(&service_labels("b")), None, State::Ok),
+            ]
+        );
+        assert_eq!(ticked.changes[0].labels, "service.name=a");
+    }
+
+    #[test]
+    fn an_absent_log_group_counts_zero_and_stays_tracked() {
+        for (comparison, threshold, expected) in [
+            (Comparison::Gt, 0.0, State::Ok),
+            (Comparison::Lt, 1.0, State::Firing),
+        ] {
+            let (mut ev, metrics, alerts) = start(Alerts::default());
+            let mut m = log_monitor(1, &["service.name"]);
+            m.condition = Condition {
+                comparison,
+                threshold,
+            };
+            let cfg = config(vec![m]);
+            *metrics.counts.lock().unwrap() = vec![lines("a", 3)];
+            tick(&mut ev, &cfg, 125 * S);
+            *metrics.counts.lock().unwrap() = Vec::new();
+            for step in 2..12 {
+                tick(&mut ev, &cfg, (step * 60 + 5) * S);
+            }
+            let key = group_key(&service_labels("a"));
+            assert_eq!(ev.groups["lines"][&key].state, expected);
+            assert_eq!(alerts.recorded.lock().unwrap().len(), 2);
+            assert!(
+                alerts
+                    .recorded
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|c| c.to != State::NoData)
+            );
+        }
+    }
+
+    #[test]
+    fn a_restored_log_group_without_lines_is_judged_zero() {
+        let key = group_key(&service_labels("a"));
+        let alerts = Alerts::default();
+        alerts.stored.lock().unwrap().push(Alert {
+            monitor: "lines".into(),
+            group: key.clone(),
+            state: State::Firing,
+            since_unix_nano: 1,
+            notification_failed: false,
+        });
+        let (mut ev, _, alerts) = start(alerts);
+        let mut m = log_monitor(1, &["service.name"]);
+        m.condition.threshold = 0.0;
+        tick(&mut ev, &config(vec![m]), 125 * S);
+        assert_eq!(states(&alerts), [(key, Some(State::Firing), State::Ok)]);
+    }
+
+    #[test]
+    fn a_log_monitor_never_goes_no_data_or_forgets_groups() {
+        for no_data in [true, false] {
+            for by in [&[][..], &["service.name"][..]] {
+                let (mut ev, metrics, alerts) = start(Alerts::default());
+                let mut m = log_monitor(1, by);
+                m.no_data = no_data;
+                let cfg = config(vec![m]);
+                let first = if by.is_empty() {
+                    total(9)
+                } else {
+                    lines("a", 9)
+                };
+                *metrics.counts.lock().unwrap() = vec![first];
+                tick(&mut ev, &cfg, 125 * S);
+                *metrics.counts.lock().unwrap() = Vec::new();
+                for days in [1, 3, 8, 9] {
+                    tick(&mut ev, &cfg, (days * 86_400 + 125) * S);
+                }
+                assert!(
+                    alerts
+                        .recorded
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|c| c.to != State::NoData)
+                );
+                assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
+                assert_eq!(ev.groups["lines"].len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn an_ungrouped_log_monitor_without_lines_compares_zero() {
+        for (comparison, threshold, expected) in [
+            (Comparison::Lt, 1.0, State::Firing),
+            (Comparison::Gt, 5.0, State::Ok),
+        ] {
+            let (mut ev, _, alerts) = start(Alerts::default());
+            let mut m = log_monitor(1, &[]);
+            m.condition = Condition {
+                comparison,
+                threshold,
+            };
+            tick(&mut ev, &config(vec![m]), 125 * S);
+            assert_eq!(states(&alerts), [("{}".to_string(), None, expected)]);
+            assert_eq!(alerts.recorded.lock().unwrap()[0].labels, "");
+        }
+    }
+
+    #[test]
+    fn changing_the_signal_or_a_log_filter_forgets_the_alerts() {
+        type Edit = fn(&mut LogMonitorQuery);
+        let changes: [Edit; 6] = [
+            |q| q.service = Some("db".into()),
+            |q| q.min_severity = Some(Severity::Warn),
+            |q| q.text = Some("boom".into()),
+            |q| q.attributes = vec![("k".into(), AnyValue::Int(1))],
+            |q| q.by = vec!["host".into()],
+            |q| q.step_secs = 120,
+        ];
+        for change in changes {
+            let (mut ev, _, alerts) = start(Alerts::default());
+            let mut m = log_monitor(1, &[]);
+            tick(&mut ev, &config(vec![m.clone()]), 125 * S);
+            change(log_mut(&mut m));
+            tick(&mut ev, &config(vec![m]), 245 * S);
+            assert_eq!(*alerts.forgotten.lock().unwrap(), ["lines"]);
+        }
+        let (mut ev, _, alerts) = start(Alerts::default());
+        tick(&mut ev, &config(vec![log_monitor(1, &[])]), 125 * S);
+        let mut metrics = monitor(1);
+        metrics.name = "lines".into();
+        tick(&mut ev, &config(vec![metrics]), 245 * S);
+        assert_eq!(*alerts.forgotten.lock().unwrap(), ["lines"]);
+        assert!(alerts.forgotten_groups.lock().unwrap().is_empty());
     }
 }
