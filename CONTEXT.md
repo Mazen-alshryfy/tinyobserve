@@ -9,7 +9,7 @@ One of the three kinds of telemetry: logs, metrics or traces.
 _Avoid_: data type, telemetry type
 
 **Batch**:
-One OTLP export request for one Signal. A Batch is acknowledged only after its data is durably stored. Metric points and spans that cannot be stored are set aside and counted in a 200 reply.
+One OTLP export request for one Signal. A Batch is acknowledged only after its data is durably stored. A retried Batch is stored once: rows a day file already committed for it are skipped. Metric points and spans that cannot be stored are set aside and counted in a 200 reply.
 _Avoid_: payload, chunk
 
 **Query**:
