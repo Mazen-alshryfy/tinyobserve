@@ -53,9 +53,11 @@ pub enum Panel {
     Timeseries(TimeseriesPanel),
     /// The newest log lines that match a filter.
     Logs(LogsPanel),
+    /// One number per Group over the whole time range.
+    Value(TimeseriesPanel),
 }
 
-/// A metric drawn as lines over time.
+/// The title and metric Query of a metric Panel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimeseriesPanel {
@@ -140,7 +142,7 @@ pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardErro
         }
         for (j, panel) in dashboard.panels.iter().enumerate() {
             match panel {
-                Panel::Timeseries(panel) => {
+                Panel::Timeseries(panel) | Panel::Value(panel) => {
                     if panel.title.as_deref() == Some("") {
                         return Err(refuse(format!("panels[{j}].title"), "must not be empty"));
                     }
@@ -484,6 +486,48 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&dashboard("a", Some(q))).unwrap(),
             r#"{"name":"a","title":"T","range":"1h","panels":[{"kind":"timeseries","title":null,"query":{"metric":"m","aggregation":"sum","by":["route"],"attributes":{"ok":true}}}]}"#
+        );
+    }
+
+    #[test]
+    fn a_value_panel_parses() {
+        let found = parse(&format!("{HEAD}{}", PANEL.replace("timeseries", "value"))).unwrap();
+        let Panel::Value(panel) = &found[0].panels[0] else {
+            panic!("value")
+        };
+        assert_eq!(panel.query.metric, "m");
+        assert_eq!(panel.query.aggregation, Aggregation::Rate);
+        assert_eq!(validate_dashboards(&found), Ok(()));
+    }
+
+    #[test]
+    fn a_value_panel_is_validated_and_serialized() {
+        let mut q = query();
+        q.metric.clear();
+        let mut d = dashboard("a", None);
+        d.panels.push(Panel::Value(TimeseriesPanel {
+            title: None,
+            query: q,
+        }));
+        assert_eq!(
+            refusal(&[d]),
+            "dashboards[0].panels[0].query.metric must not be empty"
+        );
+        let panel = Panel::Value(TimeseriesPanel {
+            title: None,
+            query: query(),
+        });
+        assert_eq!(
+            serde_json::to_string(&panel).unwrap(),
+            r#"{"kind":"value","title":null,"query":{"metric":"m","aggregation":"sum","by":[],"attributes":{}}}"#
+        );
+    }
+
+    #[test]
+    fn a_value_panel_refuses_unknown_fields() {
+        rejected(
+            &format!("{}bogus = 1\n", PANEL.replace("timeseries", "value")),
+            "dashboards[0].panels[0] unknown field",
         );
     }
 }

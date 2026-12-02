@@ -33,7 +33,7 @@ window.makeChart = (() => {
     group.sample.style.borderTop = `var(--chart-line) ${DASH_STYLES[group.slot % 3]} ${on ? `var(--color-series-${group.slot + 1})` : "transparent"}`;
   }
 
-  return (box) => {
+  return Object.assign((box) => {
     let view = null;
     let plot = null;
 
@@ -202,5 +202,5 @@ window.makeChart = (() => {
         box.hidden = true;
       },
     };
-  };
+  }, { fmt, unitLabel, groupName });
 })();

@@ -16,6 +16,7 @@ window.routeDashboards = (() => {
   const libs = () => Promise.all([load("/uplot.js", LIB_ERROR), load("/charts.js", LIB_ERROR)]);
   const TEXT = {
     timeseries: ["Loading chart…", "No data", "Can't load this chart"],
+    value: ["Loading value…", "No data", "Can't load this value"],
     logs: ["Loading logs…", "No logs found", "Can't load these logs"],
   };
   function heading(panel) {
@@ -100,7 +101,8 @@ window.routeDashboards = (() => {
 
   function buildCard(panel, i) {
     const title = Object.assign(el("h2", "", heading(panel)), { id: `panel-${i}-title`, tabIndex: -1 });
-    const card = el("section", "panel");
+    const value = panel.kind === "value";
+    const card = el("section", value ? "panel value-panel" : "panel");
     card.setAttribute("aria-labelledby", title.id);
     const [loadingText, emptyText, errorText] = TEXT[panel.kind];
     const loading = el("p", "status", loadingText);
@@ -109,7 +111,8 @@ window.routeDashboards = (() => {
     const error = Object.assign(el("div", "error-panel"), { hidden: true });
     const retry = Object.assign(el("button", "button", "Try again"), { type: "button" });
     error.append(el("h3", "", errorText), el("p"), retry);
-    const box = Object.assign(el("div", "panel-chart"), { hidden: true });
+    const box = Object.assign(value ? el("ul", "tiles") : el("div", "panel-chart"), { hidden: true });
+    if (value) box.setAttribute("role", "list");
     card.append(title, loading, notice, error, box);
     const p = { panel, card, loading, notice, error, box, chart: null, state: "loading" };
     if (panel.kind === "logs") logsCard(p, title);
@@ -150,6 +153,7 @@ window.routeDashboards = (() => {
     if (state === "empty" || state === "failed") {
       p.chart?.clear();
       p.list?.replaceChildren();
+      p.box.hidden = true;
     }
     if (state !== "ok" && p.note) p.note.hidden = true;
   }
@@ -164,46 +168,55 @@ window.routeDashboards = (() => {
     setState(p, "failed");
   }
 
+  async function metricData(p, win, from, stepMs, signal) {
+    const q = p.panel.query;
+    const request = {
+      name: q.metric,
+      start_unix_nano: nanos(from),
+      end_unix_nano: nanos(win.end),
+      step_nanos: nanos(stepMs),
+      aggregation: q.aggregation,
+    };
+    if (Object.keys(q.attributes).length) request.attributes = q.attributes;
+    if (q.by.length) request.by = q.by;
+    const response = await post("/api/metrics/query", request, signal);
+    if (response.status === 401) {
+      controller.abort();
+      showSignin(flag() ? SESSION_ENDED : "");
+      return "aborted";
+    }
+    if (!response.ok) {
+      const text = await sentence(response);
+      if (signal.aborted) return "aborted";
+      fail(p, text);
+      return "failed";
+    }
+    const data = await response.json();
+    const metrics = await Promise.race([win.units, new Promise((done) => setTimeout(() => done([]), UNITS_WAIT_MS))]);
+    if (signal.aborted) return "aborted";
+    if (!data.groups.length) {
+      const range = between(nanos(win.start), nanos(win.end));
+      p.notice.lastChild.textContent = `Nothing recorded for ${q.metric} between ${range}. Try a wider time range.`;
+      setState(p, "empty");
+      return "ok";
+    }
+    const hits = metrics.filter((metric) => metric.name === q.metric);
+    return { data, unit: hits.length === 1 ? hits[0].unit : "" };
+  }
+
   const KINDS = {
     async timeseries(p, win, signal) {
       const { query: q, title } = p.panel;
-      const request = {
-        name: q.metric,
-        start_unix_nano: nanos(win.from),
-        end_unix_nano: nanos(win.end),
-        step_nanos: nanos(win.step * 1000),
-        aggregation: q.aggregation,
-      };
-      if (Object.keys(q.attributes).length) request.attributes = q.attributes;
-      if (q.by.length) request.by = q.by;
-      const response = await post("/api/metrics/query", request, signal);
-      if (response.status === 401) {
-        controller.abort();
-        showSignin(flag() ? SESSION_ENDED : "");
-        return "aborted";
-      }
-      if (!response.ok) {
-        const text = await sentence(response);
-        if (signal.aborted) return "aborted";
-        fail(p, text);
-        return "failed";
-      }
-      const data = await response.json();
-      const metrics = await Promise.race([win.units, new Promise((done) => setTimeout(() => done([]), UNITS_WAIT_MS))]);
-      if (data.groups.length) await libs();
+      const got = await metricData(p, win, win.from, win.step * 1000, signal);
+      if (typeof got === "string") return got;
+      await libs();
       if (signal.aborted) return "aborted";
-      if (!data.groups.length) {
-        const range = between(nanos(win.start), nanos(win.end));
-        p.notice.lastChild.textContent = `Nothing recorded for ${q.metric} between ${range}. Try a wider time range.`;
-        setState(p, "empty");
-        return "ok";
-      }
-      const hits = metrics.filter((metric) => metric.name === q.metric);
+      const { data, unit } = got;
       p.chart ??= window.makeChart(p.box);
       p.chart.show(data, {
         name: q.metric,
         title,
-        unit: hits.length === 1 ? hits[0].unit : "",
+        unit,
         agg: q.aggregation,
         aggText: AGG[q.aggregation],
         by: q.by,
@@ -211,6 +224,32 @@ window.routeDashboards = (() => {
         when: win.when,
         span: [win.start, win.end],
       });
+      setState(p, "ok");
+      return "ok";
+    },
+    async value(p, win, signal) {
+      const { query: q } = p.panel;
+      const got = await metricData(p, win, win.start, win.end - win.start, signal);
+      if (typeof got === "string") return got;
+      await load("/charts.js", LIB_ERROR);
+      if (signal.aborted) return "aborted";
+      const unit = makeChart.unitLabel(got.unit, q.aggregation);
+      const tiles = got.data.groups.map((g) => {
+        const tile = el("li", "tile");
+        if (q.by.length) tile.append(el("span", "tile-label", makeChart.groupName(g.labels, q.metric)));
+        const text = el("p", "tile-value");
+        const v = g.values[0];
+        if (v === null) {
+          text.append(el("span", "", "No data"));
+        } else {
+          text.append(Math.abs(v) >= 1e3 && Math.abs(v) < 1e4 ? String(Math.round(v)) : makeChart.fmt(v, ""));
+          if (unit) text.append(" ", el("span", "", unit));
+        }
+        tile.append(text);
+        return tile;
+      });
+      p.box.replaceChildren(...tiles);
+      p.box.hidden = false;
       setState(p, "ok");
       return "ok";
     },
@@ -316,7 +355,17 @@ window.routeDashboards = (() => {
     body.form.hidden = false;
     applyRange(found);
     cards = found.panels.map(buildCard);
-    body.grid.replaceChildren(...cards.map((p) => p.card));
+    const nodes = [];
+    for (const p of cards) {
+      if (p.panel.kind !== "value") {
+        nodes.push(p.card);
+        continue;
+      }
+      let row = nodes.at(-1);
+      if (!row?.classList.contains("tile-row")) nodes.push((row = el("div", "tile-row")));
+      row.append(p.card);
+    }
+    body.grid.replaceChildren(...nodes);
     body.grid.hidden = !cards.length;
     if (cards.length) {
       reload();
