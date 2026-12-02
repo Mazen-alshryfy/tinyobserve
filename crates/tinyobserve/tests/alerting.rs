@@ -14,8 +14,9 @@ use prost::Message;
 use serde_json::Value;
 use tinyobserve_telemetry_otlp::any_value::Value as Wire;
 use tinyobserve_telemetry_otlp::{
-    AnyValue, ExportMetricsServiceRequest, Gauge, KeyValue, Metric, NumberDataPoint, Resource,
-    ResourceMetrics, ScopeMetrics, metric, number_data_point,
+    AnyValue, ExportLogsServiceRequest, ExportMetricsServiceRequest, Gauge, KeyValue, LogRecord,
+    Metric, NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ScopeLogs, ScopeMetrics,
+    metric, number_data_point,
 };
 
 mod common;
@@ -130,6 +131,44 @@ impl Server {
             &body,
         );
         assert_eq!(status, 200);
+    }
+
+    /// Ingests one log line every 0.1 s over `[from, from + secs)`.
+    fn ingest_logs(&self, service: &str, severity_number: i32, from: u64, secs: u64) {
+        let records: Vec<_> = (0..secs * 10)
+            .map(|n| LogRecord {
+                time_unix_nano: from + n * SEC / 10,
+                severity_number,
+                body: string("a line"),
+                ..Default::default()
+            })
+            .collect();
+        for batch in records.chunks(200) {
+            let body = ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs {
+                    resource: Some(Resource {
+                        attributes: vec![attr("service.name", string(service))],
+                    }),
+                    scope_logs: vec![ScopeLogs {
+                        scope: None,
+                        log_records: batch.to_vec(),
+                    }],
+                }],
+            }
+            .encode_to_vec();
+            let length = body.len().to_string();
+            let (status, _) = exchange(
+                self.ingest,
+                "/v1/logs",
+                &[
+                    ("authorization", "Bearer secret"),
+                    ("content-type", "application/x-protobuf"),
+                    ("content-length", &length),
+                ],
+                &body,
+            );
+            assert_eq!(status, 200);
+        }
     }
 
     fn alerts(&self, headers: &[(&str, &str)]) -> (u16, Value) {
@@ -832,4 +871,40 @@ fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
         p.to_lowercase()
             .contains(&format!("authorization: bearer {TOKEN}"))
     }));
+}
+
+#[test]
+fn a_log_monitor_fires_on_errors_and_recovers_when_they_stop() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_logs");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
+    server.reload(|config| {
+        format!(
+            "{config}\n[[alerting.monitors]]\nname = \"errors\"\ninterval_secs = 1\ncondition = {{ comparison = \">=\", threshold = 1 }}\nquery = {{ signal = \"logs\", service = \"api\", min_severity = \"error\", by = [\"service.name\"], step_secs = 1 }}\n"
+        )
+    });
+
+    // Short windows: the errors stop soon after the alert fires, so recovery is quick.
+    let feed_logs = || {
+        let from = now_nanos() - SEC;
+        server.ingest_logs("api", 17, from, 5);
+        server.ingest_logs("api", 9, from, 5);
+        server.ingest_logs("db", 17, from, 5);
+    };
+    let api = "\"service.name\":{\"s\":\"api\"}";
+    let mut unexpected = false;
+    let mut watch = |line: &str| {
+        let ours = line.starts_with("alert errors ");
+        unexpected |= ours && (line.ends_with("-> no_data") || line.contains("\"s\":\"db\""));
+        ours && line.contains(api)
+    };
+    until_seen(&server, feed_logs, |line| {
+        (watch(line) && line.ends_with("ok -> firing")).then_some(())
+    });
+    let recovered = server.wait_for(common::TIMEOUT, |line| {
+        (watch(line) && line.ends_with("firing -> ok")).then_some(())
+    });
+    assert!(recovered.is_some(), "the alert never recovered");
+    assert!(!unexpected, "an errors alert went no_data or concerned db");
 }
