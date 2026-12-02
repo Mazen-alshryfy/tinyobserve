@@ -120,6 +120,11 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
             Some(name) => format!("missing setting `{name}`"),
             None => "missing setting".to_string(),
         }
+    } else if rest.trim()
+        == "does not apply to log Monitors, which count 0 when no line matches: remove it"
+    {
+        "no_data does not apply to log Monitors, which count 0 when no line matches: remove it"
+            .to_string()
     } else if rest.starts_with("unknown field") {
         "unknown setting".to_string()
     } else if rest.starts_with("unknown variant") {
@@ -515,6 +520,20 @@ mod tests {
             "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\nconnectors = [\"nope\"]\ncondition = { comparison = \">\", threshold = 1 }\nquery = { metric = \"x\", aggregation = \"avg\", step_secs = 60 }",
         );
         assert!(parse_err(&text).contains("alerting.monitors[0].connectors[0]"));
+    }
+
+    #[test]
+    fn no_data_on_a_log_monitor_keeps_its_reason() {
+        let text = with_alerting(
+            "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\nno_data = false\ncondition = { comparison = \">\", threshold = 1 }\nquery = { signal = \"logs\", step_secs = 60 }",
+        );
+        let err = parse_err(&text);
+        assert!(
+            err.ends_with(
+                ": no_data does not apply to log Monitors, which count 0 when no line matches: remove it (setting `alerting.monitors[0].no_data`)"
+            ),
+            "{err}"
+        );
     }
 
     #[test]

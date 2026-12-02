@@ -46,8 +46,8 @@ pub struct Monitor {
     /// Consecutive evaluations the condition must hold before firing, at least 1. Set as `for`.
     #[serde(rename = "for", default = "one")]
     pub for_evaluations: u32,
-    /// Whether a group without data moves to `no_data`. A log monitor ignores it: a group without
-    /// matching lines counts 0.
+    /// Whether a group without data moves to `no_data`. A log monitor refuses it at load: a group
+    /// without matching lines counts 0.
     #[serde(default = "yes")]
     pub no_data: bool,
     /// Names of the connectors notified on a state change.

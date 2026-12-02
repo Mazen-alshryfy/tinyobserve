@@ -79,7 +79,11 @@ pub(crate) fn monitors<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Monitor>, 
         .into_iter()
         .enumerate()
         .map(|(i, mut entry)| {
+            let has_no_data = entry.contains_key("no_data");
             if let Some(serde_json::Value::Object(query)) = entry.get_mut("query") {
+                if has_no_data && query.get("signal").is_some_and(|s| s == "logs") {
+                    return Err(D::Error::custom(format!("alerting.monitors[{i}].no_data does not apply to log Monitors, which count 0 when no line matches: remove it")));
+                }
                 query.entry("signal").or_insert_with(|| "metrics".into());
             }
             Monitor::deserialize(serde_json::Value::Object(entry))
@@ -249,6 +253,22 @@ threshold = 1.5
             );
         }
         assert!(refusal(&LOGS.replace("\"error\"", "\"loud\"")).contains("loud"));
+    }
+
+    #[test]
+    fn no_data_is_refused_on_a_log_monitor() {
+        for value in ["true", "false"] {
+            let text = LOGS.replace(
+                "interval_secs = 30",
+                &format!("interval_secs = 30\nno_data = {value}"),
+            );
+            assert_eq!(
+                refusal(&text),
+                "alerting.monitors[0].no_data does not apply to log Monitors, which count 0 when no line matches: remove it"
+            );
+        }
+        let metric = LEGACY.replace("interval_secs = 60", "interval_secs = 60\nno_data = false");
+        assert!(!toml::from_str::<Config>(&metric).unwrap().monitors[0].no_data);
     }
 
     #[test]

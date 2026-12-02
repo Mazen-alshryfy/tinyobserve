@@ -195,6 +195,21 @@ fn an_invalid_log_monitor_stops_startup() {
     );
 }
 
+#[test]
+fn no_data_on_a_log_monitor_stops_startup() {
+    let dir = tmp("config_log_monitor_no_data");
+    let alerting = "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\nno_data = false\ncondition = { comparison = \">\", threshold = 1 }\nquery = { signal = \"logs\", step_secs = 60 }\n";
+    let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), alerting);
+    let out = run(&config);
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr
+            .contains("no_data does not apply to log Monitors"),
+        "{}",
+        out.stderr
+    );
+}
+
 const WEBHOOK_ENTRY: &str = "[[alerting.connectors]]\ntype = \"webhook\"\nname = \"h\"\n";
 
 #[test]
@@ -378,6 +393,23 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     hangup();
     let line = next_line_containing(&lines, "config reload failed");
     assert!(line.contains("`bogus`"), "{line}");
+
+    let no_data_log = "[[alerting.monitors]]\nname = \"l\"\ninterval_secs = 60\nno_data = false\ncondition = { comparison = \">\", threshold = 1 }\nquery = { signal = \"logs\", step_secs = 60 }\n";
+    write(
+        connector("token_env = \"TINYOBSERVE_TEST_TOKEN\"")
+            + &monitor("m", "c")
+            + &monitor("n", "c")
+            + no_data_log,
+    );
+    hangup();
+    let line = next_line_containing(&lines, "config reload failed");
+    assert!(
+        line.contains("keeping monitors: 2, connectors: 1"),
+        "{line}"
+    );
+    if !line.contains("no_data does not apply to log Monitors") {
+        next_line_containing(&lines, "no_data does not apply to log Monitors");
+    }
 
     let alive = child.try_wait().unwrap().is_none();
     assert!(alive, "the process died on SIGHUP");
