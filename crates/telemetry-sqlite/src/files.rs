@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 #[cfg(all(feature = "fault-injection", debug_assertions))]
 use crate::FAKE_DISK_USAGE;
 use crate::days::{day_index, day_name};
-use crate::schema::{METRICS_SCHEMA, SCHEMA, TRACES_SCHEMA};
+use crate::schema::{BATCHES_SCHEMA, METRICS_SCHEMA, SCHEMA, TRACES_SCHEMA};
 use crate::{
     Dropped, DroppedOldest, Error, Job, NANOS_PER_DAY, Read, STATEMENT_DEADLINE, SqliteLogStore,
     SqliteStore,
@@ -362,6 +362,7 @@ impl SqliteStore {
         conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0))?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.execute_batch(schema)?;
+        conn.execute_batch(BATCHES_SCHEMA)?;
         self.connections.insert(key, conn);
         Ok(())
     }
