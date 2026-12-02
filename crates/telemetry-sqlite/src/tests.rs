@@ -3368,3 +3368,61 @@ fn an_interrupted_count_times_out_and_the_reader_survives() {
     let empty = block_on(telemetry::MetricStore::names(&store, 5 * DAY, 6 * DAY, 10));
     assert!(empty.unwrap().is_empty());
 }
+
+#[test]
+#[ignore = "cost measurement, run with --release --ignored --nocapture"]
+fn count_logs_cost() {
+    const STEP: u64 = 10_000_000;
+    let dir = temp_dir("count_logs_cost");
+    let mut store = SqliteStore::open(&dir).unwrap();
+    let resources: Vec<Arc<[KeyValue]>> = ["api", "db", "web"]
+        .map(|service| {
+            Arc::from(vec![
+                kv("service.name", Some(AnyValue::String(service.into()))),
+                kv("host.name", Some(AnyValue::String("host-1".into()))),
+            ])
+        })
+        .to_vec();
+    let records: Vec<_> = (0..360_000u64)
+        .map(|n| {
+            let mut r = record(DAY + n * STEP, &resources[n as usize % 3]);
+            r.severity_number = if n % 20 == 0 { 17 } else { 9 };
+            r.body = Some(AnyValue::String(format!("{n:0>8} {}", "x".repeat(111))));
+            r.attributes = vec![
+                kv("http.status", Some(AnyValue::Int(200))),
+                kv("path", Some(AnyValue::String("/v1/items".into()))),
+                kv("user", Some(AnyValue::String(format!("u{}", n % 50)))),
+            ];
+            r
+        })
+        .collect();
+    for batch in records.chunks(1000) {
+        store.append(batch).unwrap();
+    }
+    let last = records.last().unwrap().time_unix_nano;
+
+    for (filtered, label) in [(true, "service+severity"), (false, "no filters")] {
+        for seconds in [60, 300, 3600] {
+            let mut query = log_count_query(last + 1 - seconds * 1_000_000_000, last + 1, &[]);
+            if filtered {
+                query.query.service = Some("api".into());
+                query.query.min_severity_number = Some(17);
+                query.by = vec!["service.name".into()];
+            }
+            let mut millis = Vec::new();
+            let mut matched = 0;
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let groups = store.reader().count_logs(&query, || false).unwrap();
+                millis.push(started.elapsed().as_secs_f64() * 1000.0);
+                matched = groups.iter().map(|g| g.count).sum::<u64>();
+            }
+            millis.sort_by(f64::total_cmp);
+            println!(
+                "{label}: window {seconds}s, rows {}, matched {matched}, median {:.1} ms",
+                seconds * 100,
+                millis[1]
+            );
+        }
+    }
+}
