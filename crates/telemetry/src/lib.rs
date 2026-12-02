@@ -379,6 +379,15 @@ impl<S> Ingest<S> {
     pub fn counts(&self) -> Arc<IngestCounts> {
         Arc::clone(&self.counts)
     }
+
+    /// Refuses with `Error::DiskFull`, counted, while the gate is full, so a caller can skip reading a Batch.
+    pub fn refuse_if_full(&self) -> Result<(), Error> {
+        if self.gate.is_full() {
+            self.counts.refused(&Error::DiskFull);
+            return Err(Error::DiskFull);
+        }
+        Ok(())
+    }
 }
 
 impl<S: MetricStore> Ingest<S> {
@@ -1418,6 +1427,18 @@ mod tests {
         let _ = poll_ready(failed.metrics(vec![point(1, 0)], 0, 9));
         let _ = poll_ready(failed.metrics(vec![point(1, 0)], 0, 9));
         assert_eq!(refused_counts(&failed.counts()), [0, 0, 2, 0]);
+    }
+
+    #[test]
+    fn refusing_early_counts_a_disk_full_batch() {
+        let closed = Ingest::new(MetricFake::default(), DiskGate::default());
+        assert!(matches!(closed.refuse_if_full(), Err(Error::DiskFull)));
+        assert!(matches!(closed.refuse_if_full(), Err(Error::DiskFull)));
+        assert_eq!(refused_counts(&closed.counts()), [2, 0, 0, 0]);
+
+        let open = Ingest::new(MetricFake::default(), DiskGate::open());
+        assert!(open.refuse_if_full().is_ok());
+        assert_eq!(refused_counts(&open.counts()), [0; 4]);
     }
 
     #[test]
