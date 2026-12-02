@@ -2253,6 +2253,32 @@ fn traces_come_newest_first_whatever_the_insert_order() {
 }
 
 #[test]
+fn trace_search_gives_each_trace_its_cursor() {
+    let r = attrs("svc");
+    let (_, store) = trace_store(
+        "ts_cursors",
+        vec![
+            tspan(1, 1, 40, 41, 0, &r),
+            tspan(2, 1, 30, 31, 0, &r),
+            tspan(3, 1, 20, 21, 0, &r),
+            tspan(4, 1, 10, 11, 0, &r),
+        ],
+    );
+
+    let page = store
+        .search_traces(&tquery(0, 100), 10, None, WIDE, || false)
+        .unwrap();
+    assert_eq!(page.cursors.len(), page.traces.len());
+    for (summary, cursor) in page.traces.iter().zip(&page.cursors) {
+        assert_eq!(cursor.time_unix_nano, summary.start_unix_nano);
+    }
+    let rest = store
+        .search_traces(&tquery(0, 100), 10, Some(page.cursors[0]), WIDE, || false)
+        .unwrap();
+    assert_eq!(trace_ids(&[rest]), [2, 3, 4]);
+}
+
+#[test]
 fn equal_rowids_across_days_page_without_gap_or_duplicate() {
     let r = attrs("svc");
     let (_, store) = trace_store(
