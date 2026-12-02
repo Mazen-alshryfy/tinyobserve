@@ -16,13 +16,6 @@ pub struct Config {
     pub alerting: tinyobserve_alerting::Config,
 }
 
-const MOVED_KEYS: [(&str, &str, &str); 4] = [
-    ("listen", "ingest.listen", "ingest"),
-    ("ingest_tokens", "ingest.tokens", "ingest"),
-    ("read_timeout_secs", "ingest.read_timeout_secs", "ingest"),
-    ("data_dir", "storage.data_dir", "storage"),
-];
-
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path)
@@ -38,12 +31,6 @@ impl Config {
         text: &str,
         env: impl Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
-        let table: toml::Table = toml::from_str(text).map_err(|err| parse_error(text, err))?;
-        for (old, new, section) in MOVED_KEYS {
-            if table.contains_key(old) {
-                anyhow::bail!("`{old}` moved: set `{new}` in the [{section}] section");
-            }
-        }
         let config: Self = toml::from_str(text).map_err(|err| parse_error(text, err))?;
         config.ingest.validate()?;
         config.telemetry.validate()?;
@@ -486,45 +473,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_listen_names_its_new_place() {
+    fn old_flat_keys_are_unknown_keys() {
+        let err = parse_err("ingest_tokens = [\"secret-abc\"]\nlisten = \"127.0.0.1:0\"\n");
         assert_eq!(
-            parse_err("listen = \"127.0.0.1:1\""),
-            "`listen` moved: set `ingest.listen` in the [ingest] section"
-        );
-    }
-
-    #[test]
-    fn legacy_ingest_tokens_names_its_new_place() {
-        assert_eq!(
-            parse_err("ingest_tokens = [\"a\"]"),
-            "`ingest_tokens` moved: set `ingest.tokens` in the [ingest] section"
-        );
-    }
-
-    #[test]
-    fn legacy_read_timeout_names_its_new_place() {
-        assert_eq!(
-            parse_err("read_timeout_secs = 5"),
-            "`read_timeout_secs` moved: set `ingest.read_timeout_secs` in the [ingest] section"
-        );
-    }
-
-    #[test]
-    fn legacy_data_dir_names_its_new_place() {
-        assert_eq!(
-            parse_err("data_dir = \"/d\""),
-            "`data_dir` moved: set `storage.data_dir` in the [storage] section"
-        );
-    }
-
-    #[test]
-    fn old_integration_config_names_the_ingest_section() {
-        let text = "listen = \"127.0.0.1:0\"\ndata_dir = \"/tmp/data\"\ningest_tokens = [\"secret\", \"other\"]\nread_timeout_secs = 60\n";
-        let message = parse_err(text);
-        assert!(message.contains("[ingest]"));
-        assert_eq!(
-            message,
-            "`listen` moved: set `ingest.listen` in the [ingest] section"
+            err,
+            "invalid config at line 1: unknown setting (setting `ingest_tokens`)"
         );
     }
 
