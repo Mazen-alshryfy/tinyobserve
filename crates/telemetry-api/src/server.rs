@@ -12,12 +12,12 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-use tinyobserve_telemetry::{LogStore, MetricStore, QueryError, Search, TraceStore};
+use tinyobserve_telemetry::{Dashboard, LogStore, MetricStore, QueryError, Search, TraceStore};
 
 use crate::config::Config;
 use crate::metrics::{encode_metrics, encode_names, parse_metrics_request, parse_names_request};
@@ -38,6 +38,7 @@ struct State<S> {
     search: Search<S>,
     permits: Arc<Semaphore>,
     assets: Option<Assets>,
+    dashboards: Vec<u8>,
 }
 
 pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
@@ -45,10 +46,11 @@ pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
     search: Search<S>,
     assets: Option<Assets>,
     alerts: L,
+    dashboards: Vec<Dashboard>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     eprintln!("api listening on {}", listener.local_addr()?);
-    run(listener, config, search, assets, alerts).await
+    run(listener, config, search, assets, alerts, dashboards).await
 }
 
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -76,13 +78,23 @@ pub async fn run<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
     search: Search<S>,
     assets: Option<Assets>,
     alerts: L,
+    dashboards: Vec<Dashboard>,
 ) -> std::io::Result<()> {
+    #[derive(Serialize)]
+    struct Listing<'a> {
+        dashboards: &'a [Dashboard],
+    }
+    let dashboards = serde_json::to_vec(&Listing {
+        dashboards: &dashboards,
+    })
+    .map_err(std::io::Error::other)?;
     let read_timeout = Duration::from_secs(config.read_timeout_secs);
     let state = Arc::new(State {
         config,
         search,
         permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         assets,
+        dashboards,
     });
     let alerts = Arc::new(alerts);
     loop {
@@ -122,6 +134,7 @@ async fn handle<S: LogStore + MetricStore + TraceStore, L: Alerts>(
         "/api/traces/search" => traces_search(state, request).await,
         "/api/traces/get" => traces_get(state, request).await,
         "/api/alerts" => alert_states(state, alerts, request).await,
+        "/api/dashboards" => dashboard_definitions(state, request).await,
         "/api/session" => session(state, request).await,
         _ => {
             if request.method() == Method::GET
@@ -391,6 +404,13 @@ async fn alert_states<S, L: Alerts>(
             error(StatusCode::INTERNAL_SERVER_ERROR, "alerts failed")
         }
         Err(_) => unavailable("alerts timed out"),
+    }
+}
+
+async fn dashboard_definitions<S>(state: &State<S>, request: Request<Incoming>) -> Reply {
+    match read_request(state, request).await {
+        Ok(_) => json(StatusCode::OK, state.dashboards.clone()),
+        Err(reply) => reply,
     }
 }
 

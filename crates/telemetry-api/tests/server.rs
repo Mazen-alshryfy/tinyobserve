@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tinyobserve_telemetry::{
-    AnyValue, Cursor, Error, KeyValue, LogCount, LogCountQuery, LogRecord, LogStore, MetricGroup,
-    MetricName, MetricNameKind, MetricQuery, MetricResult, MetricStore, Page, Point, Query,
-    QueryError, Search, Span, Trace, TracePage, TraceQuery, TraceRoot, TraceStore, TraceSummary,
+    Aggregation, AnyValue, Cursor, Dashboard, Error, KeyValue, LogCount, LogCountQuery, LogRecord,
+    LogStore, MetricGroup, MetricName, MetricNameKind, MetricQuery, MetricResult, MetricStore,
+    Page, Panel, PanelQuery, Point, Query, QueryError, Scalar, Search, Span, TimeRange,
+    TimeseriesPanel, Trace, TracePage, TraceQuery, TraceRoot, TraceStore, TraceSummary,
 };
 use tinyobserve_telemetry_api::{Alerts, AlertsError, Assets, Config, MAX_BODY_BYTES, run};
 
@@ -249,6 +250,22 @@ fn start_with(
     assets: Option<Assets>,
     alerts: impl Alerts,
 ) -> SocketAddr {
+    start_with_dashboards(
+        read_timeout_secs,
+        search_timeout_secs,
+        assets,
+        alerts,
+        Vec::new(),
+    )
+}
+
+fn start_with_dashboards(
+    read_timeout_secs: u64,
+    search_timeout_secs: u64,
+    assets: Option<Assets>,
+    alerts: impl Alerts,
+    dashboards: Vec<Dashboard>,
+) -> SocketAddr {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
@@ -264,7 +281,15 @@ fn start_with(
                     read_timeout_secs,
                     search_timeout_secs,
                 };
-                let _ = run(listener, config, Search::new(Fake), assets, alerts).await;
+                let _ = run(
+                    listener,
+                    config,
+                    Search::new(Fake),
+                    assets,
+                    alerts,
+                    dashboards,
+                )
+                .await;
             });
     });
     receiver.recv().unwrap()
@@ -1258,6 +1283,83 @@ fn alerts_that_never_answer_time_out() {
     assert_eq!(response.status, 503);
     assert_eq!(response.error(), "alerts timed out");
     assert_eq!(response.header("retry-after"), Some("1"));
+}
+
+const DASHBOARDS: &str = "/api/dashboards";
+const NO_DASHBOARDS: &[u8] = br#"{"dashboards":[]}"#;
+
+fn start_with_a_dashboard() -> SocketAddr {
+    let panel = Panel::Timeseries(TimeseriesPanel {
+        title: None,
+        query: PanelQuery {
+            metric: "m".into(),
+            aggregation: Aggregation::P95,
+            by: vec!["route".into()],
+            attributes: [("ok".to_string(), Scalar::Bool(true))].into(),
+        },
+    });
+    let dashboard = |name: &str| Dashboard {
+        name: name.into(),
+        title: "T".into(),
+        range: TimeRange::Hours6,
+        panels: vec![panel.clone()],
+    };
+    start_with_dashboards(
+        LONG_TIMEOUT_SECS,
+        LONG_TIMEOUT_SECS,
+        None,
+        FakeAlerts(Ok(NO_ALERTS.to_vec())),
+        vec![dashboard("a"), dashboard("b")],
+    )
+}
+
+#[test]
+fn dashboards_with_bearer_return_the_definitions_in_config_order() {
+    let addr = start_with_a_dashboard();
+    let response = post_to(DASHBOARDS, addr, &[AUTH, JSON], "");
+    assert_eq!(response.status, 200);
+    let panel = r#"{"kind":"timeseries","title":null,"query":{"metric":"m","aggregation":"p95","by":["route"],"attributes":{"ok":true}}}"#;
+    let one =
+        |name: &str| format!(r#"{{"name":"{name}","title":"T","range":"6h","panels":[{panel}]}}"#);
+    assert_eq!(
+        String::from_utf8(response.body.clone()).unwrap(),
+        format!(r#"{{"dashboards":[{},{}]}}"#, one("a"), one("b"))
+    );
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+}
+
+#[test]
+fn dashboards_with_session_cookie_are_accepted() {
+    let addr = start_with_a_dashboard();
+    let cookie = session_cookie(&login(addr, "secret"));
+    let response = post_to(DASHBOARDS, addr, &[JSON, ("cookie", &cookie)], "");
+    assert_eq!(response.status, 200);
+}
+
+#[test]
+fn dashboards_without_token_or_with_unknown_token_are_401() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    for headers in [vec![JSON], vec![("authorization", "Bearer wrong"), JSON]] {
+        let response = post_to(DASHBOARDS, addr, &headers, "");
+        assert_eq!(response.status, 401);
+        assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+    }
+}
+
+#[test]
+fn dashboards_need_post_and_json() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    assert_eq!(exchange(addr, "GET", DASHBOARDS, &[AUTH], b"").status, 405);
+    assert_eq!(post_to(DASHBOARDS, addr, &[AUTH], "").status, 415);
+}
+
+#[test]
+fn no_dashboards_gives_an_empty_list() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = post_to(DASHBOARDS, addr, &[AUTH, JSON], "");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, NO_DASHBOARDS);
 }
 
 const SEARCH: &str = "/api/logs/search";
