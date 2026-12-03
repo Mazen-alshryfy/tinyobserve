@@ -3,11 +3,11 @@ use hyper::header::{AUTHORIZATION, HeaderValue, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tinyobserve_telemetry::{LogStore, MetricStore};
+use tinyobserve_telemetry::{LogStore, MetricStore, TraceStore};
 
 use super::{
-    Reply, State, error, get_metric_tags, json, list_metric_names, query_metrics, read_request,
-    search_logs, unauthorized,
+    Reply, State, error, get_metric_tags, get_trace, json, list_metric_names, query_metrics,
+    read_request, search_logs, search_traces, unauthorized,
 };
 
 const VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
@@ -57,7 +57,7 @@ struct Text<'a> {
     text: &'a str,
 }
 
-pub(super) async fn handle<S: LogStore + MetricStore>(
+pub(super) async fn handle<S: LogStore + MetricStore + TraceStore>(
     state: &State<S>,
     request: Request<Incoming>,
 ) -> Reply {
@@ -177,7 +177,7 @@ fn invalid_params(id: &Value, message: &str) -> Reply {
     failure(StatusCode::OK, id, INVALID_PARAMS, message)
 }
 
-async fn dispatch<S: LogStore + MetricStore>(
+async fn dispatch<S: LogStore + MetricStore + TraceStore>(
     state: &State<S>,
     id: &Value,
     method: &str,
@@ -198,7 +198,7 @@ async fn dispatch<S: LogStore + MetricStore>(
         "ping" => success(id, json!({})),
         "tools/list" => success(
             id,
-            json!({"tools": [tool(), metric_names_tool(), metric_tags_tool(), metric_query_tool()]}),
+            json!({"tools": [tool(), traces_tool(), trace_tool(), metric_names_tool(), metric_tags_tool(), metric_query_tool()]}),
         ),
         "tools/call" => {
             let name = params.remove("name");
@@ -210,6 +210,8 @@ async fn dispatch<S: LogStore + MetricStore>(
             let encoded = serde_json::to_vec(&arguments).unwrap_or_default();
             let reply = match name.as_ref().and_then(Value::as_str) {
                 Some(TOOL) => search_logs(state, &encoded).await,
+                Some("search_traces") => search_traces(state, &encoded).await,
+                Some("get_trace") => get_trace(state, &encoded).await,
                 Some(METRIC_NAMES) => list_metric_names(state, &encoded).await,
                 Some(METRIC_TAGS) => get_metric_tags(state, &encoded).await,
                 Some(METRIC_QUERY) => query_metrics(state, &encoded).await,
@@ -263,6 +265,55 @@ fn tool() -> Value {
                 },
                 "limit": {"type": ["integer", "null"], "minimum": 1},
                 "cursor": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$"},
+            },
+        },
+    })
+}
+
+fn traces_tool() -> Value {
+    let nanos = nanos_schema();
+    let optional_nanos = json!({"oneOf": [
+        {"type": "integer", "minimum": 0},
+        {"type": "string", "pattern": "^[0-9]+$"},
+        {"type": "null"},
+    ]});
+    json!({
+        "name": "search_traces",
+        "description": "Search traces, newest first. Takes the same fields and returns the same response as POST /api/traces/search. Times are nanoseconds since the Unix epoch, as integers or decimal strings. operation is the span name. Pass next_cursor back as cursor to read the next page. Models do not know the current time, so compute it.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["start_unix_nano", "end_unix_nano"],
+            "properties": {
+                "start_unix_nano": nanos,
+                "end_unix_nano": nanos,
+                "service": {"type": ["string", "null"]},
+                "operation": {"type": ["string", "null"]},
+                "min_duration_nanos": optional_nanos,
+                "attributes": {
+                    "type": "object",
+                    "additionalProperties": {"type": ["string", "number", "boolean"]},
+                },
+                "errors_only": {"type": "boolean"},
+                "limit": {"type": ["integer", "null"], "minimum": 1},
+                "cursor": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$"},
+            },
+        },
+    })
+}
+
+fn trace_tool() -> Value {
+    json!({
+        "name": "get_trace",
+        "description": "Get one trace with every span. Takes the same fields and returns the same response as POST /api/traces/get.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["trace_id"],
+            "properties": {
+                "trace_id": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"},
             },
         },
     })
