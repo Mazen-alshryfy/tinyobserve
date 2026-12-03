@@ -79,7 +79,8 @@ impl LogStore for Fake {
 }
 
 const BROKEN_NAMES_START: u64 = 7;
-const HUGE_TAGS: &str = "metric has too many series to list over this range, pick a shorter range";
+const HUGE_TAGS: &str =
+    "metric has too many series or tag values to list over this range, pick a shorter range";
 
 impl MetricStore for Fake {
     fn append(&self, _: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send {

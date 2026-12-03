@@ -388,7 +388,7 @@ curl -s -X POST http://127.0.0.1:8080/api/metrics/tags \
 }
 ```
 
-`series` counts each distinct Series once, even when it is stored in several day files. `kind` is `resource` or `point`, and a key present as both is listed twice. `value_count` is the full number of distinct values, and `values` holds at most 20 of them, the ones carried by the most Series first. Tags are sorted by `value_count`, largest first, then by key. Like the names, the result has day file granularity: a Series is counted when it is stored in any UTC day file that overlaps the range. Values use the same JSON rendering as the labels of a group. A metric with too many distinct values gets a 400 response with `metric has too many series to list over this range, pick a shorter range`, at about 16 MiB of working memory. An empty name and a bad range are refused as for `/api/metrics/query`.
+`series` counts each distinct Series once, even when it is stored in several day files. `kind` is `resource` or `point`, and a key present as both is listed twice. `value_count` is the full number of distinct values, and `values` holds at most 20 of them, the ones carried by the most Series first. Tags are sorted by `value_count`, largest first, then by key. Like the names, the result has day file granularity: a Series is counted when it is stored in any UTC day file that overlaps the range. Values use the same JSON rendering as the labels of a group. A metric with too many distinct values gets a 400 response with `metric has too many series or tag values to list over this range, pick a shorter range`, at about 16 MiB of working memory. An empty name and a bad range are refused as for `/api/metrics/query`.
 
 ### Check timonier's traces
 

@@ -406,7 +406,7 @@ impl SqliteStore {
                 }
                 if bytes > max_bytes {
                     return Err(QueryError::InvalidQuery(
-                        "metric has too many series to list over this range, pick a shorter range",
+                        "metric has too many series or tag values to list over this range, pick a shorter range",
                     )
                     .into());
                 }
