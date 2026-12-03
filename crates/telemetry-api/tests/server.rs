@@ -1382,8 +1382,8 @@ fn mcp_call(addr: SocketAddr, params: &Value) -> Response {
     post_to("/mcp", addr, &[AUTH, JSON], &body.to_string())
 }
 
-fn list_monitors(addr: SocketAddr) -> (bool, String) {
-    let reply = mcp_call(addr, &serde_json::json!({"name": "list_monitors"})).json();
+fn call_tool(addr: SocketAddr, name: &str) -> (bool, String) {
+    let reply = mcp_call(addr, &serde_json::json!({"name": name})).json();
     let result = &reply["result"];
     (
         result["isError"].as_bool().unwrap(),
@@ -1401,7 +1401,7 @@ fn list_monitors_returns_the_alerts_body() {
         FakeAlerts(Ok(body.to_vec())),
     );
     let rest = post_to(ALERTS, addr, &[AUTH, JSON], "");
-    let (is_error, text) = list_monitors(addr);
+    let (is_error, text) = call_tool(addr, "list_monitors");
     assert!(!is_error);
     assert_eq!(text.as_bytes(), rest.body);
     assert_eq!(text.as_bytes(), body);
@@ -1417,14 +1417,14 @@ fn list_monitors_failures_are_tool_errors() {
     );
     let rest = post_to(ALERTS, failing, &[AUTH, JSON], "");
     assert_eq!(
-        list_monitors(failing),
+        call_tool(failing, "list_monitors"),
         (true, String::from_utf8(rest.body).unwrap())
     );
 
     let pending = start_with(LONG_TIMEOUT_SECS, 1, None, PendingAlerts);
     let rest = post_to(ALERTS, pending, &[AUTH, JSON], "");
     assert_eq!(
-        list_monitors(pending),
+        call_tool(pending, "list_monitors"),
         (true, String::from_utf8(rest.body).unwrap())
     );
 }
@@ -1437,13 +1437,15 @@ fn list_monitors_takes_no_arguments() {
 }
 
 #[test]
-fn tools_list_has_a_read_only_list_monitors() {
+fn tools_list_has_read_only_monitor_and_dashboard_tools() {
     let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
     let listed = post_to("/mcp", addr, &[AUTH, JSON], body).json();
     let tools = listed["result"]["tools"].as_array().unwrap();
-    let tool = tools.iter().find(|tool| tool["name"] == "list_monitors");
-    assert_eq!(tool.unwrap()["annotations"]["readOnlyHint"], true);
+    for name in ["list_monitors", "list_dashboards"] {
+        let tool = tools.iter().find(|tool| tool["name"] == name);
+        assert_eq!(tool.unwrap()["annotations"]["readOnlyHint"], true);
+    }
 }
 
 const DASHBOARDS: &str = "/api/dashboards";
@@ -1505,27 +1507,18 @@ fn dashboards_follow_the_live_source() {
     assert_eq!(names(&post_to(DASHBOARDS, addr, &[AUTH, JSON], "")), ["c"]);
 }
 
-fn list_dashboards(addr: SocketAddr) -> (bool, String) {
-    let reply = mcp_call(addr, &serde_json::json!({"name": "list_dashboards"})).json();
-    let result = &reply["result"];
-    (
-        result["isError"].as_bool().unwrap(),
-        result["content"][0]["text"].as_str().unwrap().to_owned(),
-    )
-}
-
 #[test]
 fn list_dashboards_returns_the_live_dashboards_body() {
     let (addr, source) = start_with_live_dashboards();
     let rest = post_to(DASHBOARDS, addr, &[AUTH, JSON], "");
-    let (is_error, text) = list_dashboards(addr);
+    let (is_error, text) = call_tool(addr, "list_dashboards");
     assert!(!is_error);
     assert_eq!(text.as_bytes(), rest.body);
     assert!(text.contains(r#""metric":"m""#));
 
     source.send_replace(vec![dashboard("c")]);
     let rest = post_to(DASHBOARDS, addr, &[AUTH, JSON], "");
-    let (_, text) = list_dashboards(addr);
+    let (_, text) = call_tool(addr, "list_dashboards");
     assert_eq!(text.as_bytes(), rest.body);
     let listed: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(listed["dashboards"][0]["name"], "c");
@@ -1537,16 +1530,6 @@ fn list_dashboards_takes_no_arguments() {
     let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
     let params = serde_json::json!({"name": "list_dashboards", "arguments": {"x": 1}});
     assert_eq!(mcp_call(addr, &params).json()["error"]["code"], -32602);
-}
-
-#[test]
-fn tools_list_has_a_read_only_list_dashboards() {
-    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-    let listed = post_to("/mcp", addr, &[AUTH, JSON], body).json();
-    let tools = listed["result"]["tools"].as_array().unwrap();
-    let tool = tools.iter().find(|tool| tool["name"] == "list_dashboards");
-    assert_eq!(tool.unwrap()["annotations"]["readOnlyHint"], true);
 }
 
 #[test]
