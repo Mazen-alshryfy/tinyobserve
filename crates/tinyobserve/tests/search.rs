@@ -515,7 +515,7 @@ impl Server {
         serde_json::from_slice(&response.body).unwrap()
     }
 
-    fn metric_names(&self, start: u64, end: u64) -> Vec<(String, String, String)> {
+    fn metric_names(&self, start: u64, end: u64) -> Vec<(String, String, String, u64)> {
         let body = json!({
             "start_unix_nano": start.to_string(),
             "end_unix_nano": end.to_string(),
@@ -530,7 +530,12 @@ impl Server {
             .iter()
             .map(|m| {
                 let field = |key: &str| m[key].as_str().unwrap().to_owned();
-                (field("name"), field("kind"), field("unit"))
+                (
+                    field("name"),
+                    field("kind"),
+                    field("unit"),
+                    m["series"].as_u64().unwrap(),
+                )
             })
             .collect()
     }
@@ -784,7 +789,7 @@ fn names_are_sorted_and_have_day_granularity() {
             gauge_of("alpha", vec![point(base + 10 * SEC)]),
         ],
     );
-    let entry = |name: &str| (name.to_owned(), "gauge".to_owned(), "1".to_owned());
+    let entry = |name: &str| (name.to_owned(), "gauge".to_owned(), "1".to_owned(), 1);
     assert_eq!(
         server.metric_names(base - DAY, base + DAY),
         [entry("alpha"), entry("mid"), entry("zeta")]
@@ -862,7 +867,7 @@ fn names_report_kind_and_unit() {
         ],
     );
     let entry =
-        |name: &str, kind: &str, unit: &str| (name.to_owned(), kind.to_owned(), unit.to_owned());
+        |name: &str, kind: &str, unit: &str| (name.to_owned(), kind.to_owned(), unit.to_owned(), 1);
     assert_eq!(
         server.metric_names(base - DAY, base + DAY),
         [
