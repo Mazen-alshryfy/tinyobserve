@@ -27,13 +27,13 @@ impl Quantile {
 }
 
 impl TryFrom<f64> for Quantile {
-    type Error = &'static str;
+    type Error = QueryError;
 
     fn try_from(value: f64) -> Result<Self, Self::Error> {
         if (0.0..=1.0).contains(&value) {
             Ok(Self(value + 0.0))
         } else {
-            Err(QUANTILE_RANGE)
+            Err(QueryError::InvalidQuery(QUANTILE_RANGE))
         }
     }
 }
@@ -1999,7 +1999,8 @@ mod tests {
             assert!(Quantile::try_from(ok).is_ok());
         }
         for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
-            assert_eq!(Quantile::try_from(bad), Err(QUANTILE_RANGE));
+            let err = Quantile::try_from(bad).unwrap_err();
+            assert!(matches!(err, QueryError::InvalidQuery(QUANTILE_RANGE)));
         }
         let zero = Quantile::try_from(-0.0).unwrap();
         assert!(zero.value().is_sign_positive());
