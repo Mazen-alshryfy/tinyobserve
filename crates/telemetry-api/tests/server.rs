@@ -1297,6 +1297,7 @@ fn dashboard(name: &str) -> Dashboard {
             by: vec!["route".into()],
             attributes: [("ok".to_string(), Scalar::Bool(true))].into(),
         },
+        thresholds: None,
     });
     Dashboard {
         name: name.into(),

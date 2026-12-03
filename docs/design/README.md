@@ -4,7 +4,7 @@ The web UI is static HTML, CSS and plain JavaScript embedded in the binary. Ther
 
 ## Constraints
 
-- One HTML page with an always-loaded stylesheet and script (`index.html`, `app.css`, `app.js`), plus per-page assets that load only where they are used: the vendored chart library `uplot.js` (uPlot, MIT, about 51 KB) and `charts.js` (the chart region: legend, readout, data table, one instance per chart box) on `/metrics`, `traces.js` with `traces.css` on `/traces`, and `dashboards.js` with `dashboards.css` on `/dashboards`. The always-loaded files, with `favicon.svg`, stay under 60 KB before compression (61,440 B in the test; 54,653 B today). `charts.js` has its own cap of 12 KiB (8,764 B today). `traces.js` and `traces.css` have their own cap of 40 KiB (35,633 B today). `dashboards.js` and `dashboards.css` have their own cap of 24 KiB together (20,837 B today). They are separate so that logs and metrics do not download the trace view, as with uPlot. The hard ceiling from story #7 is a few hundred KB.
+- One HTML page with an always-loaded stylesheet and script (`index.html`, `app.css`, `app.js`), plus per-page assets that load only where they are used: the vendored chart library `uplot.js` (uPlot, MIT, about 51 KB) and `charts.js` (the chart region: legend, readout, data table, one instance per chart box) on `/metrics`, `traces.js` with `traces.css` on `/traces`, and `dashboards.js` with `dashboards.css` on `/dashboards`. The always-loaded files, with `favicon.svg`, stay under 60 KB before compression (61,440 B in the test; 54,653 B today). `charts.js` has its own cap of 12 KiB (8,764 B today). `traces.js` and `traces.css` have their own cap of 40 KiB (35,633 B today). `dashboards.js` and `dashboards.css` have their own cap of 24 KiB together (22,052 B today). They are separate so that logs and metrics do not download the trace view, as with uPlot. The hard ceiling from story #7 is a few hundred KB.
 - No web fonts, icon fonts, images or CDN. Use the system font stacks below and text labels instead of icons.
 - No animation and no transition. Nothing needs `prefers-reduced-motion` handling as a result.
 - The page works from 320 CSS px wide up to wide desktop screens, and at 200% zoom.
@@ -32,6 +32,7 @@ A raw color, size or spacing value in a rule is a defect. Add a token here first
 | `--color-sev-info` | `#1d4ed8` | `#93b4ff` | INFO label |
 | `--color-sev-warn` | `#8a4b00` | `#f0b45a` | WARN label |
 | `--color-sev-error` | `#b3261e` | `#ff8a80` | ERROR label, FATAL badge background |
+| `--color-ok` | `#17753a` | `#6dd58c` | OK level of a Dashboard value tile |
 | `--color-on-sev-error` | `#ffffff` | `#121418` | FATAL label text |
 | `--color-series-1` | `#0b57d0` | `#8ab4f8` | Chart line, slot 1 |
 | `--color-series-2` | `#b45309` | `#f0b45a` | Chart line, slot 2 |
@@ -54,6 +55,7 @@ Measured contrast (WCAG 2.1 relative luminance):
 | danger on bg / surface | 6.5 / 5.9 | 8.1 / 7.2 |
 | sev-low, info, warn, error on surface (lowest) | 5.9 | 7.2 |
 | on-sev-error on sev-error | 6.5 | 8.1 |
+| ok on surface | 5.2 | 9.0 |
 | border on bg / surface (UI component, needs 3:1) | 3.9 / 3.6 | 4.8 / 4.2 |
 | series 1 to 8 on surface (lowest) | 4.5 | 7.1 |
 
