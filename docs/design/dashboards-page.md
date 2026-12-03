@@ -438,7 +438,7 @@ Hints for the architect: `Panel::Value` and `validate_dashboards` in `telemetry`
 |---|---|---|---|
 | Loading definitions | Nothing under the `<h1>` | "Loading dashboards…" | unchanged |
 | List, some Dashboards | The list | "2 dashboards." / "1 dashboard." | unchanged |
-| List, zero Dashboards | Notice "No dashboards yet" / "Dashboards are defined in the tinyobserve config file. See the commented example in deploy/config.example.toml, then restart tinyobserve." | empty | unchanged |
+| List, zero Dashboards | Notice "No dashboards yet" / "Dashboards are defined in the tinyobserve config file. See the commented example in deploy/config.example.toml, then reload tinyobserve." | empty | unchanged |
 | Unknown `name` | Notice "Dashboard not found" / "No dashboard is named {name} in the config. It may have been renamed." plus the "All dashboards" link | empty | unchanged |
 | Definitions failed | Error panel `role="alert"`, heading "Can't load the dashboards", the shared sentence for the response, "Try again" | "The dashboards did not load." | panel heading |
 | Panels loading | Cards as above | "Loading 3 panels…" | unchanged |
@@ -518,7 +518,7 @@ Hints for the architect to verify:
 
 ## Out of scope
 
-Reload, thresholds on `timeseries` Panels, the Variable, auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels and a Variable control in the range row. The `logs` Panel is specified below (story #184).
+Thresholds on `timeseries` Panels, the Variable, auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels and a Variable control in the range row. The `logs` Panel is specified below (story #184).
 
 ## Logs Panel
 

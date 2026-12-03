@@ -777,7 +777,7 @@ Run:
 sudo systemctl reload tinyobserve
 ```
 
-This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section. The whole file is checked, so an error in any section fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors and Connectors stay in place.
+This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section and the new `[[dashboards]]`. The whole file is checked, so an error in any section fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
 
 Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
 
@@ -832,7 +832,7 @@ A `value` Panel takes the same fields as a `timeseries` Panel. Its number follow
 
 A `value` Panel can also set `thresholds`. The keys are `warn` and `critical` (set at least one) and `worse`, which is `"higher"` (the default) or `"lower"`. The limits are in the unit of the raw query result, seconds in the example and per second for `rate`, before any `k`, `M` or `G` prefix. A value that reaches a limit counts as crossing it. The tile shows OK, Warning or Critical as text and as a coloured bar. Startup is refused, with a message that names the setting, for `thresholds` on a `timeseries` Panel, for neither limit, for a limit that is not finite, and for limits in the wrong order: `warn` must be below `critical` when higher is worse, and above it when lower is worse.
 
-An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. A change to a Dashboard needs `sudo systemctl restart tinyobserve`, because a reload does not apply it.
+An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. An invalid Dashboard in a reload keeps the previous Dashboards and logs the same setting. To apply a change to a Dashboard, run `sudo systemctl reload tinyobserve`.
 
 ## 8. Upgrade
 

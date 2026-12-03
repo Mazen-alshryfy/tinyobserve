@@ -79,6 +79,7 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (alerting, live_alerting) = watch::channel(Arc::new(config.alerting));
+    let (dashboards, live_dashboards) = watch::channel(config.dashboards);
     let path = PathBuf::from(path);
     runtime.spawn(async move {
         while hangups.recv().await.is_some() {
@@ -89,9 +90,10 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
                 .and_then(|loaded| loaded);
             match loaded {
                 Ok(new) => {
-                    let new = Arc::new(new.alerting);
-                    eprintln!("config reloaded ({})", counts(&new));
-                    alerting.send_replace(new);
+                    let alerts = Arc::new(new.alerting);
+                    eprintln!("config reloaded ({})", counts(&alerts));
+                    alerting.send_replace(alerts);
+                    dashboards.send_replace(new.dashboards);
                 }
                 Err(err) => eprintln!(
                     "config reload failed, keeping {}: {err}",
@@ -214,7 +216,6 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("cannot listen on ingest.listen {ingest_addr}: {err}"))
     };
     let watched = store.clone();
-    let dashboards = config.dashboards;
     let servers = async move {
         match config.api {
             Some(api) => {
@@ -225,7 +226,7 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
                         Search::new(store),
                         assets(),
                         alert_list,
-                        dashboards,
+                        live_dashboards,
                     )
                     .await
                     .map_err(|err| anyhow::anyhow!("cannot listen on api.listen {api_addr}: {err}"))
