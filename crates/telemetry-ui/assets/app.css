@@ -630,7 +630,9 @@ h2 {
 }
 
 .table-box th,
-.table-box td {
+.table-box td,
+.tag-values th,
+.tag-values td {
   padding: var(--space-1) var(--space-3);
   border-bottom: 1px solid var(--color-border);
   font-size: var(--text-small);
@@ -638,13 +640,53 @@ h2 {
   white-space: nowrap;
 }
 
-.table-box td {
+.table-box td,
+.tag-values td {
   font-family: var(--font-mono);
 }
 
 .table-box th:first-child,
-.table-box caption {
+.table-box caption,
+.tag-values th:first-child,
+.tag-values td:first-child {
   text-align: left;
+}
+
+.tags {
+  margin-top: var(--space-5);
+}
+
+.tags h2 {
+  font-weight: var(--weight-bold);
+}
+
+.tags ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tags[aria-busy="true"] ul {
+  opacity: 0.6;
+}
+
+.tags summary {
+  flex-wrap: wrap;
+  gap: 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.tag-key {
+  font-family: var(--font-mono);
+}
+
+.tag-values {
+  border-collapse: collapse;
+}
+
+.tag-values td:first-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .end-note {
