@@ -1016,7 +1016,7 @@ $("tags-list").addEventListener("click", (event) => {
   if (!button) return;
   const { key, line } = button.dataset;
   const keep = $("attributes").value.split("\n").filter((row) => row.trim() && (!row.includes("=") || row.slice(0, row.indexOf("=")).trim() !== key));
-  if (button.getAttribute("aria-pressed") !== "true") keep.push(line);
+  if (parseAttrs($("attributes").value).attrs?.[key] !== parseAttrs(line).attrs[key]) keep.push(line);
   $("attributes").value = keep.join("\n");
   $("more-filters").open = true;
   updateSummary();
