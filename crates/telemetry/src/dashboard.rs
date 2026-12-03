@@ -188,7 +188,17 @@ pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardErro
             if values.is_empty() {
                 return Err(refuse("variable.values".into(), "must not be empty"));
             }
-            if let Some(k) = (0..values.len()).find(|&k| values[..k].contains(&values[k])) {
+            // The URL carries the value as text, so values that print alike are repeats.
+            let text: Vec<String> = values
+                .iter()
+                .map(|v| match v {
+                    Scalar::Bool(v) => v.to_string(),
+                    Scalar::Int(v) => v.to_string(),
+                    Scalar::Double(v) => v.to_string(),
+                    Scalar::String(v) => v.clone(),
+                })
+                .collect();
+            if let Some(k) = (0..text.len()).find(|&k| text[..k].contains(&text[k])) {
                 return Err(refuse(
                     format!("variable.values[{k}]"),
                     "repeats an earlier entry",
@@ -477,6 +487,10 @@ mod tests {
             refusal(&[with("env", vec![s("x"), s("y"), s("x")])]),
             "dashboards[0].variable.values[2] repeats an earlier entry"
         );
+        assert_eq!(
+            refusal(&[with("env", vec![s("3"), Scalar::Int(3)])]),
+            "dashboards[0].variable.values[1] repeats an earlier entry"
+        );
     }
 
     #[test]
@@ -500,6 +514,7 @@ mod tests {
             Panel::Timeseries(TimeseriesPanel {
                 title: None,
                 query: query(),
+                thresholds: None,
             }),
             Panel::Logs(LogsPanel {
                 title: None,
