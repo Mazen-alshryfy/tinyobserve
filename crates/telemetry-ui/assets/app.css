@@ -671,12 +671,27 @@ h2 {
 }
 
 .tags summary {
-  flex-wrap: wrap;
-  gap: 0 var(--space-2);
+  display: block;
+  position: relative;
+  padding-left: calc(1rem + var(--space-2));
   overflow-wrap: anywhere;
 }
 
+.tags summary::before {
+  position: absolute;
+  left: 0;
+}
+
+.tags details > :not(summary) {
+  margin-left: calc(1rem + var(--space-2));
+}
+
+.tag-values + .hint {
+  margin-top: var(--space-2);
+}
+
 .tag-key {
+  margin-right: var(--space-2);
   font-family: var(--font-mono);
 }
 
