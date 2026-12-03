@@ -747,15 +747,37 @@ fn p95_latency_per_route_for_one_service() {
         );
         body["by"] = json!(["http.route"]);
         body["attributes"] = json!({"service.name": "timonier"});
-        for group in server.metric_query(body)["groups"].as_array().unwrap() {
-            let expected = match group["labels"]["http.route"].as_str().unwrap() {
-                "/a" => a,
-                "/b" => b,
-                other => panic!("unexpected route {other}"),
+        let result = server.metric_query(body);
+        let groups = result["groups"].as_array().unwrap();
+        let mut routes: Vec<_> = groups
+            .iter()
+            .map(|g| g["labels"]["http.route"].as_str().unwrap())
+            .collect();
+        routes.sort_unstable();
+        assert_eq!(routes, ["/a", "/b"], "{result}");
+        for group in groups {
+            let expected = if group["labels"]["http.route"] == "/a" {
+                a
+            } else {
+                b
             };
             assert_values(&values(group), &expected);
         }
     }
+
+    let mut body = query_body(
+        latency,
+        at(60),
+        at(180),
+        60 * SEC,
+        json!({"quantile": 0.95}),
+    );
+    body["by"] = json!(["http.route"]);
+    body["attributes"] = json!({"service.name": "timonier"});
+    let (is_error, text) = server.mcp_call("query_metrics", &body);
+    let rest = server.api_post("/api/metrics/query", &[READER_AUTH], &body);
+    assert!(!is_error, "{text}");
+    assert_eq!(text.as_bytes(), rest.body);
 }
 
 #[test]

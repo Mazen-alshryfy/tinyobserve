@@ -199,7 +199,7 @@ fn an_invalid_log_monitor_stops_startup() {
 fn a_bad_monitor_quantile_stops_startup() {
     // The Monitor path goes through JSON, which has no NaN, so nan is a wrong type.
     let cases = [
-        ("1.5", "quantile must be from 0 to 1"),
+        ("1.2345", "quantile must be from 0 to 1"),
         ("nan", "wrong type"),
     ];
     for (i, (quantile, reason)) in cases.into_iter().enumerate() {
@@ -216,6 +216,7 @@ fn a_bad_monitor_quantile_stops_startup() {
             out.stderr
         );
         assert!(out.stderr.contains(reason), "{}", out.stderr);
+        assert!(!out.stderr.contains("1.2345"), "{}", out.stderr);
     }
 }
 
@@ -251,7 +252,7 @@ fn each_dashboard_mistake_names_the_panel_and_hides_values() {
         ),
         ("aggregation = \"sum\"\n", "missing setting `metric`"),
         (
-            "metric = \"m\"\naggregation = { quantile = 1.5 }\n",
+            "metric = \"m\"\naggregation = { quantile = 1.2345 }\n",
             "quantile must be from 0 to 1",
         ),
         (
@@ -271,6 +272,7 @@ fn each_dashboard_mistake_names_the_panel_and_hides_values() {
         );
         assert!(out.stderr.contains(reason), "{}", out.stderr);
         assert!(!out.stderr.contains("SECRETVAL"), "{}", out.stderr);
+        assert!(!out.stderr.contains("1.2345"), "{}", out.stderr);
     }
 }
 
