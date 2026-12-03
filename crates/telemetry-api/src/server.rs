@@ -14,6 +14,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio::sync::watch::Receiver;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
@@ -38,7 +39,7 @@ struct State<S> {
     search: Search<S>,
     permits: Arc<Semaphore>,
     assets: Option<Assets>,
-    dashboards: Vec<u8>,
+    dashboards: Receiver<Vec<Dashboard>>,
 }
 
 pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
@@ -46,7 +47,7 @@ pub async fn serve<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
     search: Search<S>,
     assets: Option<Assets>,
     alerts: L,
-    dashboards: Vec<Dashboard>,
+    dashboards: Receiver<Vec<Dashboard>>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     eprintln!("api listening on {}", listener.local_addr()?);
@@ -78,16 +79,8 @@ pub async fn run<S: LogStore + MetricStore + TraceStore + 'static, L: Alerts>(
     search: Search<S>,
     assets: Option<Assets>,
     alerts: L,
-    dashboards: Vec<Dashboard>,
+    dashboards: Receiver<Vec<Dashboard>>,
 ) -> std::io::Result<()> {
-    #[derive(Serialize)]
-    struct Listing<'a> {
-        dashboards: &'a [Dashboard],
-    }
-    let dashboards = serde_json::to_vec(&Listing {
-        dashboards: &dashboards,
-    })
-    .map_err(std::io::Error::other)?;
     let read_timeout = Duration::from_secs(config.read_timeout_secs);
     let state = Arc::new(State {
         config,
@@ -407,10 +400,24 @@ async fn alert_states<S, L: Alerts>(
     }
 }
 
+#[derive(Serialize)]
+struct Listing<'a> {
+    dashboards: &'a [Dashboard],
+}
+
 async fn dashboard_definitions<S>(state: &State<S>, request: Request<Incoming>) -> Reply {
-    match read_request(state, request).await {
-        Ok(_) => json(StatusCode::OK, state.dashboards.clone()),
-        Err(reply) => reply,
+    if let Err(reply) = read_request(state, request).await {
+        return reply;
+    }
+    let encoded = serde_json::to_vec(&Listing {
+        dashboards: &state.dashboards.borrow(),
+    });
+    match encoded {
+        Ok(body) => json(StatusCode::OK, body),
+        Err(err) => {
+            eprintln!("dashboards failed: {err}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "dashboards failed")
+        }
     }
 }
 

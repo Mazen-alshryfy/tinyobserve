@@ -396,7 +396,7 @@ window.routeDashboards = (() => {
     if (!dashboards.length) {
       showNotice(
         "No dashboards yet",
-        "Dashboards are defined in the tinyobserve config file. See the commented example in deploy/config.example.toml, then restart tinyobserve.",
+        "Dashboards are defined in the tinyobserve config file. See the commented example in deploy/config.example.toml, then reload tinyobserve.",
       );
       setStatus("");
       return;

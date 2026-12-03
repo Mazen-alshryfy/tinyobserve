@@ -87,8 +87,8 @@ impl Server {
         common::wait_for(&self.lines, timeout, pick)
     }
 
-    /// Rewrites the config, sends SIGHUP and returns the "config reloaded" log line.
-    fn reload(&self, edit: impl FnOnce(&str) -> String) -> String {
+    /// Rewrites the config, sends SIGHUP and returns the first `config reload` log line.
+    fn hangup(&self, edit: impl FnOnce(&str) -> String) -> String {
         let path = self.dir.join("config.toml");
         let before = fs::read_to_string(&path).unwrap();
         let after = edit(&before);
@@ -97,11 +97,15 @@ impl Server {
         let pid = self.child.id().to_string();
         let status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
         assert!(status.success());
-        let line = self
-            .wait_for(common::TIMEOUT, |line| {
-                line.starts_with("config reload").then(|| line.to_string())
-            })
-            .expect("no config reload line");
+        self.wait_for(common::TIMEOUT, |line| {
+            line.starts_with("config reload").then(|| line.to_string())
+        })
+        .expect("no config reload line")
+    }
+
+    /// Like `hangup`, but the reload must succeed.
+    fn reload(&self, edit: impl FnOnce(&str) -> String) -> String {
+        let line = self.hangup(edit);
         assert!(line.starts_with("config reloaded ("), "{line}");
         line
     }
@@ -176,6 +180,16 @@ impl Server {
         headers.push(("content-type", "application/json"));
         headers.push(("content-length", "0"));
         let (status, body) = exchange(self.api, "/api/alerts", &headers, b"");
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    fn dashboards(&self) -> (u16, Value) {
+        let headers = [
+            ("authorization", "Bearer reader"),
+            ("content-type", "application/json"),
+            ("content-length", "0"),
+        ];
+        let (status, body) = exchange(self.api, "/api/dashboards", &headers, b"");
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 }
@@ -623,6 +637,41 @@ fn a_query_changed_on_sighup_forgets_the_firing_alert() {
         count(&db, "SELECT COUNT(*) FROM alerts WHERE monitor = 'hot'"),
         0
     );
+}
+
+#[test]
+fn a_dashboard_edited_on_sighup_is_served_and_a_broken_one_keeps_the_old() {
+    let dir = fresh_dir("alerting_dashboards");
+    let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
+    assert_eq!(
+        server.dashboards(),
+        (200, serde_json::json!({"dashboards": []}))
+    );
+
+    let panel = "\n[[dashboards.panels]]\nkind = \"timeseries\"\n\n[dashboards.panels.query]\nmetric = \"m\"\naggregation = \"sum\"\n";
+    let line = server.reload(|config| {
+        format!("{config}\n[[dashboards]]\nname = \"a\"\ntitle = \"A\"\nrange = \"1h\"\n{panel}")
+    });
+    assert_eq!(line, "config reloaded (monitors: 1, connectors: 1)");
+    let (status, body) = server.dashboards();
+    assert_eq!(status, 200);
+    assert_eq!(body["dashboards"][0]["name"], "a");
+    let reader = [("authorization", "Bearer reader")];
+    let monitors = server.alerts(&reader).1["monitors"].clone();
+    assert_eq!(monitors[0]["name"], "hot");
+
+    let line = server.hangup(|config| {
+        config
+            .replace("aggregation = \"sum\"", "aggregation = \"median\"")
+            .replace("name = \"hot\"", "name = \"cold\"")
+    });
+    assert!(
+        line.starts_with("config reload failed, keeping monitors: 1")
+            && line.contains("dashboards[0].panels[0]"),
+        "{line}"
+    );
+    assert_eq!(server.dashboards().1["dashboards"][0]["name"], "a");
+    assert_eq!(server.alerts(&reader).1["monitors"], monitors);
 }
 
 #[test]
