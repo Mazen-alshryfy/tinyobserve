@@ -12,6 +12,14 @@ test("show a metric's tags", async ({ page }) => {
   await expect(tags).toContainText("http.route");
 });
 
+test("list metrics with their Series count", async ({ page }) => {
+  await signIn(page, "/metrics");
+  await page.getByText(/metrics in this time range/).click();
+  await page.getByLabel("Sort by").selectOption("series");
+  await expect(page.getByRole("row", { name: "queue.depth 9" })).toBeVisible();
+  await expect(page.getByRole("row", { name: "checkout.latency 2" })).toBeVisible();
+});
+
 test("restore the URL and cap the lines", async ({ page }) => {
   await signIn(page, "/metrics");
   await page.goto("/metrics?range=1h&name=queue.depth&agg=max&by=queue");

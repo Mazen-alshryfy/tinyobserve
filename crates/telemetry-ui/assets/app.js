@@ -648,6 +648,26 @@ function onRange() {
   loadNames();
 }
 
+const counts = new Map();
+const list = $("metric-list");
+const [summary, , listHint, table] = list.children;
+
+function renderMetricList() {
+  const bySeries = $("metric-sort").value === "series";
+  const [metric, series] = table.tHead.rows[0].cells;
+  metric.ariaSort = bySeries ? null : "ascending";
+  series.ariaSort = bySeries ? "descending" : null;
+  const params = rangeParams($("range").value, $("from").value, $("to").value);
+  const body = table.tBodies[0];
+  body.replaceChildren();
+  for (const [name, count] of [...counts].sort((a, b) => bySeries && b[1] - a[1] || a[0].localeCompare(b[0]))) {
+    params.set("name", name);
+    const row = body.insertRow();
+    row.insertCell().append(Object.assign(el("a", "", name), { href: `/metrics?${params}` }));
+    row.insertCell().textContent = count.toLocaleString("en-US");
+  }
+}
+
 async function loadNames() {
   const span = rangeSpan();
   if (!span) return true;
@@ -656,6 +676,9 @@ async function loadNames() {
   state.names = controller;
   state.metrics = [];
   $("metric-names").replaceChildren();
+  list.hidden = false;
+  table.hidden = true;
+  summary.textContent = "Loading metrics…";
   let failed = false;
   let truncated = false;
   try {
@@ -677,9 +700,17 @@ async function loadNames() {
   }
   if (controller.signal.aborted) return false;
   showView("metrics");
-  $("metric-names").replaceChildren(
-    ...[...new Set(state.metrics.map((metric) => metric.name))].map((name) => Object.assign(el("option"), { value: name })),
-  );
+  counts.clear();
+  for (const { name, series } of state.metrics) counts.set(name, (counts.get(name) || 0) + series);
+  $("metric-names").replaceChildren(...[...counts.keys()].map((name) => Object.assign(el("option"), { value: name })));
+  const n = counts.size;
+  list.hidden = !n;
+  listHint.hidden = !truncated;
+  summary.textContent = truncated
+    ? "First 1,000 metrics in this time range"
+    : `${n.toLocaleString("en-US")} metric${n === 1 ? "" : "s"} in this time range`;
+  renderMetricList();
+  table.hidden = false;
   hint(
     $("name"),
     failed
@@ -988,6 +1019,7 @@ $("metrics-form").addEventListener("submit", (event) => {
 $("metrics-retry").addEventListener("click", runQuery);
 $("name").addEventListener("input", () => syncAgg());
 $("agg").addEventListener("change", () => syncAgg());
+$("metric-sort").addEventListener("change", renderMetricList);
 $("load-button").addEventListener("click", () => search(true));
 $("more-retry-button").addEventListener("click", () => search(true));
 if (PAGE === "logs") {

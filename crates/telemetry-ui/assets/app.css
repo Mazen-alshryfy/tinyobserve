@@ -704,6 +704,18 @@ h2 {
   overflow-wrap: anywhere;
 }
 
+.metric-list {
+  margin-top: var(--space-4);
+}
+.metric-counts {
+  width: 100%;
+}
+.metric-counts a {
+  display: flex;
+  align-items: center;
+  min-height: var(--target);
+}
+
 .end-note {
   color: var(--color-text-muted);
 }
