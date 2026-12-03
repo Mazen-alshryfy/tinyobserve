@@ -803,7 +803,7 @@ mod tests {
         let path = setup("dash-name", &[("x.toml", &format!("name = \"x\"\n{FILE}"))]);
         let err = load_err(&path);
         assert!(err.contains("x.toml"), "{err}");
-        assert!(err.contains("name"), "{err}");
+        assert!(err.contains("setting `name`"), "{err}");
     }
 
     #[test]
