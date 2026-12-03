@@ -1302,6 +1302,7 @@ fn start_with_a_dashboard() -> SocketAddr {
         name: name.into(),
         title: "T".into(),
         range: TimeRange::Hours6,
+        variable: None,
         panels: vec![panel.clone()],
     };
     start_with_dashboards(

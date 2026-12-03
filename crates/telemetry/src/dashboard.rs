@@ -17,6 +17,9 @@ pub struct Dashboard {
     pub title: String,
     /// Time range the Dashboard opens on.
     pub range: TimeRange,
+    /// Attribute the reader can pick a value of for the whole Dashboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variable: Option<Variable>,
     /// Panels in display order.
     #[serde(default, deserialize_with = "panels")]
     pub panels: Vec<Panel>,
@@ -43,6 +46,16 @@ pub enum TimeRange {
     /// Last 31 days.
     #[serde(rename = "31d")]
     Days31,
+}
+
+/// An attribute whose value the reader picks for every Panel of a Dashboard.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Variable {
+    /// Attribute key the picked value filters on.
+    pub attribute: String,
+    /// Values the reader can pick from.
+    pub values: Vec<Scalar>,
 }
 
 /// One chart or tile of a Dashboard, tagged by `kind` in the config.
@@ -117,7 +130,7 @@ pub struct DashboardError {
     problem: &'static str,
 }
 
-/// Checks the Dashboards of a config: names are unique and not empty, Panel titles, metrics and logs services are not empty.
+/// Checks the Dashboards of a config: names are unique and not empty, the Variable has an attribute and distinct values, Panel titles, metrics and logs services are not empty, and no Panel filters on the Variable attribute.
 ///
 /// # Errors
 /// Returns the first setting that is refused.
@@ -139,6 +152,21 @@ pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardErro
         }
         if dashboard.title.is_empty() {
             return Err(refuse("title".into(), "must not be empty"));
+        }
+        if let Some(variable) = &dashboard.variable {
+            if variable.attribute.is_empty() {
+                return Err(refuse("variable.attribute".into(), "must not be empty"));
+            }
+            let values = &variable.values;
+            if values.is_empty() {
+                return Err(refuse("variable.values".into(), "must not be empty"));
+            }
+            if let Some(k) = (0..values.len()).find(|&k| values[..k].contains(&values[k])) {
+                return Err(refuse(
+                    format!("variable.values[{k}]"),
+                    "repeats an earlier entry",
+                ));
+            }
         }
         for (j, panel) in dashboard.panels.iter().enumerate() {
             match panel {
@@ -171,6 +199,18 @@ pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardErro
                         ));
                     }
                 }
+            }
+            let attributes = match panel {
+                Panel::Timeseries(panel) | Panel::Value(panel) => &panel.query.attributes,
+                Panel::Logs(panel) => &panel.query.attributes,
+            };
+            if let Some(variable) = &dashboard.variable
+                && attributes.contains_key(&variable.attribute)
+            {
+                return Err(refuse(
+                    format!("panels[{j}].query.attributes"),
+                    "must not set the Variable attribute",
+                ));
             }
         }
     }
@@ -318,6 +358,109 @@ mod tests {
         assert!(err.starts_with("dashboards[0] unknown variant"), "{err}");
     }
 
+    const VARIABLE: &str = "[dashboards.variable]\nattribute = \"deployment.environment\"\nvalues = [\"production\", 3]\n";
+
+    #[test]
+    fn a_variable_parses() {
+        let found = parse(&format!("{HEAD}{VARIABLE}{PANEL}")).unwrap();
+        let variable = found[0].variable.as_ref().unwrap();
+        assert_eq!(variable.attribute, "deployment.environment");
+        assert_eq!(
+            variable.values,
+            [Scalar::String("production".into()), Scalar::Int(3)]
+        );
+        assert_eq!(validate_dashboards(&found), Ok(()));
+    }
+
+    #[test]
+    fn a_variable_rejects_bad_settings() {
+        rejected(
+            &format!("{VARIABLE}bogus = 1\n"),
+            "dashboards[0] unknown field",
+        );
+        rejected(
+            "[dashboards.variable]\nattribute = \"env\"\n",
+            "dashboards[0] missing field `values`",
+        );
+    }
+
+    #[test]
+    fn a_variable_is_validated() {
+        let with = |attribute: &str, values: Vec<Scalar>| Dashboard {
+            variable: Some(Variable {
+                attribute: attribute.into(),
+                values,
+            }),
+            ..dashboard("a", None)
+        };
+        let s = |v: &str| Scalar::String(v.into());
+        assert_eq!(
+            refusal(&[with("", vec![s("x")])]),
+            "dashboards[0].variable.attribute must not be empty"
+        );
+        assert_eq!(
+            refusal(&[with("env", vec![])]),
+            "dashboards[0].variable.values must not be empty"
+        );
+        assert_eq!(
+            refusal(&[with("env", vec![s("x"), s("y"), s("x")])]),
+            "dashboards[0].variable.values[2] repeats an earlier entry"
+        );
+    }
+
+    #[test]
+    fn a_panel_cannot_set_the_variable_attribute() {
+        let variable = Some(Variable {
+            attribute: "env".into(),
+            values: vec![Scalar::String("production".into())],
+        });
+        let attributes = BTreeMap::from([("env".to_string(), Scalar::String("dev".into()))]);
+        let mut q = query();
+        q.attributes = attributes.clone();
+        let mut d = Dashboard {
+            variable: variable.clone(),
+            ..dashboard("a", Some(q))
+        };
+        assert_eq!(
+            refusal(&[d.clone()]),
+            "dashboards[0].panels[0].query.attributes must not set the Variable attribute"
+        );
+        d.panels = vec![
+            Panel::Timeseries(TimeseriesPanel {
+                title: None,
+                query: query(),
+            }),
+            Panel::Logs(LogsPanel {
+                title: None,
+                query: LogPanelQuery {
+                    service: None,
+                    min_severity: None,
+                    text: None,
+                    attributes,
+                },
+            }),
+        ];
+        assert_eq!(
+            refusal(&[d]),
+            "dashboards[0].panels[1].query.attributes must not set the Variable attribute"
+        );
+    }
+
+    #[test]
+    fn a_variable_serializes_for_the_api() {
+        let d = Dashboard {
+            variable: Some(Variable {
+                attribute: "env".into(),
+                values: vec![Scalar::String("production".into()), Scalar::Int(3)],
+            }),
+            ..dashboard("a", None)
+        };
+        assert_eq!(
+            serde_json::to_string(&d).unwrap(),
+            r#"{"name":"a","title":"T","range":"1h","variable":{"attribute":"env","values":["production",3]},"panels":[]}"#
+        );
+    }
+
     const LOGS: &str = "[[dashboards.panels]]\nkind = \"logs\"\n";
 
     #[test]
@@ -422,6 +565,7 @@ mod tests {
             name: name.into(),
             title: "T".into(),
             range: TimeRange::Hour1,
+            variable: None,
             panels: panel
                 .map(|query| Panel::Timeseries(TimeseriesPanel { title: None, query }))
                 .into_iter()
