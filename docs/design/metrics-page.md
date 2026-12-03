@@ -542,6 +542,90 @@ Always-loaded assets are at 54,723 of 61,440 B, and `charts.js` at 8,846 of 12,2
 1. "Tag" is not in `CONTEXT.md`. Proposed: add it as "a resource or data-point attribute key of a metric, with its values".
 2. A metric with many tag keys (say 100) makes a long list. Proposed: no cap on keys until someone hits it. The API caps values per tag only.
 
+## Filter by a tag value (story #206)
+
+Job: when I see which values a tag has, I want to click one to chart only its Series, so I go from "which hosts exist" to "how is this host doing" in one step.
+
+This is deliberately small. A value click writes one line into the existing Attributes field and runs the existing chart query. There is no new filter UI, no chip, no new token. The Attributes field, the "More filters (N active)" summary and the `attr` URL parameter are the only places a filter lives.
+
+### Flow
+
+1. The operator opens a tag (for example `host`) and clicks a value (`web-1`).
+2. In the Attributes field, every line whose key is `host` is removed, then `host="web-1"` is added at the end. Lines for other keys stay, so they still apply (all lines must match, as today). Several values of one key are out of scope, so a click replaces rather than adds.
+3. "More filters" opens and its summary updates ("More filters (1 active)"), as when a page loads with `attr` in the URL.
+4. The chart re-runs as if "Show chart" was pressed, with every current field value. On success the existing `history.replaceState` writes the URL, so it holds `attr=host="web-1"` and a reload restores the filtered chart.
+5. The tags request does not re-run: the tag counts ignore attribute filters (#205), and re-rendering the list would close the open tag and drop focus. Only the pressed state of the value buttons updates.
+6. Clicking the pressed value again removes the `host` line(s), opens nothing new, and re-runs the chart: every Series shows again. Removing the line by hand and pressing "Show chart" does the same.
+
+Exits: success (filtered chart), no data (the existing "No data" notice, which already says "remove a filter"), field error or chart error (existing copy and panel; the field keeps the line so "Try again" or a second click works).
+
+### The clickable value
+
+- Each value cell in `.tag-values` holds a `<button type="button" class="tag-value" aria-pressed="false">` whose visible text is the value text from #205 (`(empty)` stays `(empty)` in muted text).
+- Accessible name: `aria-label="Show only {key}={value text}"`, for example "Show only host=web-1". It contains the visible text, so voice control works. With `aria-pressed` a screen reader reads "Show only host=web-1, toggle button, not pressed".
+- Pressed: `aria-pressed="true"` when the Attributes field parses (`parseAttrs`) to a value for this key that is strictly equal to this value. The state is set when the tags render and after each value click. Hand edits to the field show on the next render or click.
+- Line written: a string is always quoted (`host="web-1"`, `code="500"`, `host=""`), so `typed` never turns it into a number or boolean. Booleans and numbers are written as their JSON text (`cpu=0`, `ok=true`).
+- Not clickable (rendered as plain text, as today): a value with a line break, an array, map or bytes value, a number whose JSON text does not survive `Number()` (integers beyond 2^53, see #159), and every value of a key that contains `=`, a line break, or leading or trailing spaces. These cannot be written as one Attributes line that matches back.
+- Style: the button resets to the cell's look and carries the cell padding so the whole cell is the target: `font: inherit; color: var(--color-accent); text-decoration: underline; background: none; border: 0; padding: var(--space-1) var(--space-3); width: 100%; text-align: left; cursor: pointer`, with the cell padding set to 0. Pressed adds `font-weight: var(--weight-bold)` and drops the underline, so the state does not depend on colour. Focus is the global `:focus-visible` outline. Row height is about 28 px, above the 24 px floor.
+
+### Resource and point attributes
+
+The chart filter matches a line if the Series has that key and value as a point attribute or as a resource attribute (`MetricQuery::matches`). So a click on `host=web-1` under "resource attribute" also keeps Series whose point attribute `host` is `web-1`. When a key shows as two tags (one per kind), the same value in both writes the same line, and both buttons show pressed. The UI does not try to filter one kind only; that would need a new filter in the API. Number types follow the existing filter too: a value stored as a float with no fraction (for example `1.0`) is written as `1` and might not match, the same as typing it.
+
+### States
+
+| State | Value buttons | Rest of the page |
+|---|---|---|
+| No filter on this key | `aria-pressed="false"`, underlined accent text | as today |
+| Chart loading after a click | stay enabled; a second click aborts the first query (existing abort) | "Loading chart…", chart `aria-busy` |
+| Filter active, chart drawn | clicked value pressed (bold, no underline), others not | status line with the line count; "More filters (N active)"; URL has the `attr` |
+| Filter active, no data | value stays pressed | existing "No data" notice |
+| Chart error | value stays pressed | existing panel, focus moves to its heading (existing behaviour) |
+| Tags loading again (Show chart) | previous list at `opacity: 0.6`, still clickable | as #205 |
+| Value not clickable | plain text, no button | |
+
+Disabled: nothing is disabled.
+
+### Accessibility
+
+- Focus order inside an open tag: each value button in row order. Focus stays on the clicked button; the status line (`role="status"`) announces "Loading chart…" and then the result.
+- Enter and Space activate the button (native `<button>`).
+- Contrast: `--color-accent` on `--color-bg` is 6.4:1 light and 8.7:1 dark, the same link colour the dashboards page uses. Pressed is told by weight and the missing underline, plus `aria-pressed`.
+- At 320 px and 200% zoom a 200-character value still wraps inside the button (`overflow-wrap: anywhere` on the cell is inherited).
+
+### Copy
+
+| Element | Text |
+|---|---|
+| Button name | Show only {key}={value text} |
+
+No other new copy. Everything else reuses the field, summary, notice and panel text above.
+
+### Size
+
+About 15 lines of `app.js` (button in `tagItem`, a click handler that edits the field and calls the chart query without `runTags`, a pressed sync) and one or two CSS rules. Under 1 KB added.
+
+### Affected surfaces (hints)
+
+`app.js` `tagItem` (button and its line), `runQuery` (a way to skip `runTags`), `updateSummary` reuse; `app.css` (`.tag-value`, cell padding). No change to `index.html`, the API or the URL format.
+
+### UI acceptance criteria
+
+1. Clicking `web-1` under `host` adds `host="web-1"` to Attributes, opens "More filters", shows "More filters (1 active)", and the chart shows only Series with that value.
+2. After the chart loads, the URL has `attr=host="web-1"` (encoded); a reload shows the same filtered chart and the button pressed.
+3. With `host="web-1"` active, clicking `web-2` replaces the line (one `host` line), and a `service.name` line stays.
+4. Clicking the pressed value removes the `host` line and the chart shows every Series again; the URL has no `attr` for `host`.
+5. The tags section does not reload on a value click; the open tag stays open and focus stays on the button.
+6. A string that looks like a number (`"500"`) and `(empty)` both filter correctly.
+7. Pressed is visible without colour (bold, no underline) and announced as pressed.
+8. Keyboard alone: Tab to a value, Enter filters, Enter again removes.
+9. The asset budget test still passes.
+
+### Open questions (not blocking)
+
+1. On a narrow screen the chart is above the tags, out of view after a click. Proposed: no scroll and no focus move; the status line announces the result. Revisit if operators miss it.
+2. `replaceState` keeps one history entry per page, as today. Back does not undo a click. Proposed: keep it.
+
 ## Out of scope
 
-Several metrics on one chart, drag to zoom, stacked or bar charts, live refresh, attribute key suggestions, a link from a chart point to the logs of that minute, dashboards, and for tags a click on a value to filter the chart (next story) and Series counts in the metric list. Add them when an operator asks.
+Several metrics on one chart, drag to zoom, stacked or bar charts, live refresh, attribute key suggestions, a link from a chart point to the logs of that minute, dashboards, and for tags several values of one key at once and Series counts in the metric list. Add them when an operator asks.

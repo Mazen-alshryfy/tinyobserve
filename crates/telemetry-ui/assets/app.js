@@ -847,8 +847,24 @@ function tagItem(tag) {
   thead.append(head);
   for (const { value, series } of tag.values) {
     const row = el("tr");
-    const cell = el("td", "", typeof value === "string" ? value : JSON.stringify(value));
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    const cell = el("td", "", text);
+    const line = `${tag.key}=${typeof value === "string" ? `"${value}"` : text}`;
+    const parsed = parseAttrs(line).attrs;
+    const safe = typeof value !== "number" || !Number.isInteger(value) || Number.isSafeInteger(value);
+    const keys = parsed && Object.keys(parsed);
     if (value === "") cell.replaceChildren(el("span", "hint", "(empty)"));
+    if (safe && keys?.length === 1 && keys[0] === tag.key && parsed[tag.key] === value) {
+      const button = el("button", "tag-value");
+      button.type = "button";
+      button.setAttribute("aria-pressed", "false");
+      button.setAttribute("aria-label", `Show only ${tag.key}=${text}`);
+      button.dataset.key = tag.key;
+      button.dataset.line = line;
+      button.append(...cell.childNodes);
+      cell.append(button);
+      cell.className = "has-button";
+    }
     row.append(cell, el("td", "", series.toLocaleString("en-US")));
     tbody.append(row);
   }
@@ -861,6 +877,14 @@ function tagItem(tag) {
   return item;
 }
 
+function syncPressed() {
+  const attrs = parseAttrs($("attributes").value).attrs;
+  for (const button of $("tags-list").querySelectorAll(".tag-value")) {
+    const { key, line } = button.dataset;
+    button.setAttribute("aria-pressed", String(!!attrs && attrs[key] === parseAttrs(line).attrs[key]));
+  }
+}
+
 function renderTags(data, name) {
   const items = data.tags.map(tagItem);
   $("tags-list").replaceChildren(...items);
@@ -871,6 +895,7 @@ function renderTags(data, name) {
     : items.length
       ? `${total} Series ${where}, ${items.length} ${items.length === 1 ? "tag" : "tags"}.`
       : `${total} Series ${where}. This metric has no tags.`;
+  syncPressed();
 }
 
 async function runTags(query) {
@@ -910,7 +935,7 @@ async function runTags(query) {
   }
 }
 
-async function runQuery() {
+async function runQuery(tags = true) {
   const query = readQuery();
   if (!query) return;
   state.controller?.abort();
@@ -921,7 +946,7 @@ async function runQuery() {
   $("metrics-error").hidden = true;
   $("chart-region").setAttribute("aria-busy", "true");
   setStatus("Loading chart…");
-  runTags(query);
+  if (tags) runTags(query);
   try {
     const response = await post("/api/metrics/query", query.body, controller.signal);
     if (response.status === 401) {
@@ -985,7 +1010,19 @@ $("metrics-form").addEventListener("submit", (event) => {
   event.preventDefault();
   runQuery();
 });
-$("metrics-retry").addEventListener("click", runQuery);
+$("metrics-retry").addEventListener("click", () => runQuery());
+$("tags-list").addEventListener("click", (event) => {
+  const button = event.target.closest(".tag-value");
+  if (!button) return;
+  const { key, line } = button.dataset;
+  const keep = $("attributes").value.split("\n").filter((row) => row.trim() && (!row.includes("=") || row.slice(0, row.indexOf("=")).trim() !== key));
+  if (parseAttrs($("attributes").value).attrs?.[key] !== parseAttrs(line).attrs[key]) keep.push(line);
+  $("attributes").value = keep.join("\n");
+  $("more-filters").open = true;
+  updateSummary();
+  syncPressed();
+  runQuery(false);
+});
 $("name").addEventListener("input", () => syncAgg());
 $("agg").addEventListener("change", () => syncAgg());
 $("load-button").addEventListener("click", () => search(true));
