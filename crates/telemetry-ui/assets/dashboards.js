@@ -120,9 +120,17 @@ window.routeDashboards = (() => {
     return p;
   }
 
+  function filtered(p) {
+    const q = p.panel.query;
+    const variable = opened.variable;
+    if (!variable) return q;
+    const value = variable.values[$("dashboard-var").selectedIndex];
+    return { ...q, attributes: { ...q.attributes, [variable.attribute]: value } };
+  }
+
   function logsCard(p, title) {
     p.card.classList.add("panel-logs");
-    p.link = Object.assign(el("a", "dashboard-back panel-link", "Open in Logs"), { href: "/?" + logsParams(p.panel.query) });
+    p.link = Object.assign(el("a", "dashboard-back panel-link", "Open in Logs"), { href: "/?" + logsParams(filtered(p)) });
     p.link.setAttribute("aria-describedby", title.id);
     const head = el("div", "panel-head");
     head.append(title, p.link);
@@ -193,7 +201,8 @@ window.routeDashboards = (() => {
       step_nanos: nanos(stepMs),
       aggregation: q.aggregation,
     };
-    if (Object.keys(q.attributes).length) request.attributes = q.attributes;
+    const { attributes } = filtered(p);
+    if (Object.keys(attributes).length) request.attributes = attributes;
     if (q.by.length) request.by = q.by;
     const response = await fetchPanel(p, "/api/metrics/query", request, signal, "query");
     if (typeof response === "string") return response;
@@ -268,7 +277,8 @@ window.routeDashboards = (() => {
     if (q.service) request.service = q.service;
     if (q.min_severity) request.min_severity = q.min_severity;
     if (q.text) request.text = q.text;
-    if (Object.keys(q.attributes ?? {}).length) request.attributes = q.attributes;
+    const { attributes } = filtered(p);
+    if (Object.keys(attributes ?? {}).length) request.attributes = attributes;
     const response = await fetchPanel(p, "/api/logs/search", request, signal, "search");
     if (typeof response === "string") return response;
     const data = await response.json();
@@ -335,12 +345,24 @@ window.routeDashboards = (() => {
     current = { win, signal: mine.signal };
     const url = new URLSearchParams({ name: opened.name });
     for (const [key, value] of rangeParams($("range").value, $("from").value, $("to").value)) url.set(key, value);
+    if (opened.variable) url.set("var", String(opened.variable.values[$("dashboard-var").selectedIndex]));
     history.replaceState(null, "", "?" + url);
     updateNav();
-    for (const p of cards) if (p.link) p.link.href = "/?" + logsParams(p.panel.query);
+    for (const p of cards) if (p.link) p.link.href = "/?" + logsParams(filtered(p));
     for (const p of cards) setState(p, "loading");
     setStatus(`Loading ${plural(cards.length, "panel")}…`);
     runAll(mine.signal);
+  }
+
+  function variableField({ attribute, values }) {
+    const want = new URLSearchParams(location.search).get("var");
+    const select = Object.assign(el("select"), { id: "dashboard-var" });
+    select.append(...values.map((v, i) => Object.assign(el("option", "", String(v)), { value: i })));
+    select.selectedIndex = Math.max(values.findIndex((v) => String(v) === want), 0);
+    select.addEventListener("change", reload);
+    const field = el("div", "field field-range");
+    field.append(Object.assign(el("label", "", attribute), { htmlFor: "dashboard-var" }), select);
+    $("range-field").before(field);
   }
 
   function open(found) {
@@ -350,6 +372,7 @@ window.routeDashboards = (() => {
     document.title = `${found.title} · Dashboards · tinyobserve`;
     body.form.hidden = false;
     applyRange(found);
+    if (found.variable) variableField(found.variable);
     cards = found.panels.map(buildCard);
     const nodes = [];
     for (const p of cards) {
@@ -378,6 +401,7 @@ window.routeDashboards = (() => {
     controller?.abort();
     opened = null;
     cards = [];
+    $("dashboard-var")?.parentNode.remove();
     body.panel.hidden = body.notice.hidden = body.form.hidden = body.grid.hidden = true;
     body.list.hidden = name !== null;
     body.back.hidden = name === null;
