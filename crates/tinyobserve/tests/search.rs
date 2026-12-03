@@ -1378,9 +1378,9 @@ fn mcp_search_logs_returns_the_search_api_lines() {
 
     let listed = rpc_result(&server.mcp_with(&[READER_AUTH], &rpc(3, "tools/list", &json!({}))));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools[0]["name"], "search_logs");
+    let search_tool = tools.iter().find(|t| t["name"] == "search_logs").unwrap();
     assert_eq!(
-        tools[0]["inputSchema"]["required"],
+        search_tool["inputSchema"]["required"],
         json!(["start_unix_nano", "end_unix_nano"])
     );
 
@@ -1419,6 +1419,99 @@ fn mcp_search_logs_returns_the_search_api_lines() {
         }
     }
     assert_eq!(seen, vec![now - 1000, now - 2000, now - 3000]);
+}
+
+#[test]
+fn mcp_metric_tools_match_the_metrics_api() {
+    let server = Server::start("mcp_metrics");
+    let day = yesterday();
+    for service in ["a", "b"] {
+        let points = vec![number(day + SEC, day, 4, route("/pay"))];
+        server.ingest_metrics(service, vec![gauge_of("queue.depth", points)]);
+    }
+    let (start, end) = (day.to_string(), (day + DAY).to_string());
+    let range = json!({"start_unix_nano": start, "end_unix_nano": end});
+
+    let listed = rpc_result(&server.mcp_with(&[READER_AUTH], &rpc(3, "tools/list", &json!({}))));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let required = |name: &str| {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        tool["inputSchema"]["required"].clone()
+    };
+    assert_eq!(
+        required("list_metric_names"),
+        json!(["start_unix_nano", "end_unix_nano"])
+    );
+    assert_eq!(
+        required("get_metric_tags"),
+        json!(["name", "start_unix_nano", "end_unix_nano"])
+    );
+    assert_eq!(
+        required("query_metrics"),
+        json!([
+            "name",
+            "start_unix_nano",
+            "end_unix_nano",
+            "step_nanos",
+            "aggregation"
+        ])
+    );
+
+    let query = with(
+        range.clone(),
+        json!({
+            "name": "queue.depth",
+            "step_nanos": (3600 * SEC).to_string(),
+            "aggregation": "sum",
+            "by": ["service.name"],
+            "attributes": {"http.route": "/pay"},
+        }),
+    );
+    let tags = with(range.clone(), json!({"name": "queue.depth"}));
+    let cases = [
+        ("list_metric_names", "/api/metrics/names", range.clone()),
+        ("get_metric_tags", "/api/metrics/tags", tags.clone()),
+        ("query_metrics", "/api/metrics/query", query.clone()),
+    ];
+    for (tool, path, arguments) in &cases {
+        let (is_error, text) = server.mcp_call(tool, arguments);
+        let rest = server.api_post(path, &[READER_AUTH], arguments);
+        assert_eq!(rest.status, 200, "{tool}: {}", rest.text());
+        assert!(!is_error, "{tool}: {text}");
+        assert_eq!(text.as_bytes(), rest.body, "{tool}");
+    }
+
+    let backwards = json!({"start_unix_nano": end, "end_unix_nano": start});
+    let invalid = [
+        ("list_metric_names", "/api/metrics/names", backwards.clone()),
+        (
+            "get_metric_tags",
+            "/api/metrics/tags",
+            with(tags, json!({"name": ""})),
+        ),
+        (
+            "query_metrics",
+            "/api/metrics/query",
+            with(query, json!({"aggregation": "median"})),
+        ),
+    ];
+    for (tool, path, arguments) in &invalid {
+        let (is_error, text) = server.mcp_call(tool, arguments);
+        let rest = server.api_post(path, &[READER_AUTH], arguments);
+        assert_eq!(rest.status, 400, "{tool}");
+        assert!(is_error, "{tool}");
+        assert_eq!(text.as_bytes(), rest.body, "{tool}");
+    }
+
+    let response = server.mcp_with(
+        &[READER_AUTH],
+        &rpc(
+            1,
+            "tools/call",
+            &json!({"name": "drop_metrics", "arguments": range}),
+        ),
+    );
+    assert_eq!(error_code(&response), -32602);
 }
 
 #[test]
@@ -1559,7 +1652,9 @@ fn mcp_trace_tools_return_the_trace_api_bodies() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["search_logs", "search_traces", "get_trace"]);
+    for expected in ["search_logs", "search_traces", "get_trace"] {
+        assert!(names.contains(&expected), "{expected}");
+    }
     let required = |name: &str| {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         tool["inputSchema"]["required"].clone()
