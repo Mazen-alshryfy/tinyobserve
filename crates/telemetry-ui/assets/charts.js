@@ -167,8 +167,10 @@ window.makeChart = (() => {
       if (table.open) buildTable(drawn, summary);
     }
 
-    new ResizeObserver(() => plot && chart.clientWidth && plot.setSize({ width: chart.clientWidth, height: chart.clientHeight })).observe(chart);
-    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+    const resize = new ResizeObserver(() => plot && chart.clientWidth && plot.setSize({ width: chart.clientWidth, height: chart.clientHeight }));
+    resize.observe(chart);
+    const dark = window.matchMedia("(prefers-color-scheme: dark)");
+    dark.addEventListener("change", draw);
     table.addEventListener("toggle", draw);
 
     return {
@@ -201,6 +203,11 @@ window.makeChart = (() => {
         plot?.destroy();
         plot = view = null;
         box.hidden = true;
+      },
+      destroy() {
+        this.clear();
+        resize.disconnect();
+        dark.removeEventListener("change", draw);
       },
     };
   }, { fmt, unitLabel, groupName });
