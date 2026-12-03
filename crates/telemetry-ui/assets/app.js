@@ -517,7 +517,12 @@ async function post(url, body, signal) {
   const response = await send();
   if (response.status !== 503) return response;
   const wait = Math.min(Number(response.headers.get("retry-after")) || 1, 5);
-  await new Promise((done) => setTimeout(done, wait * 1000));
+  await new Promise((done) => {
+    const stop = () => (clearTimeout(timer), signal.removeEventListener("abort", stop), done());
+    const timer = setTimeout(stop, wait * 1000);
+    signal.addEventListener("abort", stop);
+    if (signal.aborted) stop();
+  });
   return send();
 }
 
