@@ -76,6 +76,29 @@ window.routeMetrics = (() => {
     $("metrics-notice").hidden = !heading;
   }
 
+  const counts = new Map();
+  const list = $("metric-list");
+  const summary = $("metric-list-summary");
+  const listHint = $("metric-list-hint");
+  const table = $("metric-table");
+
+  function renderMetricList() {
+    const bySeries = $("metric-sort").value === "series";
+    const [metric, series] = table.tHead.rows[0].cells;
+    metric.ariaSort = bySeries ? null : "ascending";
+    series.ariaSort = bySeries ? "descending" : null;
+    const params = rangeParams($("range").value, $("from").value, $("to").value);
+    const body = table.tBodies[0];
+    body.replaceChildren();
+    const byName = (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+    for (const [name, count] of [...counts].sort((a, b) => (bySeries && b[1] - a[1]) || byName(a, b))) {
+      params.set("name", name);
+      const row = body.insertRow();
+      row.insertCell().append(Object.assign(el("a", "", name), { href: `/metrics?${params}` }));
+      row.insertCell().textContent = count.toLocaleString("en-US");
+    }
+  }
+
   async function loadNames() {
     const span = rangeSpan();
     if (!span) return true;
@@ -84,6 +107,9 @@ window.routeMetrics = (() => {
     state.names = controller;
     state.metrics = [];
     $("metric-names").replaceChildren();
+    list.hidden = false;
+    table.hidden = true;
+    summary.textContent = "Loading metrics…";
     let failed = false;
     let truncated = false;
     try {
@@ -105,9 +131,17 @@ window.routeMetrics = (() => {
     }
     if (controller.signal.aborted) return false;
     showView("metrics");
-    $("metric-names").replaceChildren(
-      ...[...new Set(state.metrics.map((metric) => metric.name))].map((name) => Object.assign(el("option"), { value: name })),
-    );
+    counts.clear();
+    for (const { name, series } of state.metrics) counts.set(name, (counts.get(name) || 0) + series);
+    $("metric-names").replaceChildren(...[...counts.keys()].map((name) => Object.assign(el("option"), { value: name })));
+    const n = counts.size;
+    list.hidden = !n;
+    listHint.hidden = !truncated;
+    summary.textContent = truncated
+      ? "First 1,000 metrics in this time range"
+      : `${n.toLocaleString("en-US")} ${n === 1 ? "metric" : "metrics"} in this time range`;
+    renderMetricList();
+    table.hidden = false;
     hint(
       $("name"),
       failed
@@ -386,6 +420,7 @@ window.routeMetrics = (() => {
   });
   $("name").addEventListener("input", () => syncAgg());
   $("agg").addEventListener("change", () => syncAgg());
+  $("metric-sort").addEventListener("change", renderMetricList);
   for (const id of ["range", "from", "to"]) $(id).addEventListener("change", () => {
     updateAuto();
     loadNames();

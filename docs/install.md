@@ -317,7 +317,7 @@ curl -s -X POST http://127.0.0.1:8080/api/metrics/names \
   -d "{\"start_unix_nano\": \"$(( START * 1000000000 ))\", \"end_unix_nano\": \"$(( END * 1000000000 ))\"}"
 ```
 
-The names response is `{"metrics": [{"name": "...", "kind": "...", "unit": "..."}], "truncated": false}`. `kind` is `gauge`, `counter` (monotonic sum), `updowncounter` (non-monotonic sum) or `histogram`. The response has one entry for each distinct name, kind and unit, sorted by name, then kind, then unit, so a name stored with two kinds appears twice. It lists at most 1000 entries, and `truncated` is `true` when more exist. Entries have day file granularity: an entry is listed when a matching series is stored in any UTC day file that overlaps the range, even if no point falls inside the range.
+The names response is `{"metrics": [{"name": "...", "kind": "...", "unit": "...", "series": 12}], "truncated": false}`. `kind` is `gauge`, `counter` (monotonic sum), `updowncounter` (non-monotonic sum) or `histogram`. The response has one entry for each distinct name, kind and unit, sorted by name, then kind, then unit, so a name stored with two kinds appears twice. It lists at most 1000 entries, and `truncated` is `true` when more exist. Entries have day file granularity: an entry is listed when a matching series is stored in any UTC day file that overlaps the range, even if no point falls inside the range. `series` is the number of distinct Series of the entry over the range, and a Series stored on several days counts once. Like the entries, it has day file granularity. The 1000 cap applies in name order before counting, so when `truncated` is `true` the entry with the most Series can be missing.
 
 #### Request fields
 

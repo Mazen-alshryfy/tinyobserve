@@ -104,7 +104,14 @@ pub(crate) fn encode_names(names: MetricNames) -> Vec<u8> {
     let metrics: Vec<_> = names
         .metrics
         .iter()
-        .map(|m| serde_json::json!({ "name": m.name, "kind": m.kind.as_str(), "unit": m.unit }))
+        .map(|m| {
+            serde_json::json!({
+                "name": m.name,
+                "kind": m.kind.as_str(),
+                "unit": m.unit,
+                "series": m.series,
+            })
+        })
         .collect();
     serde_json::to_vec(&serde_json::json!({ "metrics": metrics, "truncated": names.truncated }))
         .unwrap_or_default()
@@ -348,6 +355,7 @@ mod tests {
                 name: "a".into(),
                 kind: MetricNameKind::UpDownCounter,
                 unit: "By".into(),
+                series: 4,
             }],
             truncated: true,
         }))
@@ -355,7 +363,7 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({
-                "metrics": [{"name": "a", "kind": "updowncounter", "unit": "By"}],
+                "metrics": [{"name": "a", "kind": "updowncounter", "unit": "By", "series": 4}],
                 "truncated": true
             })
         );

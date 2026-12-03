@@ -325,7 +325,8 @@ pub trait MetricStore: Send + Sync {
         query: MetricQuery,
     ) -> impl Future<Output = Result<MetricResult, QueryError>> + Send;
 
-    /// Distinct (name, kind, unit) entries with a series in the range, ascending, at most `limit`.
+    /// Distinct (name, kind, unit) entries with a series in the range, ascending, at most `limit`,
+    /// each with its distinct Series count.
     fn names(
         &self,
         start_unix_nano: u64,
@@ -945,6 +946,7 @@ mod tests {
                     name: format!("m{i}"),
                     kind: MetricNameKind::Gauge,
                     unit: String::new(),
+                    series: 1,
                 })
                 .collect()))
         }

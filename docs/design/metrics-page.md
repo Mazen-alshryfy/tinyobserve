@@ -626,6 +626,132 @@ About 15 lines of `metrics.js` (button in `tagItem`, a click handler that edits 
 1. On a narrow screen the chart is above the tags, out of view after a click. Proposed: no scroll and no focus move; the status line announces the result. Revisit if operators miss it.
 2. `replaceState` keeps one history entry per page, as today. Back does not undo a click. Proposed: keep it.
 
+## Series count in the metric list (story #207)
+
+Job: when I open the Metrics page, I want to see how many Series each metric has over the selected time range and sort by that, so I can name the metric that grows too big without charting each one.
+
+### Why a table and not the datalist
+
+The metric list today is the `<datalist id="metric-names">` behind the Metric field. A datalist cannot carry a second column, browsers render an option `label` differently (some show it instead of the name), its order is up to the browser, and it shows only while the field has focus. So the count and the sort live in a new disclosure with a plain table. The datalist stays as it is: names only, in name order, filtered by typing as the browser does today.
+
+### API
+
+`POST /api/metrics/names` adds one integer per entry, assumed `series`: the distinct Series of that (name, kind, unit) in the range. The UI adds up the entries of one name, so a name stored with two kinds or units is still one row, as the datalist already dedupes names. The 1000 cap and `truncated` are unchanged. The cap applies in name order before any count, so with `truncated` the biggest metric can be missing, and the UI says so.
+
+### Flow
+
+1. The names load for the range, as today. The new "Metrics in this time range" disclosure fills from the same response. No new request.
+2. The operator opens it. Rows are in name order, as today.
+3. They set "Sort by" to "Series, most first". The rows reorder at once, biggest first. The top row is the answer (success signal).
+4. Optional exit: each metric name is a link to `/metrics?<range params>&name=<name>`, so following it charts that metric, as a URL with `name` does today.
+
+### Layout
+
+A `<details class="more-filters metric-list" id="metric-list">` right after `#metrics-form`, before `#metrics-status`, closed by default. It reuses the More filters summary style (triangle marker, `min-height: var(--target)`), with `margin-top: var(--space-4)`.
+
+```
+wide (48rem and up)
+| > 342 metrics in this time range                                     | summary, closed
+| v 342 metrics in this time range                                     | summary, open
+|   Sort by                                                            |
+|   [Name             v]                                               | 12rem
+|   Metric                                              Series         |
+|   http.server.request.duration                         1,204         |
+|   process.cpu.time                                         8         |
+|   system.cpu.usage                                       151         |
+
+narrow (below 48rem)
+| v 342 metrics in this time   |
+|   range                      |
+|   Sort by                    |
+|   [Series, most first     v] |
+|   Metric             Series  |
+|   http.server.request.       |
+|   duration            1,204  |
+|   system.cpu.usage      151  |
+```
+
+- Inside the details: a `.field` with `<label for="metric-sort">Sort by</label>` and `<select id="metric-sort">`, then the truncation hint when needed, then `<table class="tag-values metric-counts">`.
+- The select is `width: 12rem` in the wide layout and full width in the narrow one, like the other selects.
+- Table: `width: 100%`, reusing the `.tag-values` cell rules (padding `--space-1` `--space-3`, `--color-border` bottom line, `--text-small`, `--font-mono` cells). Columns "Metric" (left aligned, `white-space: normal; overflow-wrap: anywhere`) and "Series" (right aligned, `white-space: nowrap`). No scroll box: the name column wraps. `<caption class="visually-hidden">Metrics in this time range and their Series</caption>`.
+- Metric cells hold an `<a>` with `display: flex; align-items: center; min-height: var(--target)`, so each row is a 44 px target. Links use `--color-accent` as every link does.
+- The page scrolls for a long list. No inner scroll box and no cap below the API's 1000.
+
+### Sort
+
+- `<select id="metric-sort">` with "Name" (value `name`, default, A to Z) and "Series, most first" (value `series`). A select, not clickable column headers, because it is native, needs no extra key handling and states the order in words.
+- Series order: count descending, then name ascending for ties.
+- On change, only the `<tbody>` is rebuilt. Focus stays on the select. The `<th>` of the active column carries `aria-sort="ascending"` (Metric) or `aria-sort="descending"` (Series). The other `<th>` has none.
+- The choice is kept while the page lives: a range change reloads the names and keeps the chosen sort. It is not written to the URL and resets to Name on reload. The URL holds the chart, and the list is a way to find a metric, not part of the chart (open question 1).
+
+### Filter by typing
+
+Typing in the Metric field filters only the datalist, as today. It does not filter the table: after a chart the field holds one full name, and a table cut to one row would hide the list the operator came for. Finding one name among 1000 is the datalist's job, or the browser's find in page.
+
+### Numbers
+
+Counts are grouped with `toLocaleString("en-US")` ("1,204"), as the Tags section does. The summary count is the number of rows (distinct names), grouped the same way.
+
+### States
+
+| State | What the user sees |
+|---|---|
+| Loading (first load or range change) | The details stays where it is, summary "Loading metrics…", table removed. Its open or closed state is kept. |
+| Success | Summary "{n} metrics in this time range" (singular "1 metric in this time range"), select, table. |
+| Truncated | Summary "First 1,000 metrics in this time range". Above the table, `<p class="hint">`: "Only the first 1,000 names in name order are listed, so the biggest metric may be missing. Pick a shorter time range to see them all." The existing Metric field hint stays. |
+| No metrics in the range | The details is hidden. The existing "Pick a metric" notice already says no metrics were stored. |
+| Names failed | The details is hidden. The existing Metric field hint already says suggestions are not available. |
+| `401` | Sign-in view, as today. |
+| Focus | Summary, select and links use the README focus outline. |
+| Disabled | Nothing is disabled. |
+
+### Tokens
+
+No new tokens. Used: `--color-text`, `--color-text-muted` (summary marker, hint), `--color-accent` (links, focus), `--color-border` (row lines), `--font-mono`, `--text-small`, `--space-1`, `--space-3`, `--space-4`, `--target`, `--focus-width`. All pairs are in the README contrast table.
+
+### Accessibility
+
+- Focus order: after Show chart, the metrics summary, then (when open) Sort by, then each metric link in table order, then the chart region as before.
+- Summary and select are native: Enter and Space toggle the details, arrow keys change the select.
+- No live region for the sort: the screen reader reads the select's new value, and `aria-sort` gives the order during table navigation.
+- Each link's name is the metric name. The Series count is in the same row and read with it in table navigation.
+- At 320 px and at 200% zoom on a 1280 px window, nothing scrolls sideways with a 200-character metric name.
+
+### Copy
+
+| Element | Text |
+|---|---|
+| Summary | {n} metrics in this time range / 1 metric in this time range / First 1,000 metrics in this time range |
+| Loading | Loading metrics… |
+| Sort label | Sort by |
+| Sort options | Name / Series, most first |
+| Columns | Metric, Series |
+| Caption | Metrics in this time range and their Series |
+| Truncated hint | Only the first 1,000 names in name order are listed, so the biggest metric may be missing. Pick a shorter time range to see them all. |
+
+### Affected surfaces (hints)
+
+`telemetry-sqlite` `metric_names` and the names port (count distinct Series per entry), `telemetry-api` `encode_names`, `docs/install.md` (response shape), `index.html` (the details after `#metrics-form`), `app.css` (`.metric-list`, a link rule for `.metric-counts`, the `.tag-values` selectors extended if needed), `app.js` `loadNames` (fill the table from `state.metrics`) and one sort-and-render function that reuses `rangeParams` for the link hrefs. Aim for under 1.5 KB added to the always-loaded assets.
+
+### UI acceptance criteria
+
+1. With metrics stored, the closed summary reads "{n} metrics in this time range", where n is the number of distinct names.
+2. Opened, each row shows a metric name and its Series count over the range, grouped ("1,204").
+3. Default order is by name, A to Z. Choosing "Series, most first" puts the metric with the most Series in the first row, ties by name. This is the success signal.
+4. The active column header has the matching `aria-sort`, and focus stays on the select after the change.
+5. Changing the time range reloads the counts, keeps the sort choice, and shows "Loading metrics…" meanwhile.
+6. Following a metric link opens `/metrics` with the same range and that `name`, and the chart draws.
+7. A `truncated` answer shows "First 1,000 metrics in this time range" and the truncated hint.
+8. With no metrics, or a failed names request, the details is hidden and the existing notice or hint shows.
+9. Typing in the Metric field filters the datalist and leaves the table whole.
+10. At 320 px and at 200% zoom: no horizontal scroll with a 200-character name, and every link row is at least 44 px high.
+11. With the keyboard alone: open the summary, change the sort, reach and follow a link. Light and dark themes meet the contrast table. The asset budget test still passes.
+
+### Open questions (not blocking)
+
+1. Sort is not in the URL. Proposed: add `sort=series` only if an operator asks to bookmark it.
+2. The cap applies before the count, so a range with more than 1000 names can hide the biggest metric. Resolved: no server-side order by Series on `/names`, the hint tells the operator to narrow the range.
+
 ## Out of scope
 
-Several metrics on one chart, drag to zoom, stacked or bar charts, live refresh, attribute key suggestions, a link from a chart point to the logs of that minute, dashboards, and for tags several values of one key at once and Series counts in the metric list. Add them when an operator asks.
+Several metrics on one chart, drag to zoom, stacked or bar charts, live refresh, attribute key suggestions, a link from a chart point to the logs of that minute, dashboards, and for tags several values of one key at once and a server-side sort of the metric list by Series. Add them when an operator asks.

@@ -114,11 +114,13 @@ impl MetricStore for Fake {
                 name: "cpu".into(),
                 kind: MetricNameKind::Gauge,
                 unit: "1".into(),
+                series: 3,
             },
             MetricName {
                 name: "mem".into(),
                 kind: MetricNameKind::Counter,
                 unit: "By".into(),
+                series: 1,
             },
         ])
     }
@@ -1066,8 +1068,8 @@ fn metric_query_returns_the_documented_shape() {
         names,
         serde_json::json!({
             "metrics": [
-                {"name": "cpu", "kind": "gauge", "unit": "1"},
-                {"name": "mem", "kind": "counter", "unit": "By"}
+                {"name": "cpu", "kind": "gauge", "unit": "1", "series": 3},
+                {"name": "mem", "kind": "counter", "unit": "By", "series": 1}
             ],
             "truncated": false
         })
