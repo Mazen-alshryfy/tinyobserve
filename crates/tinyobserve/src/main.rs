@@ -52,13 +52,18 @@ fn fault_panic(_task: &str) {}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let [_, flag, path] = args.as_slice() else {
-        return usage();
+    let result = match args.as_slice() {
+        [_, flag, path] if flag == "--config" => {
+            Config::load(Path::new(path)).and_then(|config| run(path, config))
+        }
+        [_, check, flag, path] if check == "--check" && flag == "--config" => {
+            Config::load(Path::new(path)).map(|config| {
+                eprintln!("config ok ({})", counts(&config.alerting));
+            })
+        }
+        _ => return usage(),
     };
-    if flag != "--config" {
-        return usage();
-    }
-    match Config::load(Path::new(path)).and_then(|config| run(path, config)) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -357,6 +362,6 @@ fn assets() -> Option<tinyobserve_telemetry_api::Assets> {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: tinyobserve --config <path>");
+    eprintln!("usage: tinyobserve [--check] --config <path>");
     ExitCode::from(2)
 }

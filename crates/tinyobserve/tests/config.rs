@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -20,10 +21,9 @@ fn tmp(test: &str) -> PathBuf {
     dir
 }
 
-fn run(config: &Path) -> Outcome {
+fn exec(args: &[&OsStr]) -> Outcome {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tinyobserve"))
-        .arg("--config")
-        .arg(config)
+        .args(args)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -32,7 +32,7 @@ fn run(config: &Path) -> Outcome {
         if Instant::now() > deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("binary did not exit on a bad config");
+            panic!("binary did not exit");
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -41,6 +41,10 @@ fn run(config: &Path) -> Outcome {
         code: output.status.code(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+fn run(config: &Path) -> Outcome {
+    exec(&["--config".as_ref(), config.as_os_str()])
 }
 
 #[test]
@@ -516,4 +520,48 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
 
     let alive = child.try_wait().unwrap().is_none();
     assert!(alive, "the process died on SIGHUP");
+}
+
+#[test]
+fn check_rejects_what_a_reload_rejects() {
+    let dir = tmp("config_check");
+    let data = dir.join("data");
+    let config = write_config(&dir, "127.0.0.1:0", &data, "");
+    let check =
+        |config: &Path| exec(&["--check".as_ref(), "--config".as_ref(), config.as_os_str()]);
+
+    let out = check(&config);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains("config ok (monitors: 0, connectors: 0)"),
+        "{}",
+        out.stderr
+    );
+    assert!(!data.exists());
+
+    let dashboards = dir.join("dashboards");
+    fs::create_dir(&dashboards).unwrap();
+    let bad = dashboards.join("bad.toml");
+    fs::write(&bad, "title = 1\n").unwrap();
+    let out = check(&config);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(out.stderr.starts_with("error: "), "{}", out.stderr);
+    assert!(out.stderr.contains("bad.toml"), "{}", out.stderr);
+    fs::remove_file(&bad).unwrap();
+
+    let monitor = "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\nconnectors = [\"nope\"]\ncondition = { comparison = \">\", threshold = 1 }\nquery = { metric = \"x\", aggregation = \"max\", step_secs = 60 }\n";
+    let config = write_config(&dir, "127.0.0.1:0", &data, monitor);
+    let out = check(&config);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("alerting.monitors[0].connectors[0]"),
+        "{}",
+        out.stderr
+    );
+
+    let flag = OsStr::new("--check");
+    assert_eq!(exec(&[flag]).code, Some(2));
+    let out = exec(&["--config".as_ref(), config.as_os_str(), flag]);
+    assert_eq!(out.code, Some(2));
 }
