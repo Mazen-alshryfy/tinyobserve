@@ -839,7 +839,7 @@ Run:
 sudo systemctl reload tinyobserve
 ```
 
-This first checks the config and every Dashboard file as the service user, and then sends SIGHUP. tinyobserve rereads `/etc/tinyobserve/config.toml` and the dashboards directory and applies the new `[alerting]` section and the new Dashboards. The config file and every Dashboard file are checked, so an error in any section or file fails the reload. If the check finds an error, `systemctl reload` exits non-zero and sends no SIGHUP, so the service keeps its Monitors, Connectors and Dashboards. `systemctl` only says that the job failed. The reason is `error: ` followed by the setting or the file, and it is in `systemctl status tinyobserve` and `journalctl -u tinyobserve`.
+This first checks the config and every Dashboard file as the service user, and then sends SIGHUP. tinyobserve rereads `/etc/tinyobserve/config.toml` and the dashboards directory and applies the new `[alerting]` section and the new Dashboards. If the check finds an error, `systemctl reload` exits non-zero and sends no SIGHUP, so the service keeps its Monitors, Connectors and Dashboards. `systemctl` only says that the job failed. The reason is `error: ` followed by the setting or the file, and it is in `systemctl status tinyobserve` and `journalctl -u tinyobserve`.
 
 A file can still change between the check and the signal, and `kill -HUP` without systemd has no check. In those cases the journal has the result. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
 
