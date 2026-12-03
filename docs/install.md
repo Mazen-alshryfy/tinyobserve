@@ -4,7 +4,7 @@ This guide installs a release as a hardened systemd service, connects an OpenTel
 
 ## Prerequisites
 
-- A Linux VM (x86_64 or aarch64) with systemd, root access, `curl` and `sha256sum`. The manual install also needs `openssl`, `perl` and `setpriv` (from util-linux).
+- A Linux VM (x86_64 or aarch64) with systemd, root access, `curl` and `sha256sum`. The manual install also needs `openssl`, `perl`, and `setpriv` and `nsenter` (from util-linux).
 - A release version, for example `v0.6.0`. Set it once in your shell:
 
 ```sh
