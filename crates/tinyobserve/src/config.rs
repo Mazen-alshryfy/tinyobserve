@@ -22,7 +22,10 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = fs::read_to_string(path)
             .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", path.display()))?;
-        Self::parse(&text)
+        let mut config = Self::parse(&text)?;
+        let files = dashboard_files(path, &config.dashboards)?;
+        config.dashboards.extend(files);
+        Ok(config)
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
@@ -54,6 +57,56 @@ impl Config {
     }
 }
 
+/// Reads `dashboards/*.toml` next to the config file, in file name order.
+/// The file stem is the Dashboard name.
+fn dashboard_files(
+    config_path: &Path,
+    existing: &[tinyobserve_telemetry::Dashboard],
+) -> anyhow::Result<Vec<tinyobserve_telemetry::Dashboard>> {
+    let dir = config_path.with_file_name("dashboards");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => anyhow::bail!("cannot read {}: {err}", dir.display()),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", dir.display()))?
+            .path();
+        if path.extension().is_none_or(|ext| ext != "toml") || !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            anyhow::bail!("{}: file name is not valid UTF-8", path.display());
+        };
+        if !name.starts_with('.') {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut found: Vec<tinyobserve_telemetry::Dashboard> = Vec::new();
+    for path in paths {
+        let shown = path.display();
+        let text = fs::read_to_string(&path)
+            .map_err(|err| anyhow::anyhow!("cannot read {shown}: {err}"))?;
+        let file: tinyobserve_telemetry::DashboardFile = toml::from_str(&text)
+            .map_err(|err| anyhow::anyhow!("{shown}: {}", parse_error(&text, err)))?;
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        let dashboard = file.named(stem.unwrap_or_default().to_string());
+        if let Some(i) = existing.iter().position(|d| d.name == dashboard.name) {
+            anyhow::bail!(
+                "{shown}: name is already used by dashboards[{i}].name in {}",
+                config_path.display()
+            );
+        }
+        tinyobserve_telemetry::validate_dashboards(std::slice::from_ref(&dashboard))
+            .map_err(|err| anyhow::anyhow!("{shown}: {} {}", err.field(), err.problem()))?;
+        found.push(dashboard);
+    }
+    Ok(found)
+}
+
 /// Tokens shipped in deploy/config.example.toml, refused at startup.
 const EXAMPLE_TOKENS: [&str; 2] = ["replace-with-ingest-token", "replace-with-api-token"];
 
@@ -83,7 +136,9 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
         .next()
         .map(|first| first.trim_end_matches([':', ',']))
         .filter(|first| {
-            (first.starts_with("alerting.") || first.starts_with("dashboards["))
+            (first.starts_with("alerting.")
+                || first.starts_with("dashboards[")
+                || first.starts_with("panels["))
                 && first
                     .chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
@@ -673,5 +728,128 @@ mod tests {
         assert_eq!(config.alerting.monitors.len(), 1);
         assert_eq!(config.alerting.connectors.len(), 1);
         assert_eq!(config.dashboards.len(), 1);
+    }
+
+    const FILE: &str = "title = \"A\"\nrange = \"1h\"\n[[panels]]\nkind = \"timeseries\"\n[panels.query]\nmetric = \"m\"\naggregation = \"sum\"\n";
+
+    /// Writes `<temp>/<test>-<pid>/config.toml` with a Dashboard named `cfg`, and `files` in the `dashboards` directory beside it.
+    fn setup(test: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("dashboards");
+        fs::create_dir_all(dir.join("sub.toml")).unwrap();
+        for (name, text) in files {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        let path = root.join("config.toml");
+        fs::write(&path, DASHBOARD.replace("name = \"a\"", "name = \"cfg\"")).unwrap();
+        path
+    }
+
+    fn load_err(path: &Path) -> String {
+        Config::load(path).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_missing_dashboards_dir_adds_nothing() {
+        let path = setup("dash-missing", &[]);
+        fs::remove_dir_all(path.with_file_name("dashboards")).unwrap();
+        assert_eq!(Config::load(&path).unwrap().dashboards.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_dashboards_dir_adds_nothing() {
+        let path = setup("dash-empty", &[]);
+        assert_eq!(Config::load(&path).unwrap().dashboards.len(), 1);
+    }
+
+    #[test]
+    fn files_load_after_the_config_ones_and_others_are_ignored() {
+        let path = setup(
+            "dash-order",
+            &[
+                ("b.toml", FILE),
+                ("a.toml", FILE),
+                ("notes.md", "junk"),
+                ("a.toml.bak", "junk"),
+                (".hidden.toml", "junk"),
+            ],
+        );
+        let names: Vec<_> = Config::load(&path)
+            .unwrap()
+            .dashboards
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, ["cfg", "a", "b"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_file_without_the_toml_extension_is_ignored() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = setup("dash-non-utf8", &[]);
+        let name = std::ffi::OsStr::from_bytes(b"\xff.bak");
+        // macOS refuses such names, so the test only checks anything on Linux.
+        if fs::write(path.with_file_name("dashboards").join(name), "junk").is_err() {
+            return;
+        }
+        assert_eq!(Config::load(&path).unwrap().dashboards.len(), 1);
+    }
+
+    #[test]
+    fn a_name_key_in_a_file_is_refused() {
+        let path = setup("dash-name", &[("x.toml", &format!("name = \"x\"\n{FILE}"))]);
+        let err = load_err(&path);
+        assert!(err.contains("x.toml"), "{err}");
+        assert!(err.contains("name"), "{err}");
+    }
+
+    #[test]
+    fn a_wrapper_in_a_file_is_refused() {
+        let path = setup(
+            "dash-wrapper",
+            &[("x.toml", &format!("[[dashboards]]\n{FILE}"))],
+        );
+        assert!(load_err(&path).contains("x.toml"));
+    }
+
+    #[test]
+    fn a_name_used_in_config_names_both_places() {
+        let path = setup("dash-dup", &[("cfg.toml", FILE)]);
+        let err = load_err(&path);
+        assert!(err.contains("cfg.toml"), "{err}");
+        assert!(err.contains("dashboards[0].name"), "{err}");
+        assert!(err.contains("config.toml"), "{err}");
+    }
+
+    #[test]
+    fn a_file_setting_error_has_no_dashboards_prefix() {
+        let path = setup(
+            "dash-metric",
+            &[("x.toml", &FILE.replace("metric = \"m\"", "metric = \"\""))],
+        );
+        let err = load_err(&path);
+        let file = path.with_file_name("dashboards").join("x.toml");
+        assert_eq!(
+            err,
+            format!(
+                "{}: panels[0].query.metric must not be empty",
+                file.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_syntax_error_names_the_file_and_line_but_not_the_value() {
+        let path = setup(
+            "dash-syntax",
+            &[("x.toml", "title = \"secret-abc\" \"x\"\n")],
+        );
+        let err = load_err(&path);
+        assert!(err.contains("x.toml"), "{err}");
+        assert!(err.contains("line 1"), "{err}");
+        assert!(!err.contains("secret-abc"), "{err}");
     }
 }
