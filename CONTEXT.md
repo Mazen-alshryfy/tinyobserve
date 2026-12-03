@@ -70,6 +70,9 @@ _Avoid_: internal metric, meta-metric, own telemetry
 One metric name together with one exact set of resource and data-point attributes. Every metric point belongs to exactly one Series.
 _Avoid_: time series, stream, metric (when the labelled instance is meant)
 
+**Tag**:
+A resource attribute or data-point attribute of a Series. Shown together on the Metrics page, marked by kind, since queries filter them differently.
+
 **Point**:
 One timestamped value of a Series: a number for Gauges and Sums, a count, sum and bucket counts for Histograms.
 _Avoid_: sample, datapoint, measurement
