@@ -135,7 +135,7 @@ async fn handle<S: LogStore + MetricStore + TraceStore, L: Alerts>(
         "/api/alerts" => alert_states(state, alerts, request).await,
         "/api/dashboards" => dashboard_definitions(state, request).await,
         "/api/session" => session(state, request).await,
-        "/mcp" => mcp::handle(state, request).await,
+        "/mcp" => mcp::handle(state, alerts, request).await,
         _ => {
             if request.method() == Method::GET
                 && let Some((body, content_type)) = state.assets.and_then(|lookup| lookup(path))
@@ -431,6 +431,10 @@ async fn alert_states<S, L: Alerts>(
         Err(reply) => return reply,
     };
     drop(body);
+    list_alerts(state, alerts).await
+}
+
+async fn list_alerts<S, L: Alerts>(state: &State<S>, alerts: &L) -> Reply {
     let listing = timeout(
         Duration::from_secs(state.config.search_timeout_secs),
         alerts.list(),
@@ -454,6 +458,10 @@ async fn dashboard_definitions<S>(state: &State<S>, request: Request<Incoming>) 
     if let Err(reply) = read_request(state, request).await {
         return reply;
     }
+    list_dashboards(state)
+}
+
+fn list_dashboards<S>(state: &State<S>) -> Reply {
     let encoded = serde_json::to_vec(&Listing {
         dashboards: &state.dashboards.borrow(),
     });

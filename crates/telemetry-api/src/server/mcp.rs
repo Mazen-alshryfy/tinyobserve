@@ -6,12 +6,15 @@ use serde_json::{Map, Value, json};
 use tinyobserve_telemetry::{LogStore, MetricStore, TraceStore};
 
 use super::{
-    Reply, State, error, get_metric_tags, get_trace, json, list_metric_names, query_metrics,
-    read_request, search_logs, search_traces, unauthorized,
+    Reply, State, error, get_metric_tags, get_trace, json, list_alerts, list_dashboards,
+    list_metric_names, query_metrics, read_request, search_logs, search_traces, unauthorized,
 };
+use crate::Alerts;
 
 const VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 const TOOL: &str = "search_logs";
+const LIST_MONITORS: &str = "list_monitors";
+const LIST_DASHBOARDS: &str = "list_dashboards";
 const METRIC_NAMES: &str = "list_metric_names";
 const METRIC_TAGS: &str = "get_metric_tags";
 const METRIC_QUERY: &str = "query_metrics";
@@ -57,8 +60,9 @@ struct Text<'a> {
     text: &'a str,
 }
 
-pub(super) async fn handle<S: LogStore + MetricStore + TraceStore>(
+pub(super) async fn handle<S: LogStore + MetricStore + TraceStore, L: Alerts>(
     state: &State<S>,
+    alerts: &L,
     request: Request<Incoming>,
 ) -> Reply {
     if request.method() != Method::POST {
@@ -101,7 +105,9 @@ pub(super) async fn handle<S: LogStore + MetricStore + TraceStore>(
             *reply.status_mut() = StatusCode::ACCEPTED;
             reply
         }
-        Ok(Message::Request { id, method, params }) => dispatch(state, &id, &method, params).await,
+        Ok(Message::Request { id, method, params }) => {
+            dispatch(state, alerts, &id, &method, params).await
+        }
     }
 }
 
@@ -177,8 +183,9 @@ fn invalid_params(id: &Value, message: &str) -> Reply {
     failure(StatusCode::OK, id, INVALID_PARAMS, message)
 }
 
-async fn dispatch<S: LogStore + MetricStore + TraceStore>(
+async fn dispatch<S: LogStore + MetricStore + TraceStore, L: Alerts>(
     state: &State<S>,
+    alerts: &L,
     id: &Value,
     method: &str,
     mut params: Map<String, Value>,
@@ -198,7 +205,7 @@ async fn dispatch<S: LogStore + MetricStore + TraceStore>(
         "ping" => success(id, json!({})),
         "tools/list" => success(
             id,
-            json!({"tools": [tool(), traces_tool(), trace_tool(), metric_names_tool(), metric_tags_tool(), metric_query_tool()]}),
+            json!({"tools": [tool(), traces_tool(), trace_tool(), metric_names_tool(), metric_tags_tool(), metric_query_tool(), list_monitors_tool(), list_dashboards_tool()]}),
         ),
         "tools/call" => {
             let name = params.remove("name");
@@ -215,25 +222,52 @@ async fn dispatch<S: LogStore + MetricStore + TraceStore>(
                 Some(METRIC_NAMES) => list_metric_names(state, &encoded).await,
                 Some(METRIC_TAGS) => get_metric_tags(state, &encoded).await,
                 Some(METRIC_QUERY) => query_metrics(state, &encoded).await,
+                Some(LIST_MONITORS) if arguments.is_empty() => list_alerts(state, alerts).await,
+                Some(LIST_DASHBOARDS) if arguments.is_empty() => list_dashboards(state),
+                Some(LIST_MONITORS | LIST_DASHBOARDS) => {
+                    return invalid_params(id, "this tool takes no arguments");
+                }
                 _ => return invalid_params(id, "unknown tool"),
             };
-            let is_error = reply.status() != StatusCode::OK;
-            let Ok(collected) = reply.into_body().collect().await;
-            let body = collected.to_bytes();
-            let text = String::from_utf8_lossy(&body);
-            success(
-                id,
-                ToolResult {
-                    content: [Text {
-                        r#type: "text",
-                        text: &text,
-                    }],
-                    is_error,
-                },
-            )
+            tool_result(id, reply).await
         }
         _ => failure(StatusCode::OK, id, METHOD_NOT_FOUND, "method not found"),
     }
+}
+
+async fn tool_result(id: &Value, reply: Reply) -> Reply {
+    let is_error = reply.status() != StatusCode::OK;
+    let Ok(collected) = reply.into_body().collect().await;
+    let body = collected.to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    success(
+        id,
+        ToolResult {
+            content: [Text {
+                r#type: "text",
+                text: &text,
+            }],
+            is_error,
+        },
+    )
+}
+
+fn list_monitors_tool() -> Value {
+    json!({
+        "name": LIST_MONITORS,
+        "description": "List the Monitors with the current state of each Alert (ok, firing or no_data). Returns the same data as the alerts page and the same response as POST /api/alerts.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
+    })
+}
+
+fn list_dashboards_tool() -> Value {
+    json!({
+        "name": LIST_DASHBOARDS,
+        "description": "List every Dashboard with its Panels and each Panel's query. Returns the same response as POST /api/dashboards, read live so it follows config reloads.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
+    })
 }
 
 fn nanos_schema() -> Value {
