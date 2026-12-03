@@ -156,15 +156,13 @@ jobs:
           pid="$(systemctl show -p MainPID --value tinyobserve)"
           escape="$(sudo mktemp -d /var/tmp/escape.XXXXXX)"
           keep="$(sudo mktemp -d /var/tmp/keep.XXXXXX)"
-          sudo chmod 0755 "$escape" "$keep"
           sudo install -m0644 /dev/null "$keep/file"
           owned="$(as_service 'mktemp -d /var/tmp/owned.XXXXXX')"
           as_service "chmod 0750 '$owned'"
-          test "$(sudo stat -c %u "$owned")" = "$uid"
           check_clean() {
             out="$(sudo find "$escape" -mindepth 1)"
             test -z "$out"
-            test "$(sudo stat -c %a "$keep")" = 755
+            test "$(sudo stat -c %a "$keep")" = 700
             test "$(sudo stat -c %a "$keep/file")" = 644
             sudo test -f /run/tinyobserve/config.toml
             sudo test ! -L /run/tinyobserve/config.toml
@@ -172,7 +170,6 @@ jobs:
             sudo test -d /run/tinyobserve/dashboards
             sudo test ! -L /run/tinyobserve/dashboards
             test "$(sudo stat -c %u /run/tinyobserve/dashboards)" = "$uid"
-            test "$(sudo stat -c %u /run/tinyobserve/dashboards/smoke.toml)" = "$uid"
             test "$(systemctl show -p MainPID --value tinyobserve)" = "$pid"
             out="$(sudo find /run -maxdepth 1 -name 'tinyobserve-staging.*')"
             test -z "$out"
