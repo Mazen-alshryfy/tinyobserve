@@ -673,7 +673,7 @@ h2 {
 .tags summary {
   display: block;
   position: relative;
-  padding-left: calc(1rem + var(--space-2));
+  padding: calc((var(--target) - 1lh) / 2) 0 calc((var(--target) - 1lh) / 2) calc(1rem + var(--space-2));
   overflow-wrap: anywhere;
 }
 
