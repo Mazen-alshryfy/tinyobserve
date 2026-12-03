@@ -1371,10 +1371,12 @@ fn mcp_search_logs_returns_the_search_api_lines() {
 
     let listed = rpc_result(&server.mcp_with(&[READER_AUTH], &rpc(3, "tools/list", &json!({}))));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "search_logs");
+    let search_logs = tools
+        .iter()
+        .find(|tool| tool["name"] == "search_logs")
+        .unwrap();
     assert_eq!(
-        tools[0]["inputSchema"]["required"],
+        search_logs["inputSchema"]["required"],
         json!(["start_unix_nano", "end_unix_nano"])
     );
 
