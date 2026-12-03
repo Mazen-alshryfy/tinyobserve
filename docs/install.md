@@ -365,6 +365,43 @@ A request that breaks a limit gets a 400 response with a message in `error`:
 
 A query that runs longer than `api.search_timeout_secs` gets a 503 response with `Retry-After: 1`, and the same happens when too many requests are already running. A request gets a 503 response with `Retry-After: 1` when it cannot be queued for the storage reader, because the queue is full or the reader is gone. A read that fails, or a reader that stops after it accepted the request, gets a 500 response.
 
+#### Tags of a metric
+
+To list the tag keys of one metric and their most common values over the same period, run:
+
+```sh
+curl -s -X POST http://127.0.0.1:8080/api/metrics/tags \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\": \"http.server.request.duration\", \"start_unix_nano\": \"$(( START * 1000000000 ))\", \"end_unix_nano\": \"$(( END * 1000000000 ))\"}"
+```
+
+```json
+{
+  "series": 3,
+  "tags": [
+    {
+      "key": "http.route",
+      "kind": "point",
+      "value_count": 3,
+      "values": [
+        {"value": "/health", "series": 1},
+        {"value": "/orders", "series": 1},
+        {"value": "/users", "series": 1}
+      ]
+    },
+    {
+      "key": "service.name",
+      "kind": "resource",
+      "value_count": 1,
+      "values": [{"value": "timonier", "series": 3}]
+    }
+  ]
+}
+```
+
+`series` counts each distinct Series once, even when it is stored in several day files. `kind` is `resource` or `point`, and a key present as both is listed twice. `value_count` is the full number of distinct values, and `values` holds at most 20 of them, the ones carried by the most Series first. Tags are sorted by `value_count`, largest first, then by key. Like the names, the result has day file granularity: a Series is counted when it is stored in any UTC day file that overlaps the range. Values use the same JSON rendering as the labels of a group. A metric with too many Series or distinct values gets a 400 response with `metric has too many series or tag values to list over this range, pick a shorter range`, at about 16 MiB of working memory. An empty name and a bad range are refused as for `/api/metrics/query`.
+
 ### Check timonier's traces
 
 Traces are found with `POST /api/traces/search` and read whole with `POST /api/traces/get`. Both take the API token and a JSON body. This example lists the traces of the last hour that have a `GET /cart` span of at least 500 ms from the `timonier` service.

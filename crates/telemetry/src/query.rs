@@ -153,6 +153,60 @@ pub struct MetricNames {
     pub truncated: bool,
 }
 
+/// Most values listed per tag.
+pub const MAX_TAG_VALUES: usize = 20;
+
+/// Where a tag is attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TagKind {
+    /// Attribute of the resource.
+    Resource,
+    /// Attribute of the data point.
+    Point,
+}
+
+impl TagKind {
+    /// Lowercase name of the kind.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resource => "resource",
+            Self::Point => "point",
+        }
+    }
+}
+
+/// A value of a tag and the number of Series carrying it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagValue {
+    /// The value.
+    pub value: AnyValue,
+    /// Series of the metric carrying this value.
+    pub series: u64,
+}
+
+/// A tag key of a metric with its distinct values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tag {
+    /// Attribute key.
+    pub key: String,
+    /// Where the key is attached.
+    pub kind: TagKind,
+    /// Number of distinct values, listed or not.
+    pub value_count: u64,
+    /// Most Series first, at most `MAX_TAG_VALUES`.
+    pub values: Vec<TagValue>,
+}
+
+/// Tags of a metric over a range.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MetricTags {
+    /// Distinct Series of the metric in the range.
+    pub series: u64,
+    /// Tags, most values first.
+    pub tags: Vec<Tag>,
+}
+
 /// Read entry point: validates each query and clamps limits and ranges before calling the store.
 pub struct Search<S> {
     store: S,
@@ -197,6 +251,20 @@ impl<S: MetricStore> Search<S> {
             return Err(QueryError::InvalidQuery("by labels must be distinct"));
         }
         self.store.aggregate(query).await
+    }
+
+    /// Rejects an empty name or an invalid range, then reads the tags of the metric.
+    pub async fn metric_tags(
+        &self,
+        name: String,
+        start: u64,
+        end: u64,
+    ) -> Result<MetricTags, QueryError> {
+        if name.is_empty() {
+            return Err(QueryError::InvalidQuery("metric name must not be empty"));
+        }
+        let end = checked_range(start, end)?;
+        self.store.tags(name, start, end).await
     }
 
     /// Lists metrics with a series in the range, ascending, truncated at `MAX_NAMES`.

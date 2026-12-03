@@ -500,7 +500,7 @@ mod tests {
 
     use tinyobserve_telemetry::{
         Aggregation, Cursor, LogCount, LogCountQuery, LogRecord, MetricGroup, MetricName,
-        MetricQuery, MetricResult, Page, Point, Query, QueryError, Severity,
+        MetricQuery, MetricResult, MetricTags, Page, Point, Query, QueryError, Severity,
     };
 
     use super::*;
@@ -581,6 +581,15 @@ mod tests {
             _: usize,
         ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send {
             std::future::ready(Ok(Vec::new()))
+        }
+
+        fn tags(
+            &self,
+            _: String,
+            _: u64,
+            _: u64,
+        ) -> impl Future<Output = Result<MetricTags, QueryError>> + Send {
+            std::future::ready(Ok(MetricTags::default()))
         }
     }
 

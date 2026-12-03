@@ -330,7 +330,7 @@ After each successful chart, `history.replaceState` writes `range`, `from`, `to`
 - `<h1>` "Metrics" (visually hidden), document title "Metrics · tinyobserve". Logs keeps "Logs · tinyobserve".
 - The chart box is `role="img"` with an `aria-label` that summarises it: "Chart of http.server.request.duration, p95, by http.route, last 1 hour, 4 lines. Values are in the data table below." The canvases inside are `aria-hidden="true"`. The pointer cursor is a visual extra; the keyboard and screen-reader path to the values is the legend (latest value per line) and the data table.
 - Legend checkboxes: the label is the group name, and the value is in the label too ("http.route=/health, 0.25 s"), so a screen reader reads both. The line sample is `aria-hidden`.
-- The status line stays the only `role="status"` region. Error panels use `role="alert"`.
+- The status line is the only `role="status"` region besides the tags summary (see "Tags of the picked metric"). Error panels use `role="alert"`.
 - Metric field hint: none by default. The truncation or failure hint attaches through `aria-describedby`.
 - Step hint (shown only when the aggregation is Rate per second): "Use a step at least as long as the collection interval, often 1 minute." Linked with `aria-describedby`.
 - Touch targets: nav links, checkboxes' labels, summaries and buttons are at least `--target` high.
@@ -411,6 +411,137 @@ Layout and accessibility:
 3. Only the time range is shared. Should each page also remember its own last filters when you come back (for example in `sessionStorage`)? Proposed: no, until someone asks.
 4. `uplot.js` is injected by `app.js` on `/metrics` only, after the first successful query that returns data. The logs page never loads it, which saves 52 KB per logs load.
 
+## Tags of the picked metric (story #205)
+
+Job: when I pick a metric, I want to see its tags, their values and how many Series it has, so I know what to filter on and which tag makes the metric big.
+
+### Flow
+
+1. Each "Show chart" (or a load with `name` in the URL) also sends the tags request, in parallel with the chart query, for the same metric name and time range. Group by and attribute filters do not apply: the counts are for the whole metric. A new submit aborts the previous tags request, as for the chart.
+2. The tags section fills in on its own. The chart and the tags never wait for each other, and a failure of one leaves the other alone.
+3. Exits: success (Series count and tag list), no tags, no Series in the range, or the tags error panel. `401` goes to sign-in as everywhere.
+
+The UI needs from the endpoint: the Series count, and per tag the key, whether it is a resource or a point attribute, the distinct value count, and up to 20 values each with its Series count, most Series first. A key present as both a resource and a point attribute is two tags, one per kind, because queries filter them differently.
+
+### Layout
+
+A `<section class="tags" aria-labelledby="tags-heading">` after `#chart-region`, inside `<main>`, hidden until the first "Show chart". It sits on `--color-bg`, `margin-top: var(--space-5)`.
+
+```
+wide (1280 px, main column 72rem)
+| Tags                                                                  | h2
+| 1,204 Series of system.cpu.usage in this time range, 4 tags.          | summary line
+| > host  resource attribute, 12 values                                 | details, closed
+| v cpu  point attribute, 8 values                                      | details, open
+|     Value     Series                                                  |
+|     cpu0         151                                                  |
+|     cpu1         151                                                  |
+| > state  point attribute, 3 values                                    |
+| v k8s.pod.name  resource attribute, 57 values                         |
+|     Value                                 Series                      |
+|     api-7c9f8d6b5-x2x9z                       41                      |
+|     ... 20 rows ...                                                   |
+|     and 37 more                                                       |
+
+narrow (320 px)
+| Tags                         |
+| 1,204 Series of              |
+| system.cpu.usage in this     |
+| time range, 4 tags.          |
+| > host                       |
+|   resource attribute,        |
+|   12 values                  |
+| v k8s.pod.name               |
+|   resource attribute,        |
+|   57 values                  |
+|   Value              Series  |
+|   api-7c9f8d6b5-             |
+|   x2x9z                  41  |
+|   and 37 more                |
+```
+
+- Heading: `<h2 id="tags-heading">Tags</h2>`, `--text-base`, `--weight-bold`, as the notice heading.
+- Summary line: `<p id="tags-summary" role="status">`, `--color-text-muted`. It is the only line that changes for loading, empty, no tags and success.
+- Tag list: a `<ul>` with no bullets, one `<li>` per tag holding a `<details class="more-filters">`, closed by default. It reuses that summary style: `min-height: var(--target)` and the triangle marker. Tags are sorted by distinct value count, highest first, then by key, so the tag that makes the metric big is on top.
+- Tag summary content: the key in `--font-mono`, a space, then `<span class="hint">` with "resource attribute, 12 values" or "point attribute, 1 value". The kind is a word, never a colour. In the narrow layout the hint wraps under the key (`flex-wrap: wrap` on the summary, hint indented by the marker width as `.gval` does). Keys wrap with `overflow-wrap: anywhere`.
+- Values: a `<table class="tag-values">` inside the details, reusing the `.table-box` cell rules (`--space-1` `--space-3` padding, `--color-border` bottom line, `--text-small`, `--font-mono` cells). Columns "Value" (left aligned, `white-space: normal; overflow-wrap: anywhere`) and "Series" (right aligned, numbers grouped as "1,204"). The table is `width: auto` with no scroll box: the value column wraps, so it never needs one. `<caption class="visually-hidden">` reads "Values of k8s.pod.name".
+- Value text: a string as is, an empty string as `(empty)` in `--color-text-muted`, any other JSON value (number, bool, large integer) as its JSON text, as group labels do (see #159 for large integers).
+- More than 20 values: the 20 rows, then `<p class="hint">and 37 more</p>` under the table, where 37 is the distinct count minus 20. With 20 values or fewer there is no such line.
+
+### States
+
+| State | Tags section | Summary line |
+|---|---|---|
+| No metric picked yet | hidden | |
+| Loading, first time | heading and summary line only | "Loading tags…" |
+| Loading, after a previous result | previous list stays at `opacity: 0.6`, section `aria-busy="true"`. Open tags close when the new result arrives. | "Loading tags…" |
+| Success | list as above | "1,204 Series of system.cpu.usage in this time range, 4 tags." (singular: "1 Series", "1 tag") |
+| No tags | no list | "1 Series of my.metric in this time range. This metric has no tags." |
+| No Series in the range | no list | "No Series of my.metric in this time range." |
+| Error (`400`, `500`, network, `503` after the `post` retry) | error panel in the section, list removed | empty |
+| `401` | sign-in view | |
+
+The error panel is a second `.error-panel` with `role="alert"`, as logs has `more-error-panel`. It holds the heading "Can't load the tags", the same sentences as the chart for `503`, `500` and network, and a "Try again" secondary button that re-sends only the tags request. Focus does not move to it: the chart stays the main result, and the alert role announces it.
+
+Focus and disabled: summaries and the button use the README focus outline. Nothing is disabled.
+
+### Tokens
+
+No new tokens. Used: `--color-bg`, `--color-text`, `--color-text-muted` (summary line, kind and count, "and N more", `(empty)`), `--color-border` (table lines), `--color-danger` (panel), `--color-accent` (focus), `--font-mono` (keys, values, counts), `--text-base`, `--text-small`, `--weight-bold`, `--space-1` to `--space-5`, `--target`, `--focus-width`, `--radius`. Every pair is in the README contrast table for light and dark (muted on bg 6.9 and 8.2, border on bg 3.9 and 4.8). Nothing draws on canvas, so the theme switch needs no script.
+
+### Accessibility
+
+- Focus order after the chart: each tag summary in list order, then "Try again" when the panel shows. Tables are not focusable (no scroll box).
+- Each summary reads "host resource attribute, 12 values". Enter and Space toggle it (native `<details>`).
+- Values table: `<th scope="col">` "Value" and "Series", caption as above.
+- `#tags-summary` is a polite live region, so a screen reader hears "Loading tags…" then the count. This is a second status region on the page, allowed here because the chart and the tags finish at different times.
+- At 320 px and at 200% zoom on a 1280 px window, nothing scrolls sideways with a 200-character value or key.
+
+### Copy
+
+| Element | Text |
+|---|---|
+| Heading | Tags |
+| Loading | Loading tags… |
+| Success | {n} Series of {name} in this time range, {k} tags. |
+| No tags | {n} Series of {name} in this time range. This metric has no tags. |
+| No Series | No Series of {name} in this time range. |
+| Kind | resource attribute / point attribute |
+| Count | {n} values / 1 value |
+| Columns | Value, Series |
+| Caption | Values of {key} |
+| Overflow | and {n} more |
+| Empty value | (empty) |
+| Error heading | Can't load the tags |
+| Retry | Try again |
+
+### Size
+
+Always-loaded assets are at 54,723 of 61,440 B, and `charts.js` at 8,846 of 12,288 B. Aim for under 2 KB added in total: the section and its panel in `index.html`, about 5 CSS rules (reuse `.more-filters`, the `.table-box` cell rules, `.hint`, `.error-panel`), and one render function. `charts.js` only loads after a chart with data, so tags code placed there would need that load moved. The architect picks.
+
+### Affected surfaces (hints)
+
+`index.html` (tags section after `#chart-region`), `app.css` (`.tags`, `.tag-values`), `app.js` `runQuery` (start the parallel request) and a render function, the new endpoint in `telemetry-api` and `docs/install.md`.
+
+### UI acceptance criteria
+
+1. Show chart for `system.cpu.usage` shows "Tags" and "{n} Series of system.cpu.usage in this time range, {k} tags.", with `n` equal to the distinct Series in the range.
+2. Each tag shows its key, "resource attribute" or "point attribute", and "{n} values". Tags are ordered by value count, highest first.
+3. Opening `host` lists its values with Series counts, most Series first. This is the success signal of the story.
+4. A tag with 57 values lists 20 rows, then "and 37 more". A tag with 20 values shows no such line.
+5. A metric without tags says "This metric has no tags." and shows no list.
+6. Attribute filters and Group by change the chart but not the tag counts.
+7. A failing tags request shows "Can't load the tags" with "Try again" while the chart still draws. A failing chart still shows the tags.
+8. At 320 px and at 200% zoom: no horizontal scroll with a 200-character value, and summaries wrap under the key.
+9. Light and dark themes both meet the README contrast table. Kinds are told apart by text only.
+10. With the keyboard alone, every tag opens. A screen reader hears the summary line when it changes.
+11. The asset budget test still passes.
+
+### Open questions (not blocking)
+
+1. "Tag" is not in `CONTEXT.md`. Proposed: add it as "a resource or data-point attribute key of a metric, with its values".
+2. A metric with many tag keys (say 100) makes a long list. Proposed: no cap on keys until someone hits it. The API caps values per tag only.
+
 ## Out of scope
 
-Several metrics on one chart, drag to zoom, stacked or bar charts, live refresh, attribute key suggestions, a link from a chart point to the logs of that minute, and dashboards. Add them when an operator asks.
+Several metrics on one chart, drag to zoom, stacked or bar charts, live refresh, attribute key suggestions, a link from a chart point to the logs of that minute, dashboards, and for tags a click on a value to filter the chart (next story) and Series counts in the metric list. Add them when an operator asks.

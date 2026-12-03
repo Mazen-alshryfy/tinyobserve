@@ -37,7 +37,7 @@ fn key_value_to_wire(kv: &KeyValue) -> wire::KeyValue {
     }
 }
 
-fn any_from_wire(value: wire::AnyValue) -> AnyValue {
+pub(crate) fn any_from_wire(value: wire::AnyValue) -> AnyValue {
     use wire::any_value::Value;
     match value.value {
         None => AnyValue::Empty,

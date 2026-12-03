@@ -88,6 +88,7 @@ function showView(name) {
 function showSignin(notice) {
   state.controller?.abort();
   state.names?.abort();
+  state.tags?.abort();
   window.routeTraces?.reset();
   window.routeDashboards?.reset();
   showView("signin");
@@ -152,6 +153,7 @@ async function signIn(event) {
 
 async function signOut() {
   state.controller?.abort();
+  state.tags?.abort();
   const response = await fetch("/api/session", { method: "DELETE", credentials: "same-origin" }).catch(() => null);
   if (!response?.ok) {
     setStatus("Can't sign out. Check your connection, then try again.");
@@ -829,6 +831,85 @@ function showResult(data, query) {
   setStatus(`${shown}, ${steps} ${steps === 1 ? "step" : "steps"} of ${stepLabel(query.step)}. Times are in ${TZ}.`);
 }
 
+function tagItem(tag) {
+  const count = tag.value_count;
+  const summary = el("summary");
+  summary.append(el("span", "tag-key", tag.key), el("span", "hint", `${tag.kind} attribute, ${count.toLocaleString("en-US")} ${count === 1 ? "value" : "values"}`));
+  const head = el("tr");
+  for (const title of ["Value", "Series"]) {
+    const th = el("th", "", title);
+    th.scope = "col";
+    head.append(th);
+  }
+  const table = el("table", "tag-values");
+  const thead = el("thead");
+  const tbody = el("tbody");
+  thead.append(head);
+  for (const { value, series } of tag.values) {
+    const row = el("tr");
+    const cell = el("td", "", typeof value === "string" ? value : JSON.stringify(value));
+    if (value === "") cell.replaceChildren(el("span", "hint", "(empty)"));
+    row.append(cell, el("td", "", series.toLocaleString("en-US")));
+    tbody.append(row);
+  }
+  table.append(el("caption", "visually-hidden", `Values of ${tag.key}`), thead, tbody);
+  const details = el("details", "more-filters");
+  details.append(summary, table);
+  if (count > tag.values.length) details.append(el("p", "hint", `and ${count - tag.values.length} more`));
+  const item = el("li");
+  item.append(details);
+  return item;
+}
+
+function renderTags(data, name) {
+  const items = data.tags.map(tagItem);
+  $("tags-list").replaceChildren(...items);
+  const total = data.series.toLocaleString("en-US");
+  const where = `of ${name} in this time range`;
+  $("tags-summary").textContent = !data.series
+    ? `No Series ${where}.`
+    : items.length
+      ? `${total} Series ${where}, ${items.length} ${items.length === 1 ? "tag" : "tags"}.`
+      : `${total} Series ${where}. This metric has no tags.`;
+}
+
+async function runTags(query) {
+  state.tags?.abort();
+  const controller = new AbortController();
+  state.tags = controller;
+  const { name, start_unix_nano, end_unix_nano } = query.body;
+  $("tags").hidden = false;
+  $("tags").setAttribute("aria-busy", "true");
+  $("tags-error").hidden = true;
+  $("tags-summary").textContent = "Loading tags…";
+  $("tags-retry").onclick = () => runTags(query);
+  const fail = (sentence) => {
+    if (controller.signal.aborted) return;
+    $("tags-list").replaceChildren();
+    $("tags-summary").textContent = "";
+    $("tags-error-text").textContent = sentence;
+    $("tags-error").hidden = false;
+  };
+  try {
+    const response = await post("/api/metrics/tags", { name, start_unix_nano, end_unix_nano }, controller.signal);
+    if (controller.signal.aborted) return;
+    if (response.status === 401) {
+      showSignin(flag() ? SESSION_ENDED : "");
+      return;
+    }
+    if (response.status === 400 && (await errorMessage(response.clone())).includes("too many series")) {
+      return fail("This metric has too many Series or tag values to list over this range. Pick a shorter range.");
+    }
+    if (!response.ok) return fail(await failure(response, "query"));
+    const data = await response.json();
+    if (!controller.signal.aborted) renderTags(data, name);
+  } catch (err) {
+    if (!controller.signal.aborted) fail(NETWORK_ERROR);
+  } finally {
+    if (state.tags === controller) $("tags").setAttribute("aria-busy", "false");
+  }
+}
+
 async function runQuery() {
   const query = readQuery();
   if (!query) return;
@@ -840,6 +921,7 @@ async function runQuery() {
   $("metrics-error").hidden = true;
   $("chart-region").setAttribute("aria-busy", "true");
   setStatus("Loading chart…");
+  runTags(query);
   try {
     const response = await post("/api/metrics/query", query.body, controller.signal);
     if (response.status === 401) {

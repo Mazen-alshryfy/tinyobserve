@@ -233,7 +233,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
-    use crate::{MetricName, MetricQuery, MetricResult, QueryError};
+    use crate::{MetricName, MetricQuery, MetricResult, MetricTags, QueryError};
 
     /// `sizes` is what the stored size port reports; `None` makes the read fail.
     #[derive(Default)]
@@ -274,6 +274,15 @@ mod tests {
                 _: u64,
                 _: usize,
             ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send {
+                std::future::ready(Err(QueryError::StorageUnavailable))
+            }
+
+            fn tags(
+                &self,
+                _: String,
+                _: u64,
+                _: u64,
+            ) -> impl Future<Output = Result<MetricTags, QueryError>> + Send {
                 std::future::ready(Err(QueryError::StorageUnavailable))
             }
         };

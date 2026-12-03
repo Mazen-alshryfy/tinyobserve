@@ -21,7 +21,10 @@ use tokio::time::timeout;
 use tinyobserve_telemetry::{Dashboard, LogStore, MetricStore, QueryError, Search, TraceStore};
 
 use crate::config::Config;
-use crate::metrics::{encode_metrics, encode_names, parse_metrics_request, parse_names_request};
+use crate::metrics::{
+    encode_metrics, encode_names, encode_tags, parse_metrics_request, parse_names_request,
+    parse_tags_request,
+};
 use crate::traces::{encode_trace, encode_trace_page, parse_trace_request, parse_traces_request};
 use crate::{
     Alerts, Assets, MAX_BODY_BYTES, MAX_RESPONSE_BYTES, encode_page, parse_request, session,
@@ -126,6 +129,7 @@ async fn handle<S: LogStore + MetricStore + TraceStore, L: Alerts>(
         "/api/logs/search" => search(state, request).await,
         "/api/metrics/query" => metrics_query(state, request).await,
         "/api/metrics/names" => metrics_names(state, request).await,
+        "/api/metrics/tags" => metrics_tags(state, request).await,
         "/api/traces/search" => traces_search(state, request).await,
         "/api/traces/get" => traces_get(state, request).await,
         "/api/alerts" => alert_states(state, alerts, request).await,
@@ -338,6 +342,26 @@ async fn metrics_names<S: MetricStore>(state: &State<S>, request: Request<Incomi
         "query timed out",
         state.search.metric_names(start, end),
         encode_names,
+    )
+    .await
+}
+
+async fn metrics_tags<S: MetricStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+    let (body, _permit) = match read_request(state, request).await {
+        Ok(read) => read,
+        Err(reply) => return reply,
+    };
+    let (name, start, end) = match parse_tags_request(&body) {
+        Ok(parsed) => parsed,
+        Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    drop(body);
+    answer(
+        "metric tags",
+        state.config.search_timeout_secs,
+        "query timed out",
+        state.search.metric_tags(name, start, end),
+        encode_tags,
     )
     .await
 }
