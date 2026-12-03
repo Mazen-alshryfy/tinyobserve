@@ -311,11 +311,14 @@ async fn metrics_query<S: MetricStore>(state: &State<S>, request: Request<Incomi
         Ok(read) => read,
         Err(reply) => return reply,
     };
-    let query = match parse_metrics_request(&body) {
+    query_metrics(state, &body).await
+}
+
+async fn query_metrics<S: MetricStore>(state: &State<S>, body: &[u8]) -> Reply {
+    let query = match parse_metrics_request(body) {
         Ok(query) => query,
         Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    drop(body);
     answer(
         "metric query",
         state.config.search_timeout_secs,
@@ -331,11 +334,14 @@ async fn metrics_names<S: MetricStore>(state: &State<S>, request: Request<Incomi
         Ok(read) => read,
         Err(reply) => return reply,
     };
-    let (start, end) = match parse_names_request(&body) {
+    list_metric_names(state, &body).await
+}
+
+async fn list_metric_names<S: MetricStore>(state: &State<S>, body: &[u8]) -> Reply {
+    let (start, end) = match parse_names_request(body) {
         Ok(range) => range,
         Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    drop(body);
     answer(
         "metric names",
         state.config.search_timeout_secs,
@@ -351,11 +357,14 @@ async fn metrics_tags<S: MetricStore>(state: &State<S>, request: Request<Incomin
         Ok(read) => read,
         Err(reply) => return reply,
     };
-    let (name, start, end) = match parse_tags_request(&body) {
+    get_metric_tags(state, &body).await
+}
+
+async fn get_metric_tags<S: MetricStore>(state: &State<S>, body: &[u8]) -> Reply {
+    let (name, start, end) = match parse_tags_request(body) {
         Ok(parsed) => parsed,
         Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    drop(body);
     answer(
         "metric tags",
         state.config.search_timeout_secs,
