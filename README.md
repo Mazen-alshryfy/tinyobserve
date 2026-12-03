@@ -15,7 +15,7 @@ It is made for a small machine: a 1 GB VM or a Raspberry Pi. In the one-hour tes
 
 ## Quick start
 
-You need Docker with Compose v2 and `openssl`. Pick a release, then download the Compose file and the container config, and replace the placeholder tokens (the `sed -i` form below is for GNU sed on Linux):
+You need Docker with Compose v2 and `openssl`. Pick a release, then download the Compose file and the container config, and replace the placeholder tokens:
 
 ```sh
 VERSION=v0.5.0
@@ -25,10 +25,10 @@ curl -fsSL "$RAW/deploy/compose.example.yaml" -o compose.yaml
 curl -fsSL "$RAW/deploy/config.container.toml" -o config.toml
 INGEST_TOKEN="$(openssl rand -hex 32)"
 API_TOKEN="$(openssl rand -hex 32)"
-sed -i \
+sed -i.bak \
   -e "s/replace-with-ingest-token/$INGEST_TOKEN/" \
   -e "s/replace-with-api-token/$API_TOKEN/" \
-  config.toml
+  config.toml && rm config.toml.bak
 chmod 0644 config.toml
 echo "TINYOBSERVE_IMAGE=ghcr.io/jdrouet/tinyobserve:${VERSION#v}" > .env
 docker compose up -d
