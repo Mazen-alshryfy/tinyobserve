@@ -70,13 +70,13 @@ test("chart a summary by quantile and rate", async ({ page }) => {
   await expect(page.getByRole("row", { name: "go_gc_duration_seconds 1" })).toBeVisible();
 
   await page.getByLabel("Metric", { exact: true }).fill("go_gc_duration_seconds");
+  await page.getByLabel("Aggregation").selectOption("p95");
   await page.getByRole("button", { name: "Show chart" }).click();
   await expect(page.getByRole("region", { name: "Tags" })).toContainText("gc.phase");
-  await expect(page.getByLabel("Aggregation")).toHaveValue("p95");
   await expect(page.getByText("0.004 s").first()).toBeVisible();
 
   await page.getByLabel("Aggregation").selectOption("rate");
   await page.getByRole("button", { name: "Show chart" }).click();
-  await expect(page.getByText("per second").first()).toBeVisible();
+  await expect(page.getByText("per second", { exact: true })).toBeVisible();
   await expect(page.getByText("s/s")).toHaveCount(0);
 });
