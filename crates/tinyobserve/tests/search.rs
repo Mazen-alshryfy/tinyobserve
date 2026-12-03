@@ -103,6 +103,14 @@ impl Server {
         exchange(self.api, "/api/logs/search", &headers, body.as_bytes())
     }
 
+    fn mcp_with(&self, headers: &[(&str, &str)], body: &str) -> Response {
+        let length = body.len().to_string();
+        let mut headers = headers.to_vec();
+        headers.push(("content-type", "application/json"));
+        headers.push(("content-length", &length));
+        exchange(self.api, "/mcp", &headers, body.as_bytes())
+    }
+
     fn search(&self, body: Value) -> Response {
         let response = self.search_with(&[READER_AUTH], &body);
         assert_eq!(response.status, 200, "{}", response.text());
@@ -1238,4 +1246,231 @@ fn a_very_large_trace_stays_under_the_response_cap() {
         .map(|id| format!("{id:02x}").repeat(8))
         .collect();
     assert_eq!(ids, expected);
+}
+
+const MCP_COOKIE: (&str, &str) = ("cookie", "tinyobserve_session=726561646572");
+
+fn rpc(id: u64, method: &str, params: &Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+}
+
+fn call(arguments: &Value) -> String {
+    rpc(
+        1,
+        "tools/call",
+        &json!({"name": "search_logs", "arguments": arguments}),
+    )
+}
+
+fn rpc_result(response: &Response) -> Value {
+    assert_eq!(response.status, 200, "{}", response.text());
+    serde_json::from_slice(&response.body).unwrap()
+}
+
+fn tool_text(response: &Response) -> (bool, String) {
+    let result = rpc_result(response)["result"].clone();
+    let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+    (result["isError"].as_bool().unwrap(), text)
+}
+
+fn error_code(response: &Response) -> i64 {
+    serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"]
+        .as_i64()
+        .unwrap()
+}
+
+#[test]
+fn mcp_search_logs_returns_the_search_api_lines() {
+    let server = Server::start("mcp_search");
+    let now = now_nanos();
+    server.ingest(
+        "a",
+        vec![
+            record(now - 3000, 13, "POST /pay failed", 500),
+            record(now - 2000, 9, "GET /health ok", 200),
+            record(now - 1000, 17, "boom failed", 500),
+        ],
+    );
+    server.ingest("b", vec![record(now - 500, 17, "POST /pay failed", 500)]);
+
+    let initialize = |version: &str, headers: &[(&str, &str)]| {
+        let body = rpc(7, "initialize", &json!({"protocolVersion": version}));
+        rpc_result(&server.mcp_with(headers, &body))
+    };
+    let reply = initialize("2025-06-18", &[READER_AUTH]);
+    assert_eq!(reply["id"], 7);
+    assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(reply["result"]["serverInfo"]["name"], "tinyobserve");
+    let reply = initialize("1999-01-01", &[READER_AUTH]);
+    assert_eq!(reply["result"]["protocolVersion"], "2025-11-25");
+
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let response = server.mcp_with(&[READER_AUTH], &notification.to_string());
+    assert_eq!(response.status, 202);
+    assert!(response.body.is_empty());
+
+    for version in ["2025-06-18", "2025-11-25"] {
+        let headers = [READER_AUTH, ("mcp-protocol-version", version)];
+        let response = server.mcp_with(&headers, &rpc(2, "ping", &json!({})));
+        assert_eq!(rpc_result(&response)["result"], json!({}));
+    }
+
+    let listed = rpc_result(&server.mcp_with(&[READER_AUTH], &rpc(3, "tools/list", &json!({}))));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "search_logs");
+    assert_eq!(
+        tools[0]["inputSchema"]["required"],
+        json!(["start_unix_nano", "end_unix_nano"])
+    );
+
+    let filtered = with(
+        range(now),
+        json!({
+            "service": "a",
+            "min_severity": "warn",
+            "text": "failed",
+            "attributes": {"http.status_code": 500},
+        }),
+    );
+    let response = server.mcp_with(&[READER_AUTH], &call(&filtered));
+    let (is_error, text) = tool_text(&response);
+    assert!(!is_error);
+    assert_eq!(text.as_bytes(), server.search(filtered).body);
+    let found: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(found["logs"].as_array().unwrap().len(), 2);
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut arguments = with(range(now), json!({"service": "a", "limit": 1}));
+        if let Some(cursor) = &cursor {
+            arguments["cursor"] = json!(cursor);
+        }
+        let response = server.mcp_with(&[READER_AUTH], &call(&arguments));
+        let (is_error, text) = tool_text(&response);
+        assert!(!is_error);
+        assert_eq!(text.as_bytes(), server.search(arguments).body);
+        let page: Value = serde_json::from_str(&text).unwrap();
+        seen.extend(times(page["logs"].as_array().unwrap()));
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, vec![now - 1000, now - 2000, now - 3000]);
+}
+
+#[test]
+fn mcp_refuses_a_missing_or_wrong_token() {
+    let server = Server::start("mcp_auth");
+    let now = now_nanos();
+    server.ingest("a", vec![record(now - 1000, 9, "secret line", 200)]);
+    let initialize = rpc(1, "initialize", &json!({"protocolVersion": "2025-11-25"}));
+    let search = call(&range(now));
+
+    let wrong = ("authorization", "Bearer wrong");
+    for headers in [vec![], vec![wrong], vec![INGEST_AUTH], vec![MCP_COOKIE]] {
+        for body in [&initialize, &search] {
+            let response = server.mcp_with(&headers, body);
+            assert_eq!(response.status, 401, "{headers:?}");
+            assert!(!response.text().contains("secret line"));
+        }
+    }
+
+    let response = exchange(
+        server.api,
+        "/mcp",
+        &[
+            ("content-type", "application/json"),
+            ("content-length", "1000000"),
+        ],
+        b"{}",
+    );
+    assert_eq!(response.status, 401);
+
+    let origin = ("origin", "http://evil.example");
+    for headers in [vec![READER_AUTH, origin], vec![origin]] {
+        assert_eq!(server.mcp_with(&headers, &initialize).status, 403);
+    }
+}
+
+#[test]
+fn mcp_answers_protocol_errors() {
+    let server = Server::start("mcp_errors");
+    let now = now_nanos();
+    for method in ["GET", "DELETE"] {
+        for headers in [&[READER_AUTH][..], &[]] {
+            let response = request(method, server.api, "/mcp", headers, b"");
+            assert_eq!(response.status, 405, "{method}");
+        }
+    }
+    let response = exchange(
+        server.api,
+        "/mcp",
+        &[READER_AUTH, ("content-type", "text/plain")],
+        b"{}",
+    );
+    assert_eq!(response.status, 415);
+
+    let post = |body: &str| server.mcp_with(&[READER_AUTH], body);
+    let response = post("{nope");
+    assert_eq!(response.status, 400);
+    assert_eq!(error_code(&response), -32700);
+    for body in [
+        r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+    ] {
+        let response = post(body);
+        assert_eq!(response.status, 400, "{body}");
+        assert_eq!(error_code(&response), -32600);
+    }
+    let response = post(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+    assert_eq!(response.status, 202);
+    assert!(response.body.is_empty());
+
+    let unknown = rpc(1, "resources/list", &json!({}));
+    assert_eq!(error_code(&post(&unknown)), -32601);
+    for params in [
+        json!({"name": "other", "arguments": {}}),
+        json!({"name": "search_logs", "arguments": []}),
+    ] {
+        assert_eq!(error_code(&post(&rpc(1, "tools/call", &params))), -32602);
+    }
+    assert_eq!(error_code(&post(&rpc(1, "initialize", &json!({})))), -32602);
+
+    let mut missing = range(now);
+    missing.as_object_mut().unwrap().remove("end_unix_nano");
+    let (is_error, text) = tool_text(&post(&call(&missing)));
+    assert!(is_error);
+    assert!(text.contains("end_unix_nano"), "{text}");
+
+    let headers = [READER_AUTH, ("mcp-protocol-version", "1999-01-01")];
+    let response = server.mcp_with(&headers, &rpc(1, "ping", &json!({})));
+    assert_eq!(response.status, 400);
+}
+
+#[test]
+fn mcp_search_logs_stays_under_twice_the_cap() {
+    let server = Server::start("mcp_response_cap");
+    let now = now_nanos();
+    let big = "\u{1}".repeat(300_000);
+    let records = (1..=6).map(|i| record(now - i * 1000, 9, &big, 200));
+    server.ingest("svc", records.collect());
+
+    let arguments = with(range(now), json!({"limit": 10}));
+    let rest = server.search(arguments.clone());
+    assert!(rest.body.len() <= tinyobserve_telemetry_api::MAX_RESPONSE_BYTES);
+    let response = server.mcp_with(&[READER_AUTH], &call(&arguments));
+    assert!(
+        response.body.len() <= 2 * tinyobserve_telemetry_api::MAX_RESPONSE_BYTES + 1024,
+        "{}",
+        response.body.len()
+    );
+    let (is_error, text) = tool_text(&response);
+    assert!(!is_error);
+    assert_eq!(text.as_bytes(), rest.body);
+    let page: Value = serde_json::from_str(&text).unwrap();
+    assert!(page["logs"].as_array().unwrap().len() < 10);
+    assert!(!page["next_cursor"].is_null());
 }

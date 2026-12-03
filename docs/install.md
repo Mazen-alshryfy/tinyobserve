@@ -240,6 +240,18 @@ ssh -N -L 8080:127.0.0.1:8080 user@vm
 
 Browse `http://127.0.0.1:8080/` and sign in with the API token.
 
+### Connect an MCP client
+
+Any MCP client that supports streamable HTTP and custom headers can search the logs. With the tunnel open, point it at `http://127.0.0.1:8080/mcp` and send the API token as a header, `Authorization: Bearer <API token>`. For example:
+
+```sh
+claude mcp add --transport http tinyobserve http://127.0.0.1:8080/mcp --header "Authorization: Bearer $API_TOKEN"
+```
+
+The endpoint has one read-only tool, `search_logs`. It takes the same fields as the log search in [section 6](#6-check-timoniers-real-logs), including `cursor`, and returns the same JSON as text, with the same 4 MiB cap.
+
+A missing or wrong token gets 401. The session cookie of the UI is not accepted. A client that sends an `Origin` header, such as a browser-based one, gets 403. The client stores the token in its own config, so protect that file.
+
 ## 6. Check timonier's real logs
 
 Send timonier's real logs through the collector for a few minutes. Then run these checks on the VM to confirm every record is stored with its attributes.

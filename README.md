@@ -1,6 +1,6 @@
 # tinyobserve
 
-tinyobserve is a small observability backend. It receives logs, metrics and traces from an OpenTelemetry Collector over OTLP/HTTP, stores them on local disk, and lets you query them in a web UI and through an HTTP API. Monitors watch your data and send alerts through ntfy or webhook Connectors. Dashboards are defined in the config file or in their own files in a `dashboards` directory, and shown in the UI.
+tinyobserve is a small observability backend. It receives logs, metrics and traces from an OpenTelemetry Collector over OTLP/HTTP, stores them on local disk, and lets you query them in a web UI and through an HTTP API. Monitors watch your data and send alerts through ntfy or webhook Connectors. Dashboards are defined in the config file or in their own files in a `dashboards` directory, and shown in the UI. An MCP client can search the logs at `/mcp` with the API token, see [Connect an MCP client](docs/install.md#connect-an-mcp-client).
 
 It is made for a small machine: a 1 GB VM or a Raspberry Pi. In the one-hour test in [docs/memory-budget.md](docs/memory-budget.md), it stayed within a 200 MiB memory budget under a steady load.
 

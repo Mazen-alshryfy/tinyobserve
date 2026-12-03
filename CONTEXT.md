@@ -21,7 +21,7 @@ How long data of one Signal is kept before it is deleted. A global disk cap can 
 _Avoid_: TTL, expiry
 
 **API token**:
-A secret from `api.tokens` that grants read access to the query API.
+A secret from `api.tokens` that grants read access to the query API and to the MCP endpoint at `/mcp`, which accepts it as a Bearer header only.
 _Avoid_: read token, password
 
 **Session**:
