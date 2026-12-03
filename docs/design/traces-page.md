@@ -37,7 +37,7 @@ When a request in my homelab was slow or failed, I want to find its trace and se
 
 - The page lives at `/traces`, served with the same `index.html`. The script picks the view from `location.pathname`, as for `/metrics`.
 - The header nav gets a third link: "Logs", "Metrics", "Traces". Each page keeps the other two links' `href` set to `<path>?range=…[&from=…&to=…]`, as `metrics-page.md` describes. Only the time range is shared; the trace hash is never carried to another page.
-- Search filters live in the query string, written with `history.replaceState` after each successful search: `range`, `from`, `to` (shared), `service`, `operation`, `min_ms`, repeated `attr` (one `key=value` each, as on logs), `errors=1`. Unknown or invalid values fall back to the defaults without an error.
+- Search filters live in the query string, written with `history.replaceState` after each successful search: `range`, `from`, `to` (shared), `service`, `operation`, `min_ms`, repeated `attr` (one `key=value` each, or `qattr` when the line starts with a double quote, as on logs), `errors=1`. Unknown or invalid values fall back to the defaults without an error.
 - The open trace lives in the hash: `#trace=<32 hex>` plus an optional `&span=<16 hex>`. Parse it with `URLSearchParams(location.hash.slice(1))`. Upper-case hex is accepted and shown in lower case.
   - Opening a result is a normal link to the hash, so the browser pushes a history entry. Back and Forward fire `hashchange`; the page shows the view the hash names. No click handler is needed on result rows.
   - Selecting a span rewrites the hash with `replaceState`, so a copied URL opens the same span without adding history entries.

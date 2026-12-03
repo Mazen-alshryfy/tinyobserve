@@ -175,7 +175,7 @@ Nothing in either layout scrolls sideways. Long words, URLs, IDs and JSON use `o
 | Message contains | `<input type="search">` | `text` | Empty sends nothing. Not trimmed (spaces can matter). |
 | Attributes (in More filters) | `<textarea rows="3">`, one `key=value` per line | `attributes` | See below. |
 
-Attribute lines: the key is the text before the first `=`, trimmed. The value is the rest, trimmed, and its type is read this way: `true` and `false` become booleans, a plain number (`200`, `-1`, `1.5`) becomes a number, text in double quotes becomes the string inside the quotes (so `"200"` searches the string `200`), anything else is a string. Blank lines are ignored.
+Attribute lines: the key is the text before the first `=`, trimmed. A key in double quotes is read up to the closing quote instead: `\"` and `\\` stand for `"` and `\`, and whitespace inside the quotes is kept. Quote a key that contains `=`, starts or ends with spaces, or starts with `"` (`"flag=checkout.v2"=on`). The value is the rest, trimmed, and its type is read this way: `true` and `false` become booleans, a plain number (`200`, `-1`, `1.5`) becomes a number, text in double quotes becomes the string inside the quotes (so `"200"` searches the string `200`), anything else is a string. Blank lines are ignored.
 
 "More filters" opens by itself on page load when the URL holds attribute filters, so active filters are never hidden. Its summary shows the count when filters are set: "More filters (2 active)".
 
@@ -192,7 +192,7 @@ The page checks these before sending, shows a field error, moves focus to the fi
 
 ### URL state
 
-After each successful search the page writes the filters to the query string with `history.replaceState`, so reload and bookmarks keep them. Parameters: `range` (`15m`, `1h`, `6h`, `24h`, `7d`, `31d` or `custom`), `from` and `to` (local `datetime-local` values, only for custom), `service`, `severity`, `text`, and one `attr` per attribute line. The token and cursors never go in the URL. Unknown or invalid parameters fall back to the defaults without an error.
+After each successful search the page writes the filters to the query string with `history.replaceState`, so reload and bookmarks keep them. Parameters: `range` (`15m`, `1h`, `6h`, `24h`, `7d`, `31d` or `custom`), `from` and `to` (local `datetime-local` values, only for custom), `service`, `severity`, `text`, and one `attr` per attribute line, or `qattr` when the line starts with a double quote. `attr` is always read with the plain rule (text before the first `=`), so older saved URLs keep their meaning. The token and cursors never go in the URL. Unknown or invalid parameters fall back to the defaults without an error.
 
 ### Result rows
 

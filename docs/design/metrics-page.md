@@ -324,7 +324,7 @@ Any other `400`: panel, "The server refused the query: {error}." The server text
 
 ## URL state
 
-After each successful chart, `history.replaceState` writes `range`, `from`, `to` (shared with logs), `name`, `agg`, `quantile` (only when `agg` is `quantile`, the text as typed), `step` (only when not Auto, in seconds), `by` (the comma-separated text), and one `attr` per attribute line. Unknown or invalid values fall back to the defaults without an error, as on logs. The nav links are refreshed at the same time.
+After each successful chart, `history.replaceState` writes `range`, `from`, `to` (shared with logs), `name`, `agg`, `quantile` (only when `agg` is `quantile`, the text as typed), `step` (only when not Auto, in seconds), `by` (the comma-separated text), and one `attr` per attribute line, or `qattr` when the line starts with a double quote (a quoted key, as on logs). Unknown or invalid values fall back to the defaults without an error, as on logs. The nav links are refreshed at the same time.
 
 ## Accessibility
 
