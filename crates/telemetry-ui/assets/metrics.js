@@ -5,8 +5,8 @@ window.routeMetrics = (() => {
     gauge: ["avg", "min", "max", "last", "sum"],
     counter: ["rate", "last"],
     updowncounter: ["last", "avg", "min", "max", "sum", "rate"],
-    histogram: ["p95", "p50", "p99"],
-    summary: ["p95", "p50", "p99", "avg", "rate"],
+    histogram: ["p95", "p50", "p99", "quantile"],
+    summary: ["p95", "p50", "p99", "quantile", "avg", "rate"],
   };
 
   function aggregationsFor(kind) {
@@ -27,7 +27,7 @@ window.routeMetrics = (() => {
   const FIELD_ERRORS = [
     ["needs a sum metric", "agg", AGG_ERROR],
     ["need a histogram metric", "agg", AGG_ERROR],
-    ["support only p50", "agg", AGG_ERROR],
+    ["support only quantiles", "agg", AGG_ERROR],
     ["quantile, it has", "agg", AGG_ERROR],
     ["mixes summaries", "agg", AGG_ERROR],
     ["too many steps", "step", "Error: Too many points. Pick a larger step."],
@@ -71,6 +71,9 @@ window.routeMetrics = (() => {
     }
     select.value = list.includes(want) ? want : list[0];
     hint($("step"), select.value === "rate" ? STEP_HINT : "");
+    const on = select.value === "quantile";
+    $("quantile").closest(".field").hidden = !on;
+    if (!on) fieldError($("quantile"), $("quantile-error"), "");
   }
 
   function showNotice(heading, text = "") {
@@ -169,7 +172,7 @@ window.routeMetrics = (() => {
   function readQuery() {
     const invalid = [];
     const bad = checker(invalid);
-    for (const id of ["name", "agg", "step", "by"]) fieldError($(id), $(id + "-error"), "");
+    for (const id of ["name", "agg", "quantile", "step", "by"]) fieldError($(id), $(id + "-error"), "");
     const { start, end, attrs } = readCommon(bad);
     const name = $("name").value.trim();
     if (!name) bad("name", "Error: Enter a metric name.");
@@ -183,6 +186,12 @@ window.routeMetrics = (() => {
         bad("step", "Error: This step gives more than 1,000 points for this range. Pick a larger step.");
       }
     }
+    const agg = $("agg").value;
+    const text = $("quantile").value;
+    const q = Number(text);
+    if (agg === "quantile" && (text === "" || !(q >= 0 && q <= 1))) {
+      bad("quantile", "Error: Enter a quantile from 0 to 1, for example 0.75.");
+    }
     if (invalid.length) {
       invalid[0].focus();
       return null;
@@ -193,20 +202,21 @@ window.routeMetrics = (() => {
       start_unix_nano: nanos(from),
       end_unix_nano: nanos(end),
       step_nanos: nanos(step * 1000),
-      aggregation: $("agg").value,
+      aggregation: agg === "quantile" ? { quantile: q } : agg,
     };
     if (Object.keys(attrs).length) body.attributes = attrs;
     if (by.length) body.by = by;
     const url = rangeParams($("range").value, $("from").value, $("to").value);
     url.set("name", name);
-    url.set("agg", body.aggregation);
+    url.set("agg", agg);
+    if (agg === "quantile") url.set("quantile", text);
     if (manual) url.set("step", manual);
     if (by.length) url.set("by", by.join(","));
     for (const line of attrLines()) url.append("attr", line);
     state.last = [start, end];
     const label = (id) => $(id).selectedOptions[0].textContent;
     const when = $("range").value === "custom" ? null : label("range").toLowerCase();
-    return { body, url, name, step, by, agg: body.aggregation, aggText: label("agg"), unit: descriptor(name)?.unit ?? "", kind: descriptor(name)?.kind, when, span: [start, end] };
+    return { body, url, name, step, by, agg: body.aggregation, aggText: aggLabel(body.aggregation), unit: descriptor(name)?.unit ?? "", kind: descriptor(name)?.kind, when, span: [start, end] };
   }
 
   function showPanel(sentence) {
@@ -395,6 +405,7 @@ window.routeMetrics = (() => {
     $("by").value = params.get("by") || "";
     $("step").value = params.get("step");
     if ($("step").value !== params.get("step")) $("step").value = "0";
+    $("quantile").value = params.get("quantile") ?? "";
     syncAgg(params.get("agg") || undefined);
   }
 

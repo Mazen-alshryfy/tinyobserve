@@ -174,6 +174,8 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
     {
         "no_data does not apply to log Monitors, which count 0 when no line matches: remove it"
             .to_string()
+    } else if rest.contains(tinyobserve_telemetry::QUANTILE_RANGE) {
+        tinyobserve_telemetry::QUANTILE_RANGE.to_string()
     } else if rest.starts_with("unknown field") {
         "unknown setting".to_string()
     } else if rest.starts_with("unknown variant") {

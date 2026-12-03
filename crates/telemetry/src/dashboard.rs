@@ -470,6 +470,23 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_takes_any_quantile() {
+        let text = format!(
+            "{HEAD}[[dashboards.panels]]\nkind = \"timeseries\"\n\
+             [dashboards.panels.query]\nmetric = \"m\"\naggregation = {{ quantile = 0.75 }}\n"
+        );
+        let found = parse(&text).unwrap();
+        let Panel::Timeseries(panel) = &found[0].panels[0] else {
+            panic!("expected a timeseries Panel");
+        };
+        let json = serde_json::to_string(&panel.query).unwrap();
+        assert!(
+            json.contains("\"aggregation\":{\"quantile\":0.75}"),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn a_full_example_parses() {
         let text = format!(
             "{HEAD}[[dashboards.panels]]\nkind = \"timeseries\"\ntitle = \"Rate\"\n\

@@ -196,6 +196,31 @@ fn an_invalid_log_monitor_stops_startup() {
 }
 
 #[test]
+fn a_bad_monitor_quantile_stops_startup() {
+    // The Monitor path goes through JSON, which has no NaN, so nan is a wrong type.
+    let cases = [
+        ("1.2345", "quantile must be from 0 to 1"),
+        ("nan", "wrong type"),
+    ];
+    for (i, (quantile, reason)) in cases.into_iter().enumerate() {
+        let dir = tmp(&format!("config_bad_monitor_quantile_{i}"));
+        let alerting = format!(
+            "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\ncondition = {{ comparison = \">\", threshold = 1 }}\nquery = {{ metric = \"m\", aggregation = {{ quantile = {quantile} }}, step_secs = 60 }}\n"
+        );
+        let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), &alerting);
+        let out = run(&config);
+        assert_eq!(out.code, Some(1), "{}", out.stderr);
+        assert!(
+            out.stderr.contains("alerting.monitors[0]"),
+            "{}",
+            out.stderr
+        );
+        assert!(out.stderr.contains(reason), "{}", out.stderr);
+        assert!(!out.stderr.contains("1.2345"), "{}", out.stderr);
+    }
+}
+
+#[test]
 fn an_invalid_dashboard_stops_startup() {
     let dir = tmp("config_bad_dashboard");
     let dashboards = "[[dashboards]]\nname = \"a\"\ntitle = \"A\"\nrange = \"1h\"\n[[dashboards.panels]]\nkind = \"timeseries\"\n[dashboards.panels.query]\nmetric = \"m\"\naggregation = \"median\"\n";
@@ -226,6 +251,14 @@ fn each_dashboard_mistake_names_the_panel_and_hides_values() {
             "unknown value",
         ),
         ("aggregation = \"sum\"\n", "missing setting `metric`"),
+        (
+            "metric = \"m\"\naggregation = { quantile = 1.2345 }\n",
+            "quantile must be from 0 to 1",
+        ),
+        (
+            "metric = \"m\"\naggregation = { quantile = nan }\n",
+            "quantile must be from 0 to 1",
+        ),
     ];
     for (i, (query, reason)) in cases.into_iter().enumerate() {
         let dir = tmp(&format!("config_dashboard_mistake_{i}"));
@@ -239,6 +272,7 @@ fn each_dashboard_mistake_names_the_panel_and_hides_values() {
         );
         assert!(out.stderr.contains(reason), "{}", out.stderr);
         assert!(!out.stderr.contains("SECRETVAL"), "{}", out.stderr);
+        assert!(!out.stderr.contains("1.2345"), "{}", out.stderr);
     }
 }
 
@@ -305,6 +339,28 @@ fn next_line_containing(lines: &mpsc::Receiver<String>, needle: &str) -> String 
         line.contains(needle).then(|| line.to_string())
     })
     .unwrap_or_else(|| panic!("no stderr line containing {needle:?}"))
+}
+
+#[test]
+fn the_quantile_shortcuts_still_load_and_start() {
+    let dir = tmp("config_quantile_shortcuts");
+    let panel = |name: &str| {
+        format!(
+            "[[dashboards.panels]]\nkind = \"timeseries\"\n[dashboards.panels.query]\nmetric = \"m\"\naggregation = \"{name}\"\n"
+        )
+    };
+    let extra = format!(
+        "[[dashboards]]\nname = \"a\"\ntitle = \"A\"\nrange = \"1h\"\n{}{}{}[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\ncondition = {{ comparison = \">\", threshold = 1 }}\nquery = {{ metric = \"x\", aggregation = \"p95\", step_secs = 60 }}\n",
+        panel("p50"),
+        panel("p95"),
+        panel("p99")
+    );
+    let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), &extra);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
+    command.arg("--config").arg(&config);
+    let (child, lines) = common::spawn(command);
+    let _child = common::KillOnDrop(child);
+    next_line_containing(&lines, "listening on");
 }
 
 #[test]

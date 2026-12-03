@@ -10,6 +10,43 @@ use crate::{AnyValue, Histogram, KeyValue, Number, PointValue, QueryError, Summa
 /// Most steps one metric query may span; larger queries are rejected.
 pub const MAX_STEPS: u64 = 1000;
 
+/// Message for a quantile outside 0 to 1.
+pub const QUANTILE_RANGE: &str = "quantile must be from 0 to 1";
+
+/// A quantile from 0 to 1, never NaN and never negative zero.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Quantile(f64);
+
+impl Quantile {
+    /// The quantile as a fraction from 0 to 1.
+    #[must_use]
+    pub fn value(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for Quantile {
+    type Error = QueryError;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        if (0.0..=1.0).contains(&value) {
+            Ok(Self(value + 0.0))
+        } else {
+            Err(QueryError::InvalidQuery(QUANTILE_RANGE))
+        }
+    }
+}
+
+impl From<Quantile> for f64 {
+    fn from(q: Quantile) -> Self {
+        q.0
+    }
+}
+
+// The value is never NaN, so equality is reflexive.
+impl Eq for Quantile {}
+
 /// How the points of one step are combined into a single value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +69,8 @@ pub enum Aggregation {
     P95,
     /// 99th percentile estimated from histogram buckets, or the stored quantile of a summary.
     P99,
+    /// Any quantile from 0 to 1; p50, p95 and p99 are shortcuts.
+    Quantile(Quantile),
 }
 
 impl Aggregation {
@@ -40,6 +79,7 @@ impl Aggregation {
             Self::P50 => Some(0.5),
             Self::P95 => Some(0.95),
             Self::P99 => Some(0.99),
+            Self::Quantile(q) => Some(q.value()),
             _ => None,
         }
     }
@@ -293,7 +333,7 @@ fn quantile(cell: &HistCell, q: f64) -> Option<f64> {
     let mut before = 0.0;
     for (b, count) in cell.counts.iter().enumerate() {
         let count = *count as f64;
-        if before + count < rank {
+        if count == 0.0 || before + count < rank {
             before += count;
             continue;
         }
@@ -424,18 +464,18 @@ impl Aggregator {
             (a, MetricKind::Histogram { .. } | MetricKind::Summary) if a.quantile().is_some() => {}
             (a, _) if a.quantile().is_some() => {
                 return Err(QueryError::InvalidQuery(
-                    "p50, p95 and p99 need a histogram metric or a summary",
+                    "quantiles need a histogram metric or a summary",
                 ));
             }
             (_, MetricKind::Histogram { .. }) => {
                 return Err(QueryError::InvalidQuery(
-                    "histograms support only p50, p95 and p99",
+                    "histograms support only quantiles",
                 ));
             }
             (Aggregation::Avg, MetricKind::Summary) => {}
             (_, MetricKind::Summary) => {
                 return Err(QueryError::InvalidQuery(
-                    "summaries support only p50, p95, p99, avg and rate",
+                    "summaries support only quantiles, avg and rate",
                 ));
             }
             _ => {}
@@ -686,7 +726,11 @@ impl Aggregator {
                 return Ok(());
             }
             state.last_time = Some(time);
-            let Some((_, v)) = s.quantiles.iter().find(|(k, _)| k.total_cmp(&q).is_eq()) else {
+            let Some((_, v)) = s
+                .quantiles
+                .iter()
+                .find(|(k, _)| (k + 0.0).total_cmp(&(q + 0.0)).is_eq())
+            else {
                 return Err(QueryError::MissingQuantile {
                     wanted: q,
                     available: s.quantiles.iter().map(|(k, _)| *k).collect(),
@@ -1215,7 +1259,10 @@ mod tests {
             temporality: Temporality::Delta,
         };
         let err = a.series(1, kind, &[], &[]).unwrap_err();
-        assert!(err.to_string().contains("p50, p95 and p99"));
+        assert!(
+            err.to_string()
+                .contains("histograms support only quantiles")
+        );
     }
 
     #[test]
@@ -1613,6 +1660,31 @@ mod tests {
     }
 
     #[test]
+    fn any_quantile_on_a_histogram() {
+        let run = |aggregation| {
+            let mut a = histogram_series(aggregation, DELTA);
+            hput(&mut a, 1, 0, 101, hist(&[0.1, 0.5, 1.0], &[10, 80, 10, 0]));
+            rate_of(a)[0]
+        };
+        let q = |v| Aggregation::Quantile(Quantile::try_from(v).unwrap());
+        // rank 90 falls in the (0.1, 0.5] bucket: 0.1 + 0.4 * (90 - 10) / 80
+        assert_close(run(q(0.9)), 0.5);
+        assert_eq!(run(q(0.95)), run(Aggregation::P95));
+        assert_eq!(run(q(0.5)), run(Aggregation::P50));
+        assert_eq!(run(q(0.99)), run(Aggregation::P99));
+    }
+
+    #[test]
+    fn quantile_zero_and_one_on_a_histogram() {
+        for (q, expected) in [(0.0, 1.0), (1.0, 2.0)] {
+            let aggregation = Aggregation::Quantile(Quantile::try_from(q).unwrap());
+            let mut a = histogram_series(aggregation, DELTA);
+            hput(&mut a, 1, 0, 101, hist(&[1.0, 2.0], &[0, 4, 0]));
+            assert_close(rate_of(a)[0], expected);
+        }
+    }
+
+    #[test]
     fn only_the_inf_bucket_gives_the_highest_bound() {
         let mut a = histogram_series(Aggregation::P50, DELTA);
         hput(&mut a, 1, 0, 101, hist(&[1.0, 2.0], &[0, 0, 5]));
@@ -1891,8 +1963,67 @@ mod tests {
         ] {
             let mut a = agg(&query(aggregation));
             let err = a.series(1, SUMMARY, &[], &[]).unwrap_err();
-            assert!(err.to_string().contains("support only p50"));
+            assert!(err.to_string().contains("support only quantiles"));
         }
+    }
+
+    #[test]
+    fn any_quantile_on_a_summary() {
+        let q = |v| Aggregation::Quantile(Quantile::try_from(v).unwrap());
+        let run = |asked, stored: &[(f64, f64)]| {
+            let mut a = summary_agg(q(asked), &query(q(asked)));
+            a.point(1, 0, 105, 0, summary(1, 1.0, stored))
+                .map(|()| values(&a.finish()))
+        };
+        assert_eq!(
+            run(0.75, &[(0.75, 7.0)]).unwrap(),
+            vec![vec![Some(7.0), None, None]]
+        );
+        assert_eq!(
+            run(0.9, &[(0.75, 7.0)]).unwrap_err().to_string(),
+            "summary has no 0.9 quantile, it has 0.75"
+        );
+        assert_eq!(
+            run(-0.0, &[(0.0, 1.0)]).unwrap(),
+            vec![vec![Some(1.0), None, None]]
+        );
+        assert_eq!(
+            run(0.0, &[(-0.0, 1.0)]).unwrap(),
+            vec![vec![Some(1.0), None, None]]
+        );
+    }
+
+    #[test]
+    fn quantile_range_is_validated() {
+        for ok in [0.0, 1.0, 0.5] {
+            assert!(Quantile::try_from(ok).is_ok());
+        }
+        for bad in [-0.1, 1.5, f64::NAN, f64::INFINITY] {
+            let err = Quantile::try_from(bad).unwrap_err();
+            assert!(matches!(err, QueryError::InvalidQuery(QUANTILE_RANGE)));
+        }
+        let zero = Quantile::try_from(-0.0).unwrap();
+        assert!(zero.value().is_sign_positive());
+        assert_eq!(zero, Quantile::try_from(0.0).unwrap());
+    }
+
+    #[test]
+    fn aggregation_serde_keeps_shortcuts() {
+        for (text, parsed) in [
+            ("\"p50\"", Aggregation::P50),
+            ("\"p95\"", Aggregation::P95),
+            ("\"p99\"", Aggregation::P99),
+        ] {
+            assert_eq!(serde_json::from_str::<Aggregation>(text).unwrap(), parsed);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), text);
+        }
+        let any: Aggregation = serde_json::from_str("{\"quantile\":0.75}").unwrap();
+        assert_eq!(
+            any,
+            Aggregation::Quantile(Quantile::try_from(0.75).unwrap())
+        );
+        let err = serde_json::from_str::<Aggregation>("{\"quantile\":1.5}").unwrap_err();
+        assert!(err.to_string().contains(QUANTILE_RANGE), "{err}");
     }
 
     #[test]

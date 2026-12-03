@@ -647,13 +647,13 @@ fn summary_of(name: &str, points: Vec<SummaryDataPoint>) -> Metric {
     }
 }
 
-fn query_body(name: &str, start: u64, end: u64, step: u64, aggregation: &str) -> Value {
+fn query_body(name: &str, start: u64, end: u64, step: u64, aggregation: impl Into<Value>) -> Value {
     json!({
         "name": name,
         "start_unix_nano": start.to_string(),
         "end_unix_nano": end.to_string(),
         "step_nanos": step.to_string(),
-        "aggregation": aggregation,
+        "aggregation": aggregation.into(),
     })
 }
 
@@ -731,6 +731,53 @@ fn p95_latency_per_route_for_one_service() {
         };
         assert_values(&values(group), expected);
     }
+
+    // At 0.9 /a gives 0.1 + 0.4 * 80 / 80 = 0.5, then the top bound 1.0 (only +Inf holds points);
+    // /b gives 0.1 * 90 / 100 = 0.09, then 0.1 + 0.4 * 45 / 50 = 0.46.
+    for (quantile, a, b) in [
+        (0.95, [Some(0.75), Some(1.0)], [Some(0.095), Some(0.48)]),
+        (0.9, [Some(0.5), Some(1.0)], [Some(0.09), Some(0.46)]),
+    ] {
+        let mut body = query_body(
+            latency,
+            at(60),
+            at(180),
+            60 * SEC,
+            json!({"quantile": quantile}),
+        );
+        body["by"] = json!(["http.route"]);
+        body["attributes"] = json!({"service.name": "timonier"});
+        let result = server.metric_query(body);
+        let groups = result["groups"].as_array().unwrap();
+        let mut routes: Vec<_> = groups
+            .iter()
+            .map(|g| g["labels"]["http.route"].as_str().unwrap())
+            .collect();
+        routes.sort_unstable();
+        assert_eq!(routes, ["/a", "/b"], "{result}");
+        for group in groups {
+            let expected = if group["labels"]["http.route"] == "/a" {
+                a
+            } else {
+                b
+            };
+            assert_values(&values(group), &expected);
+        }
+    }
+
+    let mut body = query_body(
+        latency,
+        at(60),
+        at(180),
+        60 * SEC,
+        json!({"quantile": 0.95}),
+    );
+    body["by"] = json!(["http.route"]);
+    body["attributes"] = json!({"service.name": "timonier"});
+    let (is_error, text) = server.mcp_call("query_metrics", &body);
+    let rest = server.api_post("/api/metrics/query", &[READER_AUTH], &body);
+    assert!(!is_error, "{text}");
+    assert_eq!(text.as_bytes(), rest.body);
 }
 
 #[test]
@@ -759,6 +806,9 @@ fn summary_quantiles_return_stored_values_and_the_largest_per_step() {
         let result = server.metric_query(query_body("gc", at(60), at(180), 60 * SEC, aggregation));
         assert_values(&single_group(&result), &expected);
     }
+    let any = json!({"quantile": 0.95});
+    let result = server.metric_query(query_body("gc", at(60), at(180), 60 * SEC, any));
+    assert_values(&single_group(&result), &[Some(2.0), Some(0.5)]);
 }
 
 #[test]
@@ -784,6 +834,19 @@ fn a_summary_without_the_asked_quantile_is_a_bad_request_listing_its_quantiles()
     let error: Value = serde_json::from_slice(&response.body).unwrap();
     let message = error["error"].as_str().unwrap();
     assert!(message.contains("0.5, 0.99"), "{message}");
+
+    let any = json!({"quantile": 0.75});
+    let body = query_body("gc", base + 60 * SEC, base + 120 * SEC, 60 * SEC, any);
+    let response = server.api_post("/api/metrics/query", &[READER_AUTH], &body);
+    assert_eq!(response.status, 400);
+    let error: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(
+        error["error"],
+        "summary has no 0.75 quantile, it has 0.5, 0.99"
+    );
+    let (is_error, text) = server.mcp_call("query_metrics", &body);
+    assert!(is_error);
+    assert_eq!(text.as_bytes(), response.body);
 }
 
 #[test]
@@ -1589,6 +1652,13 @@ fn mcp_metric_tools_match_the_metrics_api() {
         ])
     );
 
+    let schema = tools.iter().find(|t| t["name"] == "query_metrics").unwrap()["inputSchema"]
+        ["properties"]["aggregation"]["anyOf"][1]
+        .clone();
+    assert_eq!(schema["required"], json!(["quantile"]));
+    assert_eq!(schema["additionalProperties"], json!(false));
+    assert_eq!(schema["properties"]["quantile"]["maximum"], json!(1));
+
     let query = with(
         range.clone(),
         json!({
@@ -1624,7 +1694,17 @@ fn mcp_metric_tools_match_the_metrics_api() {
         (
             "query_metrics",
             "/api/metrics/query",
-            with(query, json!({"aggregation": "median"})),
+            with(query.clone(), json!({"aggregation": "median"})),
+        ),
+        (
+            "query_metrics",
+            "/api/metrics/query",
+            with(query.clone(), json!({"aggregation": {"quantile": 1.5}})),
+        ),
+        (
+            "query_metrics",
+            "/api/metrics/query",
+            with(query, json!({"aggregation": {"quantile": 0.5}})),
         ),
     ];
     for (tool, path, arguments) in &invalid {

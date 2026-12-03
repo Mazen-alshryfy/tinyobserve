@@ -145,7 +145,7 @@ wide and narrow:
 ### Panel card
 
 - `<section class="panel" aria-labelledby="<h2 id>">`. 1 px `--color-border` border, `--radius`, padding `--space-3`, `--color-bg` background (so the series contrast table for `--color-bg` holds), inner gap `--space-3`.
-- `<h2>` Panel title, `--text-base`, `--weight-bold`, `overflow-wrap: anywhere`. Without a title in the config, the heading is "{metric}, {aggregation label}", for example "http.server.request.duration, p95".
+- `<h2>` Panel title, `--text-base`, `--weight-bold`, `overflow-wrap: anywhere`. Without a title in the config, the heading is "{metric}, {aggregation label}", for example "http.server.request.duration, p95", or "go_gc_duration_seconds, quantile 0.75" for `{quantile = 0.75}`.
 - Under it, the metrics chart region as is: unit hint, chart (`--chart-height`), readout, legend with checkboxes, "N more lines" details, "Show data as a table" details. Same uPlot options, series colours, dashes, 8-line cap, gaps and dots, formatting and theme redraw. A `ResizeObserver` per chart box.
 - Notices and error panels inside a card use `<h3>`; the `.notice h2, .error-panel h2` rule must cover `h3` too.
 

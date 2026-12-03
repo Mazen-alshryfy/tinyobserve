@@ -326,7 +326,7 @@ The names response is `{"metrics": [{"name": "...", "kind": "...", "unit": "..."
 | `name` | The metric name. Required, matched exactly. |
 | `start_unix_nano`, `end_unix_nano` | The range in nanoseconds since the Unix epoch, start included and end excluded. Required. |
 | `step_nanos` | The width of each step in nanoseconds. Required, at least 1. |
-| `aggregation` | One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`. Required. |
+| `aggregation` | One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`, or `{"quantile": q}` with `q` from 0 to 1. `p50`, `p95` and `p99` are shortcuts for 0.5, 0.95 and 0.99. Required. |
 | `attributes` | An object of attribute filters. A series matches when every key has that exact value in its point attributes or its resource attributes. Optional. |
 | `by` | A list of attribute keys. The result has one group for each combination of values. Optional, without it the result is one group. |
 
@@ -356,10 +356,10 @@ The timestamps and the step accept a JSON integer or a decimal string. Use strin
 - For a monotonic cumulative Sum, a counter reset happens when the start time changes or the value goes down. The increase is then the new value, so a restart never gives a negative rate or a spike. A start time of 0 means unknown and never causes a reset by itself.
 - A cumulative UpDownCounter (a Sum that is not monotonic) never resets on a decrease: the rate is the signed difference, so it can be negative. When its start time changes, the point only becomes the new reference and adds nothing.
 - The first point of a series has no earlier point to compare with. tinyobserve looks for one in the day file that holds `start_unix_nano` and in the day file before it, so a reference can be about two days old at most. Without one, the first point in the range is the reference and adds nothing.
-- `p50`, `p95` and `p99` work on histograms with explicit buckets only. For each series, the count added in each bucket during a step is computed from consecutive cumulative histograms, with the same reset rules as `rate` (a changed start time or a smaller bucket count is a reset, and changed bounds start a new reference). Delta histograms count as they are. The counts of all series in the group are added, and the percentile is estimated like Prometheus `histogram_quantile`: linear inside the bucket that holds the rank, starting at 0 for the first bucket when its bound is positive. A rank in the last bucket, which has no upper bound, gives the highest finite bound. A step without any count is `null`. The `min`, `max` and `sum` of a histogram are not used.
-- `p50`, `p95` and `p99` also work on summaries. They return the stored 0.5, 0.95 or 0.99 quantile exactly, with no interpolation. Summary quantiles can't be merged exactly, so when several points or series fall in one step or group, the largest value is shown. A summary that lacks the asked quantile fails the query with a 400 error, for example `summary has no 0.95 quantile, it has 0.5, 0.99`, and a Monitor on it then fails at every evaluation. A non-finite quantile value is skipped.
+- Quantiles (`p50`, `p95`, `p99` or `{"quantile": q}`) work on histograms with explicit buckets only. For each series, the count added in each bucket during a step is computed from consecutive cumulative histograms, with the same reset rules as `rate` (a changed start time or a smaller bucket count is a reset, and changed bounds start a new reference). Delta histograms count as they are. The counts of all series in the group are added, and the percentile is estimated like Prometheus `histogram_quantile`: linear inside the bucket that holds the rank, starting at 0 for the first bucket when its bound is positive. A rank in the last bucket, which has no upper bound, gives the highest finite bound. Buckets without a count are skipped, so `q = 0` gives the lower bound of the first bucket that has a count and `q = 1` the upper bound of the last one that has a count. A step without any count is `null`. The `min`, `max` and `sum` of a histogram are not used.
+- Quantiles also work on summaries. They return the stored quantile that equals the asked one, with no interpolation, so `p95` and `{"quantile": 0.95}` give the same value. Summary quantiles can't be merged exactly, so when several points or series fall in one step or group, the largest value is shown. A summary that lacks the asked quantile fails the query with a 400 error, for example `summary has no 0.75 quantile, it has 0.5, 0.99`, and a Monitor on it then fails at every evaluation. A non-finite quantile value is skipped. The quantile is read as a 64-bit float, so write a summary quantile in its usual short decimal form, such as 0.75. A value typed with 16 or more significant digits may round to a different number. A `quantile` outside 0 to 1 is a 400 error, `quantile must be from 0 to 1`, and over MCP an `isError` tool result with the same text.
 - `avg` on a summary is the increase of its sum divided by the increase of its count in the step, like Prometheus `rate(_sum) / rate(_count)`. It needs an earlier point, like `rate`. A step with no new observation is `null`, and a point whose sum is NaN or infinite is left out. `rate` on a summary uses the count, with the same reset rules as a monotonic cumulative Sum (a changed start time or a smaller count). A count that has not changed gives 0. Other aggregations on a summary are refused.
-- Mixing is checked when series are found. `rate` needs Sums or summaries, the percentiles need histograms or summaries, and the other aggregations refuse histograms. A mismatch is a 400 error, for example `rate needs a sum metric or a summary`. A query whose series mix summaries with other kinds is a 400 error too: `metric mixes summaries with other kinds, add filters`.
+- Mixing is checked when series are found. `rate` needs Sums or summaries, quantiles need histograms or summaries, and the other aggregations refuse histograms. A mismatch is a 400 error, for example `rate needs a sum metric or a summary`, `quantiles need a histogram metric or a summary`, `histograms support only quantiles` or `summaries support only quantiles, avg and rate`. A query whose series mix summaries with other kinds is a 400 error too: `metric mixes summaries with other kinds, add filters`.
 
 #### Limits and errors
 
@@ -686,7 +686,7 @@ A Monitor has these keys:
 A metric Monitor also has:
 
 - `query.metric`: required. The metric name.
-- `query.aggregation`: required. One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`.
+- `query.aggregation`: required. One of `sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95` or `p99`, as in `aggregation = "p95"`, or any quantile from 0 to 1 as in `aggregation = { quantile = 0.75 }`.
 
 A log Monitor also has these optional keys. Its value is the number of matching lines, so it has no aggregation. A log Monitor refuses `no_data`, set to `true` or `false`: the load fails with `alerting.monitors[N].no_data does not apply to log Monitors, which count 0 when no line matches: remove it`.
 
@@ -847,7 +847,7 @@ On a manual install, fetch the new unit file from the release when you upgrade, 
 
 A Dashboard is a named list of Panels that you define in the config file or in its own file (see below). Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. The `kind` is `timeseries` (a chart), `value` (one number per Group over the whole range, with the metric's unit) or `logs` (the newest matching log lines).
 
-A `timeseries` or `value` query has a `metric` and an `aggregation` (the values of a metric Monitor), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
+A `timeseries` or `value` query has a `metric` and an `aggregation` (the values of a metric Monitor, so `aggregation = { quantile = 0.75 }` works too), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
 
 A `logs` query has only optional settings: `service`, `min_severity` (one of `trace`, `debug`, `info`, `warn`, `error` or `fatal`), `text` and `attributes`. It has no `by` and no step. The Panel shows the 20 newest matching lines and links to the Logs page.
 
@@ -890,7 +890,16 @@ title = "timonier errors"
 [dashboards.panels.query]
 service = "timonier"
 min_severity = "error"
+
+[[dashboards.panels]]
+kind = "value"
+
+[dashboards.panels.query]
+metric = "go_gc_duration_seconds"
+aggregation = { quantile = 0.75 }
 ```
+
+A Panel without a `title` is headed with its metric and aggregation, here `go_gc_duration_seconds, quantile 0.75`, and `http.server.request.duration, p95` for `p95`.
 
 The `[dashboards.variable]` table is optional. It has one `attribute` and a non-empty list of `values`, and the first value is the default. The page shows the values in a dropdown and keeps the choice in the URL as `var`. Every Panel, and its "Open in Logs" link, gets the filter. Startup is refused for an empty attribute, empty or repeated values, and a Panel whose `query.attributes` already sets the Variable's attribute; the message names the Panel.
 

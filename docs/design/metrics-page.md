@@ -8,8 +8,8 @@ When a service in my homelab looks slow or busy, I want to chart one of its metr
 
 ## What the API gives us
 
-- `POST /api/metrics/query`: `name`, `start_unix_nano`, `end_unix_nano`, `step_nanos`, `aggregation` (`sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95`, `p99`), optional `attributes` (exact match on point or resource attributes) and `by` (attribute keys). The answer is `timestamps_unix_nano` (step starts, decimal strings) and `groups` (`labels`, `values` with `null` for a step without data). Groups with no value at all are left out.
-- Limits, all `400` with `{"error"}`: range over 31 days, more than 1000 steps, more than 100 groups, more than 10000 series, memory, points read. A kind mismatch is also `400`: `rate needs a sum metric`, `p50, p95 and p99 need a histogram metric`, `histograms support only p50, p95 and p99`.
+- `POST /api/metrics/query`: `name`, `start_unix_nano`, `end_unix_nano`, `step_nanos`, `aggregation` (`sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95`, `p99`, or `{"quantile": q}` with `q` from 0 to 1; the three `p` names are shortcuts for 0.5, 0.95 and 0.99), optional `attributes` (exact match on point or resource attributes) and `by` (attribute keys). The answer is `timestamps_unix_nano` (step starts, decimal strings) and `groups` (`labels`, `values` with `null` for a step without data). Groups with no value at all are left out.
+- Limits, all `400` with `{"error"}`: range over 31 days, more than 1000 steps, more than 100 groups, more than 10000 series, memory, points read. A kind mismatch is also `400`: `rate needs a sum metric`, `quantiles need a histogram metric or a summary`, `histograms support only quantiles`, `summaries support only quantiles, avg and rate`.
 - `503` with `Retry-After: 1` and `query timed out`, `too many requests in flight` or `storage is not available`. `500` with `search failed`. `401` when signed out.
 - `rate` does not prorate: an increase counts in the step of the later point, so a step shorter than the collection interval gives `null` steps next to high ones.
 - `POST /api/metrics/names`: range in, `{"names": [...], "truncated": bool}` out, at most 1000, day-file granularity.
@@ -157,6 +157,7 @@ narrow: | tinyobserve                [Sign out] |
 | Time range | Same `<select>` as logs: Last 15 minutes, Last 1 hour (default), Last 6 hours, Last 24 hours, Last 7 days, Last 31 days, Custom | `start_unix_nano`, `end_unix_nano` | Shared through the URL. Custom shows From and To, same checks as logs. |
 | Metric | `<input type="text" list="metric-names" autocomplete="off" spellcheck="false">` with a `<datalist>` | `name` | Required. Suggestions from `/names` for the current range, reloaded when the range changes. A typed name that is not in the list is allowed, because the list can be truncated. Trimmed. |
 | Aggregation | `<select>` | `aggregation` | Options depend on the kind, see below. When the metric changes and the current choice is not valid for the new kind, it resets to that kind's default. |
+| Quantile | `<input type="number" min="0" max="1" step="any" inputmode="decimal">` | `aggregation` as `{"quantile": q}` | Hidden unless Aggregation is Other quantile, and then placed after it, `7rem` wide. Required there: blank or outside 0 to 1 shows "Error: Enter a quantile from 0 to 1, for example 0.75." under it. The error clears when another aggregation is picked. |
 | Step | `<select>`: Auto (default, label shows the value it picked), 10 seconds, 30 seconds, 1 minute, 5 minutes, 15 minutes, 1 hour, 6 hours, 1 day | `step_nanos` | See "Step". |
 | Group by | `<input type="text" autocomplete="off" spellcheck="false">` | `by` | Comma-separated attribute keys, trimmed, empty items dropped. Empty sends nothing (one line). No suggestions: no endpoint lists attribute keys. |
 | Attributes (in More filters) | Same textarea and parser as logs (`parseAttrs`) | `attributes` | Same hint, plus the example `service.name=api`, because a service filter is an attribute filter here. |
@@ -170,11 +171,11 @@ There is no separate Service field: `attributes` matches resource attributes, so
 | `gauge` | Average, Min, Max, Last value, Sum |
 | `counter` | Rate per second, Last value |
 | `updowncounter` | Last value, Average, Min, Max, Sum, Rate per second |
-| `histogram` | p95, p50 (median), p99 |
-| `summary` | p95, p50 (median), p99, Average, Rate per second |
-| unknown (typed name not in the list, or one name with several kinds) | all nine, default Average |
+| `histogram` | p95, p50 (median), p99, Other quantile |
+| `summary` | p95, p50 (median), p99, Other quantile, Average, Rate per second |
+| unknown (typed name not in the list, or one name with several kinds) | all ten, default Average |
 
-Option values are the API names (`avg`, `min`, `max`, `last`, `sum`, `rate`, `p50`, `p95`, `p99`).
+Option values are the API names (`avg`, `min`, `max`, `last`, `sum`, `rate`, `p50`, `p95`, `p99`), and `quantile` for Other quantile, which sends `{"quantile": q}`.
 
 ### Step
 
@@ -313,7 +314,7 @@ Server `400` messages mapped to a field (match by substring of `error`):
 
 | `error` contains | Field | Message |
 |---|---|---|
-| `needs a sum metric`, `need a histogram metric`, `support only p50`, `quantile, it has`, `mixes summaries` | Aggregation | "Error: This metric can't use this aggregation (server said: {error}). Pick another one." |
+| `needs a sum metric`, `need a histogram metric`, `support only quantiles`, `quantile, it has`, `mixes summaries` | Aggregation | "Error: This metric can't use this aggregation (server said: {error}). Pick another one." |
 | `too many steps` | Step | "Error: Too many points. Pick a larger step." |
 | `too many groups` | Group by | "Error: More than 100 groups. Remove a key or add an attribute filter." |
 
@@ -323,11 +324,11 @@ Any other `400`: panel, "The server refused the query: {error}." The server text
 
 ## URL state
 
-After each successful chart, `history.replaceState` writes `range`, `from`, `to` (shared with logs), `name`, `agg`, `step` (only when not Auto, in seconds), `by` (the comma-separated text), and one `attr` per attribute line. Unknown or invalid values fall back to the defaults without an error, as on logs. The nav links are refreshed at the same time.
+After each successful chart, `history.replaceState` writes `range`, `from`, `to` (shared with logs), `name`, `agg`, `quantile` (only when `agg` is `quantile`, the text as typed), `step` (only when not Auto, in seconds), `by` (the comma-separated text), and one `attr` per attribute line. Unknown or invalid values fall back to the defaults without an error, as on logs. The nav links are refreshed at the same time.
 
 ## Accessibility
 
-- Focus order: Skip to results, Logs, Metrics, Sign out, Time range, (From, To), Metric, Aggregation, Step, Group by, More filters, (Attributes), Show chart, each legend checkbox, the "more lines" summary and its checkboxes, "Show data as a table", the table scroll box. "Skip to results" moves focus to the status line.
+- Focus order: Skip to results, Logs, Metrics, Sign out, Time range, (From, To), Metric, Aggregation, (Quantile), Step, Group by, More filters, (Attributes), Show chart, each legend checkbox, the "more lines" summary and its checkboxes, "Show data as a table", the table scroll box. "Skip to results" moves focus to the status line.
 - `<h1>` "Metrics" (visually hidden), document title "Metrics · tinyobserve". Logs keeps "Logs · tinyobserve".
 - The chart box is `role="img"` with an `aria-label` that summarises it: "Chart of http.server.request.duration, p95, by http.route, last 1 hour, 4 lines. Values are in the data table below." The canvases inside are `aria-hidden="true"`. The pointer cursor is a visual extra; the keyboard and screen-reader path to the values is the legend (latest value per line) and the data table.
 - Legend checkboxes: the label is the group name, and the value is in the label too ("http.route=/health, 0.25 s"), so a screen reader reads both. The line sample is `aria-hidden`.
@@ -343,10 +344,10 @@ After each successful chart, `history.replaceState` writes `range`, `from`, `to`
 |---|---|
 | Nav | Logs, Metrics |
 | Heading (hidden) | Metrics |
-| Field labels | Time range, From, To, Metric, Aggregation, Step, Group by, Attributes |
+| Field labels | Time range, From, To, Metric, Aggregation, Quantile, Step, Group by, Attributes |
 | Group by hint | Attribute keys separated by commas, for example http.route, service.name. The chart draws one line per combination of values. |
 | Attributes hint | One key=value per line, for example service.name=api. Put a value in quotes to match it as text. |
-| Aggregation options | Average, Min, Max, Last value, Sum, Rate per second, p50 (median), p95, p99 |
+| Aggregation options | Average, Min, Max, Last value, Sum, Rate per second, p50 (median), p95, p99, Other quantile |
 | Step options | Auto (1 minute), 10 seconds, 30 seconds, 1 minute, 5 minutes, 15 minutes, 1 hour, 6 hours, 1 day |
 | Button | Show chart |
 | Readout | At 13:42 / Latest values |
@@ -381,7 +382,7 @@ Navigation:
 Metrics view:
 
 4. `/metrics` with no `name` shows the "Pick a metric" notice and sends a `/api/metrics/names` request, not a query.
-5. Picking a histogram metric offers only p95, p50, p99 with p95 selected; a counter offers Rate per second and Last value with Rate selected.
+5. Picking a histogram metric offers only p95, p50, p99, Other quantile with p95 selected; a counter offers Rate per second and Last value with Rate selected.
 6. With Auto step, the request's `step_nanos` matches the ladder: 1 minute for 1 hour, 10 minutes for 24 hours, 6 hours for 31 days. The start is a multiple of the step.
 7. A result with `null` steps shows breaks in the line, never a line drawn to 0. A value with `null` on both sides shows as a dot.
 8. A result with 23 groups draws 8 lines, lists 15 in "15 more lines", and the status says "Showing 8 of 23 lines". Checking a 9th shows "Up to 8 lines at once. Uncheck one first." and draws nothing new.

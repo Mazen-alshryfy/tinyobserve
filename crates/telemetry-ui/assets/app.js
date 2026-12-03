@@ -35,7 +35,9 @@ const STEPS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86
 const AGG = {
   avg: "Average", min: "Min", max: "Max", last: "Last value", sum: "Sum",
   rate: "Rate per second", p50: "p50 (median)", p95: "p95", p99: "p99",
+  quantile: "Other quantile",
 };
+const aggLabel = (a) => (typeof a === "object" ? `quantile ${a.quantile}` : AGG[a]);
 function autoStep(rangeSec) {
   const least = Math.max(60, rangeSec / 200);
   return STEPS.find((step) => step >= least) ?? STEPS[STEPS.length - 1];

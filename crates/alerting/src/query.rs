@@ -94,7 +94,7 @@ pub(crate) fn monitors<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Monitor>, 
 
 #[cfg(test)]
 mod tests {
-    use tinyobserve_telemetry::Aggregation;
+    use tinyobserve_telemetry::{Aggregation, Quantile};
 
     use crate::Config;
 
@@ -195,6 +195,32 @@ threshold = 1.5
             "[monitors.query]\nsignal = \"metrics\"\n",
         );
         assert_eq!(toml::from_str::<Config>(&explicit).unwrap(), config);
+    }
+
+    fn aggregation_of(value: &str) -> Aggregation {
+        let text = LEGACY.replace("\"max\"", value);
+        let config: Config = toml::from_str(&text).unwrap();
+        let MonitorQuery::Metrics(q) = &config.monitors[0].query else {
+            panic!("not a metrics query");
+        };
+        q.aggregation
+    }
+
+    #[test]
+    fn a_metric_monitor_takes_any_quantile() {
+        let want = Aggregation::Quantile(Quantile::try_from(0.75).unwrap());
+        assert_eq!(aggregation_of("{ quantile = 0.75 }"), want);
+    }
+
+    #[test]
+    fn the_quantile_shortcuts_still_parse() {
+        for (name, want) in [
+            ("p50", Aggregation::P50),
+            ("p95", Aggregation::P95),
+            ("p99", Aggregation::P99),
+        ] {
+            assert_eq!(aggregation_of(&format!("\"{name}\"")), want);
+        }
     }
 
     #[test]

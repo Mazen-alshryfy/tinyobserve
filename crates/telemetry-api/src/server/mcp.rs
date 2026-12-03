@@ -391,7 +391,7 @@ fn metric_query_tool() -> Value {
     let nanos = nanos_schema();
     json!({
         "name": METRIC_QUERY,
-        "description": "Query one metric as a time series. Takes the same fields and returns the same response as POST /api/metrics/query. Times and step_nanos are nanoseconds, as integers or decimal strings. Models do not know the current time, so compute it.",
+        "description": "Query one metric as a time series. Takes the same fields and returns the same response as POST /api/metrics/query. Times and step_nanos are nanoseconds, as integers or decimal strings. Aggregation is a name such as p95, or {\"quantile\": 0.75} for any quantile from 0 to 1. Models do not know the current time, so compute it.",
         "annotations": {"readOnlyHint": true},
         "inputSchema": {
             "type": "object",
@@ -402,7 +402,15 @@ fn metric_query_tool() -> Value {
                 "start_unix_nano": nanos,
                 "end_unix_nano": nanos,
                 "step_nanos": nanos,
-                "aggregation": {"enum": ["sum", "avg", "min", "max", "last", "rate", "p50", "p95", "p99"]},
+                "aggregation": {"anyOf": [
+                    {"enum": ["sum", "avg", "min", "max", "last", "rate", "p50", "p95", "p99"]},
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["quantile"],
+                        "properties": {"quantile": {"type": "number", "minimum": 0, "maximum": 1}},
+                    },
+                ]},
                 "attributes": {
                     "type": "object",
                     "additionalProperties": {"type": ["string", "number", "boolean"]},

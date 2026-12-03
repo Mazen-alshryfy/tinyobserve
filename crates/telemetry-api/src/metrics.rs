@@ -200,6 +200,17 @@ mod tests {
     }
 
     #[test]
+    fn any_quantile_parses_and_is_range_checked() {
+        let query = parse(r#""aggregation":{"quantile":0.75}"#).unwrap();
+        let Aggregation::Quantile(q) = query.aggregation else {
+            panic!("expected a quantile");
+        };
+        assert_eq!(q, tinyobserve_telemetry::Quantile::try_from(0.75).unwrap());
+        let err = parse(r#""aggregation":{"quantile":2}"#).unwrap_err();
+        assert!(err.to_string().contains("quantile must be from 0 to 1"));
+    }
+
+    #[test]
     fn rejects_bad_requests() {
         for extra in [
             r#""aggregation":"sum","nope":1"#,

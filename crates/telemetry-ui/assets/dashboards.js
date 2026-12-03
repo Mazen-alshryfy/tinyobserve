@@ -22,7 +22,7 @@ window.routeDashboards = (() => {
   function heading(panel) {
     if (panel.title) return panel.title;
     if (panel.kind === "logs") return panel.query.service ? `Logs from ${panel.query.service}` : "Logs";
-    return `${panel.query.metric}, ${AGG[panel.query.aggregation]}`;
+    return `${panel.query.metric}, ${aggLabel(panel.query.aggregation)}`;
   }
 
   function build() {
@@ -242,7 +242,7 @@ window.routeDashboards = (() => {
         unit,
         kind,
         agg: q.aggregation,
-        aggText: AGG[q.aggregation],
+        aggText: aggLabel(q.aggregation),
         by: q.by,
         step: win.step,
         when: win.when,

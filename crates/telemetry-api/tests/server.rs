@@ -1012,6 +1012,14 @@ fn malformed_metric_requests_get_400() {
         assert_eq!(response.status, 400, "{body}");
         assert!(!response.error().is_empty());
     }
+    let response = post_to(
+        METRICS,
+        addr,
+        &[AUTH, JSON],
+        r#"{"name":"m","start_unix_nano":0,"end_unix_nano":1000,"step_nanos":10,"aggregation":{"quantile":1.5}}"#,
+    );
+    assert_eq!(response.status, 400);
+    assert!(response.error().contains("quantile must be from 0 to 1"));
     for body in ["not json", r#"{"start_unix_nano":1}"#] {
         assert_eq!(
             post_to(NAMES, addr, &[AUTH, JSON], body).status,
