@@ -112,7 +112,7 @@ fn main() {
                     time_unix_nano: t,
                     count: 100 * n,
                     sum: 0.5 * n as f64,
-                    quantile_values: [(0.5, 0.002), (0.95, 0.004), (0.99, 0.008)]
+                    quantile_values: [(0.5, 0.002), (0.75, 0.003), (0.95, 0.004), (0.99, 0.008)]
                         .map(|(quantile, value)| ValueAtQuantile { quantile, value })
                         .to_vec(),
                     attributes: vec![attr("gc.phase", "mark")],

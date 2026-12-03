@@ -80,3 +80,53 @@ test("chart a summary by quantile and rate", async ({ page }) => {
   await expect(page.getByText("per second", { exact: true })).toBeVisible();
   await expect(page.getByText("s/s")).toHaveCount(0);
 });
+
+test("chart any quantile of a summary", async ({ page }) => {
+  await signIn(page, "/metrics");
+  await page.getByText(/metrics in this time range/).click();
+  await expect(page.getByRole("row", { name: "go_gc_duration_seconds 1" })).toBeVisible();
+
+  const show = page.getByRole("button", { name: "Show chart" });
+  const quantile = page.getByLabel("Quantile", { exact: true });
+  const range = page.getByText("Enter a quantile from 0 to 1");
+  await page.getByLabel("Metric", { exact: true }).fill("go_gc_duration_seconds");
+  await page.getByLabel("Aggregation").selectOption("quantile");
+  await show.click();
+  await expect(range).toBeVisible();
+
+  await quantile.fill("0.75");
+  await show.click();
+  await expect(page.getByText("0.003 s").first()).toBeVisible();
+  await expect.poll(() => new URL(page.url()).searchParams.get("agg")).toBe("quantile");
+  await expect.poll(() => new URL(page.url()).searchParams.get("quantile")).toBe("0.75");
+
+  await page.reload();
+  await expect(page.getByLabel("Aggregation")).toHaveValue("quantile");
+  await expect(quantile).toHaveValue("0.75");
+  await expect(page.getByText("0.003 s").first()).toBeVisible();
+
+  await quantile.fill("0.9");
+  await show.click();
+  await expect(
+    page.getByText(/summary has no 0.9 quantile, it has 0.5, 0.75, 0.95, 0.99/),
+  ).toBeVisible();
+
+  await quantile.fill("2");
+  await show.click();
+  await expect(range).toBeVisible();
+
+  await page.getByLabel("Aggregation").selectOption("p95");
+  await expect(quantile).toBeHidden();
+  await expect(page.locator("#quantile-error")).toBeHidden();
+  await show.click();
+  await expect(page.getByText("0.004 s").first()).toBeVisible();
+  await expect.poll(() => new URL(page.url()).searchParams.has("quantile")).toBe(false);
+});
+
+test("a saved p95 URL still charts", async ({ page }) => {
+  await signIn(page, "/metrics");
+  await page.goto("/metrics?range=1h&name=go_gc_duration_seconds&agg=p95");
+  await expect(page.getByLabel("Aggregation")).toHaveValue("p95");
+  await expect(page.getByLabel("Quantile", { exact: true })).toBeHidden();
+  await expect(page.getByText("0.004 s").first()).toBeVisible();
+});

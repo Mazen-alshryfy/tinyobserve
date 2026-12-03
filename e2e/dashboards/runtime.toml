@@ -1,0 +1,9 @@
+title = "Go runtime"
+range = "1h"
+
+[[panels]]
+kind = "value"
+
+[panels.query]
+metric = "go_gc_duration_seconds"
+aggregation = { quantile = 0.75 }

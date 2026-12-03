@@ -31,3 +31,10 @@ test("open a Dashboard and switch its Variable", async ({ page }) => {
   await expect(lines).toContainText("payment declined (staging)");
   await expect(lines).not.toContainText("(production)");
 });
+
+test("a value Panel shows any quantile", async ({ page }) => {
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Go runtime/ }).click();
+  const panel = page.getByRole("region", { name: "go_gc_duration_seconds, quantile 0.75" });
+  await expect(panel.getByRole("listitem")).toContainText("0.003");
+});
