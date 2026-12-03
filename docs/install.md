@@ -4,7 +4,7 @@ This guide installs a release as a hardened systemd service, connects an OpenTel
 
 ## Prerequisites
 
-- A Linux VM (x86_64 or aarch64) with systemd, root access, `curl` and `sha256sum`. The manual install also needs `openssl`.
+- A Linux VM (x86_64 or aarch64) with systemd, root access, `curl` and `sha256sum`. The manual install also needs `openssl`, `perl` and `setpriv` (from util-linux).
 - A release version, for example `v0.6.0`. Set it once in your shell:
 
 ```sh
@@ -47,7 +47,7 @@ echo "api:    $API_TOKEN"
 
 Keep both values. The collector needs the ingest token, and the UI and query API need the API token. To edit the config, run `sudo $EDITOR /etc/tinyobserve/config.toml`, then `sudo systemctl restart tinyobserve`. Continue with section 3.
 
-The unit runs under a dynamic user and stores data in `/var/lib/private/tinyobserve`, also reachable as `/var/lib/tinyobserve`. At start and on reload, root copies `/etc/tinyobserve/config.toml` into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the file in `/etc` stays unreadable to other users.
+The unit runs under a dynamic user and stores data in `/var/lib/private/tinyobserve`, also reachable as `/var/lib/tinyobserve`. At start and on reload, root copies `/etc/tinyobserve/config.toml` into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the file in `/etc` stays unreadable to other users. Root builds the copy in a directory that only root can write and renames it into place, so the service cannot redirect it.
 
 ## 2. Other Linux hosts: manual install
 
@@ -99,7 +99,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tinyobserve
 ```
 
-The unit runs under a dynamic user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). At start and on reload, root copies `/etc/tinyobserve/config.toml` and the `/etc/tinyobserve/dashboards` directory, if it exists, read-only into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the files in `/etc` stay unreadable to other users.
+The unit runs under a dynamic user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). At start and on reload, root copies `/etc/tinyobserve/config.toml` and the `/etc/tinyobserve/dashboards` directory, if it exists, read-only into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the files in `/etc` stay unreadable to other users. Root builds the copy in a directory that only root can write and renames it into place, so the service cannot redirect it.
 
 ## 3. Verify
 
@@ -839,7 +839,7 @@ This copies the config and the dashboards directory again and sends SIGHUP, and 
 
 Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
 
-On a manual install, fetch the new unit file from the release when you upgrade, and run `sudo systemctl daemon-reload`. Without it, `reload` does not copy the config. A unit from an older release does not copy the dashboards directory either, so refresh the unit before you use it.
+On a manual install, fetch the new unit file from the release when you upgrade, and run `sudo systemctl daemon-reload`. Without it, `reload` does not copy the config. A unit from an older release does not copy the dashboards directory either, so refresh the unit before you use it. After you refresh the unit, run `sudo systemctl restart tinyobserve` once, because a reload cannot replace the dashboards copy that the older unit made.
 
 ### Dashboards
 

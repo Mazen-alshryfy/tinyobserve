@@ -1,6 +1,6 @@
 # The service runs as a dynamic user in a hardened systemd unit
 
-Amended by ADR 0021: root also copies the `dashboards` directory into the runtime directory.
+Amended by ADR 0021: root also copies the `dashboards` directory, builds the copy outside the runtime directory and renames it in.
 
 The Debian package installs `deploy/tinyobserve.service`. The unit runs tinyobserve with no fixed account and as little access as it needs. tinyobserve has no TLS, so the example config listens on loopback only.
 

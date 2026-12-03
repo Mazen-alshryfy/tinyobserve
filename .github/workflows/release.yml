@@ -159,6 +159,7 @@ jobs:
           sudo chmod 0755 "$escape" "$keep"
           sudo install -m0644 /dev/null "$keep/file"
           owned="$(as_service 'mktemp -d /var/tmp/owned.XXXXXX')"
+          as_service "chmod 0750 '$owned'"
           test "$(sudo stat -c %u "$owned")" = "$uid"
           check_clean() {
             out="$(sudo find "$escape" -mindepth 1)"
@@ -200,7 +201,7 @@ jobs:
           sudo systemctl reload tinyobserve
           wait_dashboards "$smoke"' | map(.title) == ["Smoke 4"]'
           check_clean
-          test "$(sudo stat -c %a "$owned")" = 700
+          test "$(sudo stat -c %a "$owned")" = 750
           out="$(sudo find "$owned" -mindepth 1)"
           test -z "$out"
         env:
