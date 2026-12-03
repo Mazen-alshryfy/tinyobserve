@@ -94,6 +94,11 @@ impl Server {
         let after = edit(&before);
         assert_ne!(before, after, "the edit changed nothing");
         fs::write(&path, after).unwrap();
+        self.signal()
+    }
+
+    /// Sends SIGHUP and returns the first `config reload` log line.
+    fn signal(&self) -> String {
         let pid = self.child.id().to_string();
         let status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
         assert!(status.success());
@@ -672,6 +677,52 @@ fn a_dashboard_edited_on_sighup_is_served_and_a_broken_one_keeps_the_old() {
     );
     assert_eq!(server.dashboards().1["dashboards"][0]["name"], "a");
     assert_eq!(server.alerts(&reader).1["monitors"], monitors);
+}
+
+#[test]
+fn dashboard_files_are_added_changed_and_removed_on_sighup() {
+    let dir = fresh_dir("alerting_dashboard_files");
+    let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
+    let none = (200, serde_json::json!({"dashboards": []}));
+    assert_eq!(server.dashboards(), none);
+
+    let file = |title: &str, metric: &str| {
+        format!(
+            "title = \"{title}\"\nrange = \"1h\"\n[[panels]]\nkind = \"timeseries\"\n[panels.query]\nmetric = \"{metric}\"\naggregation = \"sum\"\n"
+        )
+    };
+    let files = dir.join("dashboards");
+    fs::create_dir(&files).unwrap();
+    fs::write(files.join("a.toml"), file("A", "m")).unwrap();
+    assert_eq!(
+        server.signal(),
+        "config reloaded (monitors: 1, connectors: 1)"
+    );
+    let (status, body) = server.dashboards();
+    assert_eq!(status, 200);
+    assert_eq!(body["dashboards"][0]["name"], "a");
+    assert_eq!(body["dashboards"][0]["title"], "A");
+
+    fs::write(files.join("a.toml"), file("A2", "m")).unwrap();
+    assert!(server.signal().starts_with("config reloaded ("));
+    assert_eq!(server.dashboards().1["dashboards"][0]["title"], "A2");
+
+    fs::write(files.join("b.toml"), file("B", "")).unwrap();
+    let line = server.signal();
+    assert!(
+        line.starts_with("config reload failed")
+            && line.contains("b.toml")
+            && line.contains("panels[0].query.metric"),
+        "{line}"
+    );
+    let (_, body) = server.dashboards();
+    assert_eq!(body["dashboards"].as_array().unwrap().len(), 1);
+    assert_eq!(body["dashboards"][0]["title"], "A2");
+
+    fs::remove_file(files.join("b.toml")).unwrap();
+    fs::remove_file(files.join("a.toml")).unwrap();
+    assert!(server.signal().starts_with("config reloaded ("));
+    assert_eq!(server.dashboards(), none);
 }
 
 #[test]

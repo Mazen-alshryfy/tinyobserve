@@ -51,6 +51,7 @@ disk_cap_percent = 80
 #state = "user"
 
 # Optional. Dashboards of charts for the web UI. Reloaded on SIGHUP.
+# Or put each Dashboard in its own file in a dashboards directory next to this file, see docs/install.md.
 #[[dashboards]]
 #name = "timonier"
 #title = "timonier overview"

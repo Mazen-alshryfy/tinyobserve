@@ -1,6 +1,6 @@
 # tinyobserve
 
-tinyobserve is a small observability backend. It receives logs, metrics and traces from an OpenTelemetry Collector over OTLP/HTTP, stores them on local disk, and lets you query them in a web UI and through an HTTP API. Monitors watch your data and send alerts through ntfy or webhook Connectors. Dashboards are defined in the config file and shown in the UI. An MCP client can search the logs at `/mcp` with the API token, see [Connect an MCP client](docs/install.md#connect-an-mcp-client).
+tinyobserve is a small observability backend. It receives logs, metrics and traces from an OpenTelemetry Collector over OTLP/HTTP, stores them on local disk, and lets you query them in a web UI and through an HTTP API. Monitors watch your data and send alerts through ntfy or webhook Connectors. Dashboards are defined in the config file or in their own files in a `dashboards` directory, and shown in the UI. An MCP client can search the logs at `/mcp` with the API token, see [Connect an MCP client](docs/install.md#connect-an-mcp-client).
 
 It is made for a small machine: a 1 GB VM or a Raspberry Pi. In the one-hour test in [docs/memory-budget.md](docs/memory-budget.md), it stayed within a 200 MiB memory budget under a steady load.
 
@@ -10,7 +10,7 @@ It is made for a small machine: a 1 GB VM or a Raspberry Pi. In the one-hour tes
 
 - It has no TLS. It speaks plain HTTP, so keep both listeners on loopback and reach the UI through an SSH tunnel.
 - There is no 32-bit build. It runs on 64-bit Linux (amd64 or arm64).
-- Monitors, Connectors and Dashboards come from the config file. You do not create them in the UI.
+- Monitors, Connectors and Dashboards come from the config file, and Dashboards can also come from files in a `dashboards` directory next to it. You do not create them in the UI.
 - It accepts OTLP/HTTP with protobuf only, not gRPC or JSON. It stores gauges, sums and explicit-bucket histograms, not exponential histograms or summaries.
 
 ## Quick start

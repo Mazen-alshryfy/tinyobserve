@@ -99,7 +99,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tinyobserve
 ```
 
-The unit runs under a dynamic user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). At start and on reload, root copies `/etc/tinyobserve/config.toml` into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the file in `/etc` stays unreadable to other users.
+The unit runs under a dynamic user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). At start and on reload, root copies `/etc/tinyobserve/config.toml` and the `/etc/tinyobserve/dashboards` directory, if it exists, read-only into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the files in `/etc` stay unreadable to other users.
 
 ## 3. Verify
 
@@ -789,15 +789,15 @@ Run:
 sudo systemctl reload tinyobserve
 ```
 
-This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section and the new `[[dashboards]]`. The whole file is checked, so an error in any section fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
+This copies the config and the dashboards directory again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section and the new Dashboards. The config file and every Dashboard file are checked, so an error in any section or file fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
 
 Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
 
-On a manual install, fetch the new unit file from the release when you upgrade, and run `sudo systemctl daemon-reload`. Without it, `reload` does not copy the config.
+On a manual install, fetch the new unit file from the release when you upgrade, and run `sudo systemctl daemon-reload`. Without it, `reload` does not copy the config. A unit from an older release does not copy the dashboards directory either, so refresh the unit before you use it.
 
 ### Dashboards
 
-A Dashboard is a named list of Panels that you define in the config file. Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. The `kind` is `timeseries` (a chart), `value` (one number per Group over the whole range, with the metric's unit) or `logs` (the newest matching log lines).
+A Dashboard is a named list of Panels that you define in the config file or in its own file (see below). Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. The `kind` is `timeseries` (a chart), `value` (one number per Group over the whole range, with the metric's unit) or `logs` (the newest matching log lines).
 
 A `timeseries` or `value` query has a `metric` and an `aggregation` (the values of a metric Monitor), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
 
@@ -850,7 +850,33 @@ A `value` Panel takes the same fields as a `timeseries` Panel. Its number follow
 
 A `value` Panel can also set `thresholds`. The keys are `warn` and `critical` (set at least one) and `worse`, which is `"higher"` (the default) or `"lower"`. The limits are in the unit of the raw query result, seconds in the example and per second for `rate`, before any `k`, `M` or `G` prefix. A value that reaches a limit counts as crossing it. The tile shows OK, Warning or Critical as text and as a coloured bar. Startup is refused, with a message that names the setting, for `thresholds` on a `timeseries` Panel, for neither limit, for a limit that is not finite, and for limits in the wrong order: `warn` must be below `critical` when higher is worse, and above it when lower is worse.
 
-An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. An invalid Dashboard in a reload keeps the previous Dashboards and logs the same setting. To apply a change to a Dashboard, run `sudo systemctl reload tinyobserve`.
+#### Dashboards in their own files
+
+Instead of `[[dashboards]]` in the config file, you can keep each Dashboard in its own file in the `dashboards` directory next to `config.toml`. Create it with `sudo install -d -m0700 /etc/tinyobserve/dashboards` and keep the files owned by root. A file such as `/etc/tinyobserve/dashboards/timonier.toml` holds the same settings as one `[[dashboards]]` entry, at the top level:
+
+```toml
+title = "timonier overview"
+range = "6h"
+
+[variable]
+attribute = "deployment.environment"
+values = ["production", "staging"]
+
+[[panels]]
+kind = "timeseries"
+title = "Latency p95"
+
+[panels.query]
+metric = "http.server.request.duration"
+aggregation = "p95"
+by = ["http.route"]
+```
+
+The name of the Dashboard is the file name without `.toml`, here `timonier`. A file has no `name` and no `[[dashboards]]` wrapper, and tinyobserve refuses either. Only files that end in `.toml` are read. Other files, files whose name starts with a dot and subdirectories are ignored. The Dashboards of `config.toml` come first, then the files in order of file name. A name used in both places is refused, and the message names both.
+
+With the systemd unit, tinyobserve reads the copy in `/run/tinyobserve/dashboards`, so an error names that path. Fix the file with the same name in `/etc/tinyobserve/dashboards`.
+
+An invalid Dashboard, in the config file or in a file, stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field` or, for a file, `panels[0] unknown field`. An invalid Dashboard in a reload keeps the previous Dashboards and logs the same message. To apply a change to a Dashboard, run `sudo systemctl reload tinyobserve`.
 
 ## 8. Upgrade
 
@@ -917,6 +943,8 @@ SIGTERM and SIGINT make tinyobserve exit 0 within about a second, so the default
 `restart: unless-stopped` brings the container back after an exit with status 1, which happens when the storage writer or reader stops, like `Restart=on-failure` in the systemd unit. There is no healthcheck, because the image has no shell or `curl` and tinyobserve has no health command. Use the restart policy and the checks above.
 
 After you edit `config.toml`, run `docker compose restart`. The single-file mount does not follow an editor that replaces the file. A change to `[alerting]` also applies with `docker compose kill -s HUP tinyobserve`.
+
+To use Dashboard files, uncomment the `./dashboards:/etc/tinyobserve/dashboards:ro` volume in `compose.yaml` and make the files readable by uid 10001, for example mode 0644. A directory mount follows edits, so `docker compose kill -s HUP tinyobserve` applies a change to a file in it.
 
 ### Upgrade
 
