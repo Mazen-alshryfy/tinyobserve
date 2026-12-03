@@ -6,6 +6,7 @@ const JS: &[u8] = include_bytes!("../assets/app.js");
 const FAVICON: &[u8] = include_bytes!("../assets/favicon.svg");
 const TRACES_JS: &[u8] = include_bytes!("../assets/traces.js");
 const TRACES_CSS: &[u8] = include_bytes!("../assets/traces.css");
+const METRICS_JS: &[u8] = include_bytes!("../assets/metrics.js");
 const CHARTS_JS: &[u8] = include_bytes!("../assets/charts.js");
 const DASHBOARDS_JS: &[u8] = include_bytes!("../assets/dashboards.js");
 const DASHBOARDS_CSS: &[u8] = include_bytes!("../assets/dashboards.css");
@@ -20,6 +21,7 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/app.js" => Some((JS, "text/javascript; charset=utf-8")),
         "/traces.js" => Some((TRACES_JS, "text/javascript; charset=utf-8")),
         "/traces.css" => Some((TRACES_CSS, "text/css; charset=utf-8")),
+        "/metrics.js" => Some((METRICS_JS, "text/javascript; charset=utf-8")),
         "/charts.js" => Some((CHARTS_JS, "text/javascript; charset=utf-8")),
         "/dashboards.js" => Some((DASHBOARDS_JS, "text/javascript; charset=utf-8")),
         "/dashboards.css" => Some((DASHBOARDS_CSS, "text/css; charset=utf-8")),
@@ -44,6 +46,7 @@ mod tests {
             ("/app.js", "text/javascript; charset=utf-8"),
             ("/traces.js", "text/javascript; charset=utf-8"),
             ("/traces.css", "text/css; charset=utf-8"),
+            ("/metrics.js", "text/javascript; charset=utf-8"),
             ("/charts.js", "text/javascript; charset=utf-8"),
             ("/dashboards.js", "text/javascript; charset=utf-8"),
             ("/dashboards.css", "text/css; charset=utf-8"),
@@ -80,6 +83,7 @@ mod tests {
             INDEX,
             CSS,
             JS,
+            METRICS_JS,
             CHARTS_JS,
             TRACES_JS,
             TRACES_CSS,
@@ -104,6 +108,7 @@ mod tests {
             INDEX,
             CSS,
             JS,
+            METRICS_JS,
             CHARTS_JS,
             TRACES_JS,
             TRACES_CSS,
@@ -117,7 +122,7 @@ mod tests {
 
     #[test]
     fn script_uses_no_html_parsing_sink() {
-        for body in [JS, CHARTS_JS, TRACES_JS, DASHBOARDS_JS, UPLOT] {
+        for body in [JS, METRICS_JS, CHARTS_JS, TRACES_JS, DASHBOARDS_JS, UPLOT] {
             let script = String::from_utf8_lossy(body);
             for sink in [
                 "innerHTML",
@@ -138,6 +143,7 @@ mod tests {
             INDEX,
             CSS,
             JS,
+            METRICS_JS,
             CHARTS_JS,
             TRACES_JS,
             TRACES_CSS,
@@ -153,6 +159,7 @@ mod tests {
     fn assets_stay_within_budget() {
         assert!(INDEX.len() + CSS.len() + JS.len() + FAVICON.len() < 60 * 1024);
         assert!(TRACES_JS.len() + TRACES_CSS.len() < 40 * 1024);
+        assert!(METRICS_JS.len() < 20 * 1024);
         assert!(CHARTS_JS.len() < 12 * 1024);
         assert!(DASHBOARDS_JS.len() + DASHBOARDS_CSS.len() < 24 * 1024);
         assert!(UPLOT.len() < 56 * 1024);

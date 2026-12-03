@@ -36,13 +36,6 @@ const AGG = {
   avg: "Average", min: "Min", max: "Max", last: "Last value", sum: "Sum",
   rate: "Rate per second", p50: "p50 (median)", p95: "p95", p99: "p99",
 };
-const BY_KIND = {
-  gauge: ["avg", "min", "max", "last", "sum"],
-  counter: ["rate", "last"],
-  updowncounter: ["last", "avg", "min", "max", "sum", "rate"],
-  histogram: ["p95", "p50", "p99"],
-};
-
 function autoStep(rangeSec) {
   const least = Math.max(60, rangeSec / 200);
   return STEPS.find((step) => step >= least) ?? STEPS[STEPS.length - 1];
@@ -51,19 +44,6 @@ function autoStep(rangeSec) {
 function alignStart(start, end, step) {
   const down = Math.floor(start / step) * step;
   return end - down > MAX_RANGE ? Math.ceil(start / step) * step : down;
-}
-
-function aggregationsFor(kind) {
-  return Object.hasOwn(BY_KIND, kind) ? BY_KIND[kind] : Object.keys(AGG);
-}
-
-function stepLabel(seconds) {
-  const [n, unit] =
-    seconds % 86400 === 0 ? [seconds / 86400, "day"]
-    : seconds % 3600 === 0 ? [seconds / 3600, "hour"]
-    : seconds % 60 === 0 ? [seconds / 60, "minute"]
-    : [seconds, "second"];
-  return `${n} ${unit}${n === 1 ? "" : "s"}`;
 }
 
 function flag(value) {
@@ -586,188 +566,7 @@ async function search(more = false) {
   }
 }
 
-const STEP_HINT = "Use a step at least as long as the collection interval, often 1 minute.";
-const AGG_ERROR = "Error: This metric can't use this aggregation (server said: {}). Pick another one.";
-const FIELD_ERRORS = [
-  ["needs a sum metric", "agg", AGG_ERROR],
-  ["need a histogram metric", "agg", AGG_ERROR],
-  ["support only p50", "agg", AGG_ERROR],
-  ["too many steps", "step", "Error: Too many points. Pick a larger step."],
-  ["too many groups", "by", "Error: More than 100 groups. Remove a key or add an attribute filter."],
-];
-
-function hint(input, text) {
-  const note = $(input.id + "-hint");
-  note.hidden = !text;
-  note.textContent = text;
-  input.dataset.hint = text ? note.id : "";
-  if (input.hasAttribute("aria-invalid")) return;
-  if (text) input.setAttribute("aria-describedby", note.id);
-  else input.removeAttribute("aria-describedby");
-}
-
-function rangeSpan() {
-  if ($("range").value !== "custom") {
-    const end = Date.now();
-    return [end - (RANGES[$("range").value] || RANGES["1h"]) * 1000, end];
-  }
-  const [from, to] = [$("from").value, $("to").value];
-  return from && to && customOk(from, to) ? [new Date(from).getTime(), new Date(to).getTime()] : null;
-}
-
-function updateAuto() {
-  const span = rangeSpan();
-  $("step").options[0].textContent = span ? `Auto (${stepLabel(autoStep((span[1] - span[0]) / 1000))})` : "Auto";
-}
-
-function descriptor(name) {
-  const hits = state.metrics.filter((metric) => metric.name === name);
-  return hits.length === 1 ? hits[0] : null;
-}
-
-function syncAgg(want = $("agg").value) {
-  const list = aggregationsFor(descriptor($("name").value.trim())?.kind);
-  const select = $("agg");
-  if (select.length !== list.length || list.some((value, i) => select.options[i].value !== value)) {
-    select.replaceChildren(...list.map((value) => Object.assign(el("option", "", AGG[value]), { value })));
-  }
-  select.value = list.includes(want) ? want : list[0];
-  hint($("step"), select.value === "rate" ? STEP_HINT : "");
-}
-
-function showNotice(heading, text = "") {
-  $("notice-heading").textContent = heading;
-  $("notice-text").textContent = text;
-  $("metrics-notice").hidden = !heading;
-}
-
-function onRange() {
-  updateNav();
-  if (PAGE !== "metrics") return;
-  updateAuto();
-  loadNames();
-}
-
-async function loadNames() {
-  const span = rangeSpan();
-  if (!span) return true;
-  state.names?.abort();
-  const controller = new AbortController();
-  state.names = controller;
-  state.metrics = [];
-  $("metric-names").replaceChildren();
-  let failed = false;
-  let truncated = false;
-  try {
-    const body = { start_unix_nano: nanos(span[0]), end_unix_nano: nanos(span[1]) };
-    const response = await post("/api/metrics/names", body, controller.signal);
-    if (response.status === 401) {
-      showSignin(flag() ? SESSION_ENDED : "");
-      return false;
-    }
-    failed = !response.ok;
-    if (!failed) {
-      const data = await response.json();
-      state.metrics = data.metrics;
-      truncated = data.truncated;
-    }
-  } catch (err) {
-    if (controller.signal.aborted) return false;
-    failed = true;
-  }
-  if (controller.signal.aborted) return false;
-  showView("metrics");
-  $("metric-names").replaceChildren(
-    ...[...new Set(state.metrics.map((metric) => metric.name))].map((name) => Object.assign(el("option"), { value: name })),
-  );
-  hint(
-    $("name"),
-    failed
-      ? "Suggestions are not available right now. You can still type a metric name."
-      : truncated
-        ? "Showing the first 1,000 names. Type the full name if yours is missing."
-        : "",
-  );
-  syncAgg();
-  if (!state.ran && !$("name").value.trim()) {
-    const none = !failed && !state.metrics.length;
-    showNotice(
-      "Pick a metric",
-      none
-        ? "No metrics were stored in this time range. Check that the collector sends metrics, or pick a wider range."
-        : "Choose a metric and select Show chart.",
-    );
-  }
-  return true;
-}
-
-function readQuery() {
-  const invalid = [];
-  const bad = checker(invalid);
-  for (const id of ["name", "agg", "step", "by"]) fieldError($(id), $(id + "-error"), "");
-  const { start, end, attrs } = readCommon(bad);
-  const name = $("name").value.trim();
-  if (!name) bad("name", "Error: Enter a metric name.");
-  const manual = Number($("step").value);
-  let step = manual;
-  let from;
-  if (start !== undefined) {
-    step = manual || autoStep((end - start) / 1000);
-    from = alignStart(start, end, step * 1000);
-    if (Math.ceil((end - from) / (step * 1000)) > 1000) {
-      bad("step", "Error: This step gives more than 1,000 points for this range. Pick a larger step.");
-    }
-  }
-  if (invalid.length) {
-    invalid[0].focus();
-    return null;
-  }
-  const by = $("by").value.split(",").map((key) => key.trim()).filter(Boolean);
-  const body = {
-    name,
-    start_unix_nano: nanos(from),
-    end_unix_nano: nanos(end),
-    step_nanos: nanos(step * 1000),
-    aggregation: $("agg").value,
-  };
-  if (Object.keys(attrs).length) body.attributes = attrs;
-  if (by.length) body.by = by;
-  const url = rangeParams($("range").value, $("from").value, $("to").value);
-  url.set("name", name);
-  url.set("agg", body.aggregation);
-  if (manual) url.set("step", manual);
-  if (by.length) url.set("by", by.join(","));
-  for (const line of attrLines()) url.append("attr", line);
-  state.last = [start, end];
-  const label = (id) => $(id).selectedOptions[0].textContent;
-  const when = $("range").value === "custom" ? null : label("range").toLowerCase();
-  return { body, url, name, step, by, agg: body.aggregation, aggText: label("agg"), unit: descriptor(name)?.unit ?? "", when, span: [start, end] };
-}
-
-function showPanel(sentence) {
-  clearChart();
-  $("metrics-error-text").textContent = sentence;
-  $("metrics-error").hidden = false;
-  setStatus("The chart did not load.");
-  $("metrics-error-heading").focus();
-}
-
-async function queryFailure(response) {
-  if (response.status === 400) {
-    const message = await errorMessage(response.clone());
-    const hit = FIELD_ERRORS.find(([needle]) => message.includes(needle));
-    if (hit) {
-      fieldError($(hit[1]), $(hit[1] + "-error"), hit[2].replace("{}", () => message));
-      setStatus("The chart did not load.");
-      $(hit[1]).focus();
-      return;
-    }
-  }
-  showPanel(await failure(response, "query"));
-}
-
 const LIB_ERROR = "The chart library did not load. Reload the page, then try again.";
-let chart = null;
 const loaded = {};
 
 function load(src, error) {
@@ -801,6 +600,19 @@ function startTraces() {
 
 const DASHBOARDS_ERROR = "The dashboards page did not load. Reload the page, then try again.";
 
+const METRICS_ERROR = "The metrics page did not load. Reload the page, then try again.";
+
+function startMetrics() {
+  load("/metrics.js", METRICS_ERROR).then(
+    () => window.routeMetrics(),
+    () => {
+      showView("metrics");
+      setStatus(METRICS_ERROR);
+      $("metrics-status").focus();
+    },
+  );
+}
+
 function startDashboards() {
   Promise.all([load("/dashboards.css", DASHBOARDS_ERROR), load("/dashboards.js", DASHBOARDS_ERROR)]).then(
     () => window.routeDashboards(),
@@ -809,177 +621,6 @@ function startDashboards() {
       $("dashboards-status").focus();
     },
   );
-}
-
-function clearChart() {
-  chart?.clear();
-}
-
-function showResult(data, query) {
-  const lines = data.groups.length;
-  if (!lines) {
-    clearChart();
-    const range = between(nanos(query.span[0]), nanos(query.span[1]));
-    showNotice("No data", `Nothing recorded for ${query.name} between ${range}. Try a wider time range or remove a filter.`);
-    setStatus("No data found.");
-    return;
-  }
-  chart ??= window.makeChart($("chart-region"));
-  chart.show(data, query);
-  const steps = data.timestamps_unix_nano.length;
-  const shown = lines > 8 ? `Showing 8 of ${lines} lines` : `${lines} ${lines === 1 ? "line" : "lines"}`;
-  setStatus(`${shown}, ${steps} ${steps === 1 ? "step" : "steps"} of ${stepLabel(query.step)}. Times are in ${TZ}.`);
-}
-
-function tagItem(tag) {
-  const count = tag.value_count;
-  const summary = el("summary");
-  summary.append(el("span", "tag-key", tag.key), el("span", "hint", `${tag.kind} attribute, ${count.toLocaleString("en-US")} ${count === 1 ? "value" : "values"}`));
-  const head = el("tr");
-  for (const title of ["Value", "Series"]) {
-    const th = el("th", "", title);
-    th.scope = "col";
-    head.append(th);
-  }
-  const table = el("table", "tag-values");
-  const thead = el("thead");
-  const tbody = el("tbody");
-  thead.append(head);
-  for (const { value, series } of tag.values) {
-    const row = el("tr");
-    const text = typeof value === "string" ? value : JSON.stringify(value);
-    const cell = el("td", "", text);
-    const line = `${tag.key}=${typeof value === "string" ? `"${value}"` : text}`;
-    const parsed = parseAttrs(line).attrs;
-    const safe = typeof value !== "number" || !Number.isInteger(value) || Number.isSafeInteger(value);
-    const keys = parsed && Object.keys(parsed);
-    if (value === "") cell.replaceChildren(el("span", "hint", "(empty)"));
-    if (safe && keys?.length === 1 && keys[0] === tag.key && parsed[tag.key] === value) {
-      const button = el("button", "tag-value");
-      button.type = "button";
-      button.setAttribute("aria-pressed", "false");
-      button.setAttribute("aria-label", `Show only ${tag.key}=${text}`);
-      button.dataset.key = tag.key;
-      button.dataset.line = line;
-      button.append(...cell.childNodes);
-      cell.append(button);
-      cell.className = "has-button";
-    }
-    row.append(cell, el("td", "", series.toLocaleString("en-US")));
-    tbody.append(row);
-  }
-  table.append(el("caption", "visually-hidden", `Values of ${tag.key}`), thead, tbody);
-  const details = el("details", "more-filters");
-  details.append(summary, table);
-  if (count > tag.values.length) details.append(el("p", "hint", `and ${count - tag.values.length} more`));
-  const item = el("li");
-  item.append(details);
-  return item;
-}
-
-function syncPressed() {
-  const attrs = parseAttrs($("attributes").value).attrs;
-  for (const button of $("tags-list").querySelectorAll(".tag-value")) {
-    const { key, line } = button.dataset;
-    button.setAttribute("aria-pressed", String(!!attrs && attrs[key] === parseAttrs(line).attrs[key]));
-  }
-}
-
-function renderTags(data, name) {
-  const items = data.tags.map(tagItem);
-  $("tags-list").replaceChildren(...items);
-  const total = data.series.toLocaleString("en-US");
-  const where = `of ${name} in this time range`;
-  $("tags-summary").textContent = !data.series
-    ? `No Series ${where}.`
-    : items.length
-      ? `${total} Series ${where}, ${items.length} ${items.length === 1 ? "tag" : "tags"}.`
-      : `${total} Series ${where}. This metric has no tags.`;
-  syncPressed();
-}
-
-async function runTags(query) {
-  state.tags?.abort();
-  const controller = new AbortController();
-  state.tags = controller;
-  const { name, start_unix_nano, end_unix_nano } = query.body;
-  $("tags").hidden = false;
-  $("tags").setAttribute("aria-busy", "true");
-  $("tags-error").hidden = true;
-  $("tags-summary").textContent = "Loading tags…";
-  $("tags-retry").onclick = () => runTags(query);
-  const fail = (sentence) => {
-    if (controller.signal.aborted) return;
-    $("tags-list").replaceChildren();
-    $("tags-summary").textContent = "";
-    $("tags-error-text").textContent = sentence;
-    $("tags-error").hidden = false;
-  };
-  try {
-    const response = await post("/api/metrics/tags", { name, start_unix_nano, end_unix_nano }, controller.signal);
-    if (controller.signal.aborted) return;
-    if (response.status === 401) {
-      showSignin(flag() ? SESSION_ENDED : "");
-      return;
-    }
-    if (response.status === 400 && (await errorMessage(response.clone())).includes("too many series")) {
-      return fail("This metric has too many Series or tag values to list over this range. Pick a shorter range.");
-    }
-    if (!response.ok) return fail(await failure(response, "query"));
-    const data = await response.json();
-    if (!controller.signal.aborted) renderTags(data, name);
-  } catch (err) {
-    if (!controller.signal.aborted) fail(NETWORK_ERROR);
-  } finally {
-    if (state.tags === controller) $("tags").setAttribute("aria-busy", "false");
-  }
-}
-
-async function runQuery(tags = true) {
-  const query = readQuery();
-  if (!query) return;
-  state.controller?.abort();
-  const controller = new AbortController();
-  state.controller = controller;
-  state.ran = true;
-  showNotice("");
-  $("metrics-error").hidden = true;
-  $("chart-region").setAttribute("aria-busy", "true");
-  setStatus("Loading chart…");
-  if (tags) runTags(query);
-  try {
-    const response = await post("/api/metrics/query", query.body, controller.signal);
-    if (response.status === 401) {
-      showSignin(flag() ? SESSION_ENDED : "");
-      return;
-    }
-    if (!response.ok) return await queryFailure(response);
-    const data = await response.json();
-    if (data.groups.length) await Promise.all([load("/uplot.js", LIB_ERROR), load("/charts.js", LIB_ERROR)]);
-    if (controller.signal.aborted) return;
-    history.replaceState(null, "", "?" + query.url);
-    updateNav();
-    showResult(data, query);
-  } catch (err) {
-    if (!controller.signal.aborted) showPanel(typeof err === "string" ? err : NETWORK_ERROR);
-  } finally {
-    if (state.controller === controller) $("chart-region").setAttribute("aria-busy", "false");
-  }
-}
-
-async function startMetrics() {
-  if (await loadNames()) {
-    if ($("name").value.trim()) runQuery();
-  }
-}
-
-function readMetricsUrl() {
-  const params = new URLSearchParams(location.search);
-  $("name").value = (params.get("name") || "").trim();
-  $("by").value = params.get("by") || "";
-  $("step").value = params.get("step");
-  if ($("step").value !== params.get("step")) $("step").value = "0";
-  syncAgg(params.get("agg") || undefined);
 }
 
 function moveFields() {
@@ -1003,28 +644,9 @@ $("search-form").addEventListener("submit", (event) => {
   search();
 });
 $("range").addEventListener("change", syncRange);
-for (const id of ["range", "from", "to"]) $(id).addEventListener("change", onRange);
+for (const id of ["range", "from", "to"]) $(id).addEventListener("change", updateNav);
 $("attributes").addEventListener("input", updateSummary);
 $("retry-button").addEventListener("click", () => search());
-$("metrics-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  runQuery();
-});
-$("metrics-retry").addEventListener("click", () => runQuery());
-$("tags-list").addEventListener("click", (event) => {
-  const button = event.target.closest(".tag-value");
-  if (!button) return;
-  const { key, line } = button.dataset;
-  const keep = $("attributes").value.split("\n").filter((row) => row.trim() && (!row.includes("=") || row.slice(0, row.indexOf("=")).trim() !== key));
-  if (parseAttrs($("attributes").value).attrs?.[key] !== parseAttrs(line).attrs[key]) keep.push(line);
-  $("attributes").value = keep.join("\n");
-  $("more-filters").open = true;
-  updateSummary();
-  syncPressed();
-  runQuery(false);
-});
-$("name").addEventListener("input", () => syncAgg());
-$("agg").addEventListener("change", () => syncAgg());
 $("load-button").addEventListener("click", () => search(true));
 $("more-retry-button").addEventListener("click", () => search(true));
 if (PAGE === "logs") {
@@ -1047,10 +669,8 @@ if (PAGE === "logs") {
 } else {
   moveFields();
   readUrl();
-  readMetricsUrl();
   syncRange();
   updateSummary();
   updateNav();
-  updateAuto();
   startMetrics();
 }
