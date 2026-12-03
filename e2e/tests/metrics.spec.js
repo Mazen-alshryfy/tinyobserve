@@ -12,6 +12,29 @@ test("show a metric's tags", async ({ page }) => {
   await expect(tags).toContainText("http.route");
 });
 
+test("filter the chart by a tag value", async ({ page }) => {
+  await signIn(page, "/metrics");
+  await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
+  await page.getByLabel("Group by").fill("http.route");
+  await page.getByRole("button", { name: "Show chart" }).click();
+  const tags = page.getByRole("region", { name: "Tags" });
+  await expect(tags).toContainText("2 Series of checkout.latency");
+  await expect(page.getByRole("status").first()).toContainText("2 lines,");
+
+  await tags.getByText("http.route", { exact: true }).click();
+  const pay = tags.getByRole("button", { name: "Show only http.route=/pay" });
+  await pay.click();
+  await expect(page.getByLabel("Attributes")).toHaveValue('http.route="/pay"');
+  await expect(page.getByRole("status").first()).toContainText("1 line,");
+  await expect(pay).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => new URL(page.url()).searchParams.getAll("attr")).toEqual(['http.route="/pay"']);
+
+  await pay.click();
+  await expect(page.getByLabel("Attributes")).toHaveValue("");
+  await expect(page.getByRole("status").first()).toContainText("2 lines,");
+  await expect.poll(() => new URL(page.url()).searchParams.getAll("attr")).toEqual([]);
+});
+
 test("restore the URL and cap the lines", async ({ page }) => {
   await signIn(page, "/metrics");
   await page.goto("/metrics?range=1h&name=queue.depth&agg=max&by=queue");
