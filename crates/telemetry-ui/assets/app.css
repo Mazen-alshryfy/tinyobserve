@@ -841,3 +841,24 @@ h2 {
     margin-left: auto;
   }
 }
+
+.tag-values td.has-button {
+  padding: 0;
+}
+
+.tag-value {
+  font: inherit;
+  color: var(--color-accent);
+  text-decoration: underline;
+  background: none;
+  border: 0;
+  padding: var(--space-1) var(--space-3);
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tag-value[aria-pressed="true"] {
+  font-weight: var(--weight-bold);
+  text-decoration: none;
+}

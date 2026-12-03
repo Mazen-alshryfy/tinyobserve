@@ -1332,6 +1332,13 @@ fn tool_text(response: &Response) -> (bool, String) {
     (result["isError"].as_bool().unwrap(), text)
 }
 
+impl Server {
+    fn mcp_call(&self, name: &str, arguments: &Value) -> (bool, String) {
+        let params = json!({"name": name, "arguments": arguments});
+        tool_text(&self.mcp_with(&[READER_AUTH], &rpc(1, "tools/call", &params)))
+    }
+}
+
 fn error_code(response: &Response) -> i64 {
     serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"]
         .as_i64()
@@ -1376,7 +1383,6 @@ fn mcp_search_logs_returns_the_search_api_lines() {
 
     let listed = rpc_result(&server.mcp_with(&[READER_AUTH], &rpc(3, "tools/list", &json!({}))));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "search_logs");
     assert_eq!(
         tools[0]["inputSchema"]["required"],
@@ -1532,4 +1538,153 @@ fn mcp_search_logs_stays_under_twice_the_cap() {
     let page: Value = serde_json::from_str(&text).unwrap();
     assert!(page["logs"].as_array().unwrap().len() < 10);
     assert!(!page["next_cursor"].is_null());
+}
+
+#[test]
+fn mcp_trace_tools_return_the_trace_api_bodies() {
+    let server = Server::start("mcp_traces");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    server.ingest_traces(
+        "checkout",
+        vec![
+            trace_span(1, 1, 0, "GET /cart", at(10), at(13)),
+            trace_span(1, 2, 1, "SELECT", at(11), at(12)),
+            trace_span(3, 1, 0, "GET /cart", at(20), at(23)),
+        ],
+    );
+    server.ingest_traces(
+        "other",
+        vec![trace_span(2, 1, 0, "GET /cart", at(30), at(40))],
+    );
+
+    let listed = rpc_result(&server.mcp_with(&[READER_AUTH], &rpc(1, "tools/list", &json!({}))));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["search_logs", "search_traces", "get_trace"]);
+    let required = |name: &str| {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        tool["inputSchema"]["required"].clone()
+    };
+    assert_eq!(
+        required("search_traces"),
+        json!(["start_unix_nano", "end_unix_nano"])
+    );
+    assert_eq!(required("get_trace"), json!(["trace_id"]));
+
+    let range = json!({
+        "start_unix_nano": base.to_string(),
+        "end_unix_nano": (base + DAY).to_string(),
+    });
+    let filtered = json!({
+        "start_unix_nano": base.to_string(),
+        "end_unix_nano": (base + DAY).to_string(),
+        "service": "checkout",
+        "operation": "GET /cart",
+        "min_duration_nanos": (2 * SEC).to_string(),
+    });
+    let (is_error, text) = server.mcp_call("search_traces", &filtered);
+    assert!(!is_error);
+    let rest = server.api_post("/api/traces/search", &[READER_AUTH], &filtered);
+    assert_eq!(text.as_bytes(), rest.body);
+    let found: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(found["traces"].as_array().unwrap().len(), 2);
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut arguments = range.clone();
+        arguments["limit"] = json!(1);
+        if let Some(cursor) = &cursor {
+            arguments["cursor"] = json!(cursor);
+        }
+        let (is_error, text) = server.mcp_call("search_traces", &arguments);
+        assert!(!is_error);
+        let rest = server.api_post("/api/traces/search", &[READER_AUTH], &arguments);
+        assert_eq!(text.as_bytes(), rest.body);
+        let page: Value = serde_json::from_str(&text).unwrap();
+        seen.extend(
+            trace_ids(page["traces"].as_array().unwrap())
+                .into_iter()
+                .map(str::to_owned),
+        );
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 3);
+
+    let known = json!({"trace_id": trace_hex(1)});
+    let (is_error, text) = server.mcp_call("get_trace", &known);
+    assert!(!is_error);
+    let rest = server.api_post("/api/traces/get", &[READER_AUTH], &known);
+    assert_eq!(text.as_bytes(), rest.body);
+    let trace: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(trace["spans"].as_array().unwrap().len(), 2);
+
+    let refused = [
+        (
+            "get_trace",
+            "/api/traces/get",
+            json!({"trace_id": trace_hex(9)}),
+        ),
+        ("get_trace", "/api/traces/get", json!({"trace_id": "abc"})),
+        (
+            "search_traces",
+            "/api/traces/search",
+            json!({"start_unix_nano": base.to_string()}),
+        ),
+        (
+            "search_traces",
+            "/api/traces/search",
+            json!({
+                "start_unix_nano": base.to_string(),
+                "end_unix_nano": (base + DAY).to_string(),
+                "nope": 1,
+            }),
+        ),
+    ];
+    for (tool, path, arguments) in refused {
+        let (is_error, text) = server.mcp_call(tool, &arguments);
+        let rest = server.api_post(path, &[READER_AUTH], &arguments);
+        assert_ne!(rest.status, 200, "{arguments}");
+        assert!(is_error, "{arguments}");
+        assert_eq!(text.as_bytes(), rest.body, "{arguments}");
+    }
+
+    let params = json!({"name": "get_traces", "arguments": {}});
+    let response = server.mcp_with(&[READER_AUTH], &rpc(2, "tools/call", &params));
+    assert_eq!(error_code(&response), -32602);
+}
+
+#[test]
+fn mcp_get_trace_stays_under_twice_the_cap() {
+    let server = Server::start("mcp_trace_cap");
+    let base = yesterday();
+    let big = "\u{1}".repeat(300_000);
+    let spans = (1..=6u8)
+        .map(|id| {
+            let start = base + u64::from(id) * SEC;
+            trace_span(1, id, u8::from(id > 1), &big, start, start + 1)
+        })
+        .collect();
+    server.ingest_traces("svc", spans);
+
+    let arguments = json!({"trace_id": trace_hex(1)});
+    let rest = server.trace_get(&trace_hex(1));
+    assert!(rest.body.len() <= tinyobserve_telemetry_api::MAX_RESPONSE_BYTES);
+    let params = json!({"name": "get_trace", "arguments": arguments});
+    let response = server.mcp_with(&[READER_AUTH], &rpc(1, "tools/call", &params));
+    assert!(
+        response.body.len() <= 2 * tinyobserve_telemetry_api::MAX_RESPONSE_BYTES + 1024,
+        "{}",
+        response.body.len()
+    );
+    let (is_error, text) = tool_text(&response);
+    assert!(!is_error);
+    assert_eq!(text.as_bytes(), rest.body);
 }
