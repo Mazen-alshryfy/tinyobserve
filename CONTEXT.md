@@ -53,7 +53,7 @@ A named, titled, ordered list of Panels with a default time range, defined in th
 _Avoid_: board, screen, view
 
 **Panel**:
-One Query shown with one visualization, set by its `kind`: `timeseries`, `value` or `logs`. `timeseries` and `value` are built. A `value` Panel shows one number per Group for the whole time range. A Panel never sends Notifications. Its Query has no Step: the Step follows the time range.
+One Query shown with one visualization, set by its `kind`: `timeseries`, `value` or `logs`. `timeseries`, `value` and `logs` are built. A `value` Panel shows one number per Group for the whole time range. A Panel never sends Notifications. Its Query has no Step: the Step follows the time range.
 _Avoid_: widget, tile, chart
 
 **Variable**:

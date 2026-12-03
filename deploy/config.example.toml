@@ -78,3 +78,11 @@ disk_cap_percent = 80
 #warn = 0.5
 #critical = 1
 ##worse = "lower"
+#
+#[[dashboards.panels]]
+#kind = "logs"
+#title = "timonier errors"
+#
+#[dashboards.panels.query]
+#service = "timonier"
+#min_severity = "error"

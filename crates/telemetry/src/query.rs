@@ -22,7 +22,7 @@ pub struct Query {
 }
 
 /// Named severity level of a log record, as accepted in search filters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     /// OTLP severity numbers 1 to 4.
