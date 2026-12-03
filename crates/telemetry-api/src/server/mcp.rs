@@ -3,14 +3,21 @@ use hyper::header::{AUTHORIZATION, HeaderValue, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tinyobserve_telemetry::{LogStore, TraceStore};
+use tinyobserve_telemetry::{LogStore, MetricStore, TraceStore};
 
 use super::{
-    Reply, State, error, get_trace, json, read_request, search_logs, search_traces, unauthorized,
+    Reply, State, error, get_metric_tags, get_trace, json, list_alerts, list_dashboards,
+    list_metric_names, query_metrics, read_request, search_logs, search_traces, unauthorized,
 };
+use crate::Alerts;
 
 const VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 const TOOL: &str = "search_logs";
+const LIST_MONITORS: &str = "list_monitors";
+const LIST_DASHBOARDS: &str = "list_dashboards";
+const METRIC_NAMES: &str = "list_metric_names";
+const METRIC_TAGS: &str = "get_metric_tags";
+const METRIC_QUERY: &str = "query_metrics";
 const MAX_ID_BYTES: usize = 256;
 
 const PARSE_ERROR: i32 = -32700;
@@ -53,8 +60,9 @@ struct Text<'a> {
     text: &'a str,
 }
 
-pub(super) async fn handle<S: LogStore + TraceStore>(
+pub(super) async fn handle<S: LogStore + MetricStore + TraceStore, L: Alerts>(
     state: &State<S>,
+    alerts: &L,
     request: Request<Incoming>,
 ) -> Reply {
     if request.method() != Method::POST {
@@ -97,7 +105,9 @@ pub(super) async fn handle<S: LogStore + TraceStore>(
             *reply.status_mut() = StatusCode::ACCEPTED;
             reply
         }
-        Ok(Message::Request { id, method, params }) => dispatch(state, &id, &method, params).await,
+        Ok(Message::Request { id, method, params }) => {
+            dispatch(state, alerts, &id, &method, params).await
+        }
     }
 }
 
@@ -173,8 +183,9 @@ fn invalid_params(id: &Value, message: &str) -> Reply {
     failure(StatusCode::OK, id, INVALID_PARAMS, message)
 }
 
-async fn dispatch<S: LogStore + TraceStore>(
+async fn dispatch<S: LogStore + MetricStore + TraceStore, L: Alerts>(
     state: &State<S>,
+    alerts: &L,
     id: &Value,
     method: &str,
     mut params: Map<String, Value>,
@@ -192,44 +203,82 @@ async fn dispatch<S: LogStore + TraceStore>(
             None => invalid_params(id, "protocolVersion must be a string"),
         },
         "ping" => success(id, json!({})),
-        "tools/list" => success(id, json!({"tools": [tool(), traces_tool(), trace_tool()]})),
+        "tools/list" => success(
+            id,
+            json!({"tools": [tool(), traces_tool(), trace_tool(), metric_names_tool(), metric_tags_tool(), metric_query_tool(), list_monitors_tool(), list_dashboards_tool()]}),
+        ),
         "tools/call" => {
+            let name = params.remove("name");
             let arguments = match params.remove("arguments") {
                 None => Map::new(),
                 Some(Value::Object(arguments)) => arguments,
                 Some(_) => return invalid_params(id, "arguments must be an object"),
             };
             let encoded = serde_json::to_vec(&arguments).unwrap_or_default();
-            let reply = match params.get("name").and_then(Value::as_str) {
+            let reply = match name.as_ref().and_then(Value::as_str) {
                 Some(TOOL) => search_logs(state, &encoded).await,
                 Some("search_traces") => search_traces(state, &encoded).await,
                 Some("get_trace") => get_trace(state, &encoded).await,
+                Some(METRIC_NAMES) => list_metric_names(state, &encoded).await,
+                Some(METRIC_TAGS) => get_metric_tags(state, &encoded).await,
+                Some(METRIC_QUERY) => query_metrics(state, &encoded).await,
+                Some(LIST_MONITORS) if arguments.is_empty() => list_alerts(state, alerts).await,
+                Some(LIST_DASHBOARDS) if arguments.is_empty() => list_dashboards(state),
+                Some(LIST_MONITORS | LIST_DASHBOARDS) => {
+                    return invalid_params(id, "this tool takes no arguments");
+                }
                 _ => return invalid_params(id, "unknown tool"),
             };
-            let is_error = reply.status() != StatusCode::OK;
-            let Ok(collected) = reply.into_body().collect().await;
-            let body = collected.to_bytes();
-            let text = String::from_utf8_lossy(&body);
-            success(
-                id,
-                ToolResult {
-                    content: [Text {
-                        r#type: "text",
-                        text: &text,
-                    }],
-                    is_error,
-                },
-            )
+            tool_result(id, reply).await
         }
         _ => failure(StatusCode::OK, id, METHOD_NOT_FOUND, "method not found"),
     }
 }
 
-fn tool() -> Value {
-    let nanos = json!({"oneOf": [
+async fn tool_result(id: &Value, reply: Reply) -> Reply {
+    let is_error = reply.status() != StatusCode::OK;
+    let Ok(collected) = reply.into_body().collect().await;
+    let body = collected.to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    success(
+        id,
+        ToolResult {
+            content: [Text {
+                r#type: "text",
+                text: &text,
+            }],
+            is_error,
+        },
+    )
+}
+
+fn list_monitors_tool() -> Value {
+    json!({
+        "name": LIST_MONITORS,
+        "description": "List the Monitors with the current state of each Alert (ok, firing or no_data). Returns the same data as the alerts page and the same response as POST /api/alerts.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
+    })
+}
+
+fn list_dashboards_tool() -> Value {
+    json!({
+        "name": LIST_DASHBOARDS,
+        "description": "List every Dashboard with its Panels and each Panel's query. Returns the same response as POST /api/dashboards, read live so it follows config reloads.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
+    })
+}
+
+fn nanos_schema() -> Value {
+    json!({"oneOf": [
         {"type": "integer", "minimum": 0},
         {"type": "string", "pattern": "^[0-9]+$"},
-    ]});
+    ]})
+}
+
+fn tool() -> Value {
+    let nanos = nanos_schema();
     json!({
         "name": TOOL,
         "description": "Search logs, newest first. Takes the same fields and returns the same response as POST /api/logs/search. Times are nanoseconds since the Unix epoch, as integers or decimal strings. Pass next_cursor back as cursor to read the next page. Models do not know the current time, so compute it.",
@@ -256,10 +305,7 @@ fn tool() -> Value {
 }
 
 fn traces_tool() -> Value {
-    let nanos = json!({"oneOf": [
-        {"type": "integer", "minimum": 0},
-        {"type": "string", "pattern": "^[0-9]+$"},
-    ]});
+    let nanos = nanos_schema();
     let optional_nanos = json!({"oneOf": [
         {"type": "integer", "minimum": 0},
         {"type": "string", "pattern": "^[0-9]+$"},
@@ -302,6 +348,66 @@ fn trace_tool() -> Value {
             "required": ["trace_id"],
             "properties": {
                 "trace_id": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"},
+            },
+        },
+    })
+}
+
+fn metric_names_tool() -> Value {
+    let nanos = nanos_schema();
+    json!({
+        "name": METRIC_NAMES,
+        "description": "List the metric names seen in a time range. Takes the same fields and returns the same response as POST /api/metrics/names. Times are nanoseconds since the Unix epoch, as integers or decimal strings. Models do not know the current time, so compute it.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["start_unix_nano", "end_unix_nano"],
+            "properties": {"start_unix_nano": nanos, "end_unix_nano": nanos},
+        },
+    })
+}
+
+fn metric_tags_tool() -> Value {
+    let nanos = nanos_schema();
+    json!({
+        "name": METRIC_TAGS,
+        "description": "List the tags of one metric in a time range. Takes the same fields and returns the same response as POST /api/metrics/tags. Times are nanoseconds since the Unix epoch, as integers or decimal strings. Models do not know the current time, so compute it.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "start_unix_nano", "end_unix_nano"],
+            "properties": {
+                "name": {"type": "string"},
+                "start_unix_nano": nanos,
+                "end_unix_nano": nanos,
+            },
+        },
+    })
+}
+
+fn metric_query_tool() -> Value {
+    let nanos = nanos_schema();
+    json!({
+        "name": METRIC_QUERY,
+        "description": "Query one metric as a time series. Takes the same fields and returns the same response as POST /api/metrics/query. Times and step_nanos are nanoseconds, as integers or decimal strings. Models do not know the current time, so compute it.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "start_unix_nano", "end_unix_nano", "step_nanos", "aggregation"],
+            "properties": {
+                "name": {"type": "string"},
+                "start_unix_nano": nanos,
+                "end_unix_nano": nanos,
+                "step_nanos": nanos,
+                "aggregation": {"enum": ["sum", "avg", "min", "max", "last", "rate", "p50", "p95", "p99"]},
+                "attributes": {
+                    "type": "object",
+                    "additionalProperties": {"type": ["string", "number", "boolean"]},
+                },
+                "by": {"type": "array", "items": {"type": "string"}},
             },
         },
     })
