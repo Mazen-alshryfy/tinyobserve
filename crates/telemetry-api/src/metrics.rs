@@ -348,6 +348,7 @@ mod tests {
                 name: "a".into(),
                 kind: MetricNameKind::UpDownCounter,
                 unit: "By".into(),
+                series: 4,
             }],
             truncated: true,
         }))

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -303,7 +303,8 @@ impl SqliteStore {
         Ok(aggregator.finish())
     }
 
-    /// Distinct (name, kind, unit) entries with a series in `range`, ascending, at most `limit`.
+    /// Distinct (name, kind, unit) entries with a series in `range`, ascending, at most `limit`,
+    /// each with its number of distinct series.
     pub fn metric_names(
         &self,
         range: Range<u64>,
@@ -313,41 +314,78 @@ impl SqliteStore {
         if range.start >= range.end || limit == 0 {
             return Ok(Vec::new());
         }
-        let limit_sql = i64::try_from(limit).unwrap_or(i64::MAX);
         let deadline = Deadline::new(self.statement_deadline);
-        let mut names = BTreeSet::new();
+        // Held for the whole merge so a day file cannot be dropped under the open statements.
+        let _guard = lock(&self.files);
+        let mut conns = Vec::new();
         for day_index in range.start / NANOS_PER_DAY..=(range.end - 1) / NANOS_PER_DAY {
+            if let Some(conn) = self.open_metrics_day(day_index, &deadline)? {
+                conn.pragma_update(None, "cache_size", -256)?;
+                conns.push(conn);
+            }
+        }
+        let mut selects = conns
+            .iter()
+            .map(|conn| {
+                conn.prepare(
+                    "SELECT name, kind, monotonic, unit, id FROM series
+                     ORDER BY name, kind, monotonic, unit, id",
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut streams = selects
+            .iter_mut()
+            .map(|select| select.query([]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut heads = Vec::with_capacity(streams.len());
+        for stream in &mut streams {
+            heads.push(next_series(stream)?);
+        }
+
+        let mut out = Vec::new();
+        // Current entry: its key, series count and last id counted.
+        let mut current: Option<(SeriesKey, u64, i64)> = None;
+        loop {
             if cancelled() {
                 return Ok(Vec::new());
             }
-            let _guard = lock(&self.files);
-            let Some(conn) = self.open_metrics_day(day_index, &deadline)? else {
-                continue;
+            // ponytail: linear scan, at most 32 files; use a BinaryHeap if that grows
+            let Some((_, next)) = heads
+                .iter()
+                .enumerate()
+                .filter_map(|(i, head)| head.as_ref().map(|head| (head, i)))
+                .min()
+            else {
+                break;
             };
-            let mut select = conn.prepare(
-                "SELECT DISTINCT name, kind, monotonic, unit FROM series
-                 ORDER BY name, kind, monotonic, unit LIMIT ?1",
-            )?;
-            let mut rows = select.query(params![limit_sql])?;
-            while let Some(row) = rows.next()? {
-                let kind = match (row.get::<_, i64>(1)?, row.get::<_, bool>(2)?) {
-                    (KIND_GAUGE, _) => telemetry::MetricNameKind::Gauge,
-                    (KIND_SUM, true) => telemetry::MetricNameKind::Counter,
-                    (KIND_SUM, false) => telemetry::MetricNameKind::UpDownCounter,
-                    (KIND_HISTOGRAM, _) => telemetry::MetricNameKind::Histogram,
-                    _ => return Err(corrupt("kind")),
-                };
-                names.insert(telemetry::MetricName {
-                    name: row.get(0)?,
-                    kind,
-                    unit: row.get(3)?,
-                });
-                if names.len() > limit {
-                    names.pop_last();
+            let refill = next_series(&mut streams[next])?;
+            let Some((name, kind, monotonic, unit, id)) =
+                std::mem::replace(&mut heads[next], refill)
+            else {
+                break;
+            };
+            let key = (name, kind, monotonic, unit);
+            match &mut current {
+                Some((open, count, last)) if *open == key => {
+                    if *last != id {
+                        *count += 1;
+                        *last = id;
+                    }
+                }
+                _ => {
+                    if let Some(done) = current.replace((key, 1, id)) {
+                        out.push(metric_name(done)?);
+                        if out.len() == limit {
+                            return Ok(out);
+                        }
+                    }
                 }
             }
         }
-        Ok(names.into_iter().collect())
+        if let Some(done) = current {
+            out.push(metric_name(done)?);
+        }
+        Ok(out)
     }
 
     /// Tags of the metric `name` over `range`, at most `values` values per tag.
@@ -839,6 +877,41 @@ fn span_attributes(
     let blob = row.get::<_, Vec<u8>>(index)?;
     work.bytes += blob.len();
     decode_attributes(&blob)
+}
+
+type SeriesKey = (String, i64, bool, String);
+type SeriesRow = (String, i64, bool, String, i64);
+
+fn next_series(rows: &mut rusqlite::Rows<'_>) -> Result<Option<SeriesRow>, Error> {
+    rows.next()?
+        .map(|row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .transpose()
+}
+
+fn metric_name(
+    ((name, kind, monotonic, unit), series, _): (SeriesKey, u64, i64),
+) -> Result<telemetry::MetricName, Error> {
+    let kind = match (kind, monotonic) {
+        (KIND_GAUGE, _) => telemetry::MetricNameKind::Gauge,
+        (KIND_SUM, true) => telemetry::MetricNameKind::Counter,
+        (KIND_SUM, false) => telemetry::MetricNameKind::UpDownCounter,
+        (KIND_HISTOGRAM, _) => telemetry::MetricNameKind::Histogram,
+        _ => return Err(corrupt("kind")),
+    };
+    Ok(telemetry::MetricName {
+        name,
+        kind,
+        unit,
+        series,
+    })
 }
 
 fn count_row(rows_read: &mut usize, max_rows: usize) -> Result<(), Error> {

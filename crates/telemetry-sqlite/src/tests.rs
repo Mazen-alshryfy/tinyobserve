@@ -3234,6 +3234,38 @@ fn metric_names_carry_kind_and_unit() {
 }
 
 #[test]
+fn metric_names_count_distinct_series_across_days() {
+    let dir = stored(
+        "agg_names_series",
+        vec![
+            gauge("a", 10, &attrs("s1")),
+            gauge("a", 11, &attrs("s1")),
+            gauge("a", 12, &attrs("s2")),
+            gauge("b", 13, &attrs("s1")),
+            gauge("a", DAY + 10, &attrs("s1")),
+            gauge("a", DAY + 11, &attrs("s3")),
+            gauge("c", DAY + 12, &attrs("s1")),
+        ],
+    );
+    let reader = SqliteStore::open(&dir).unwrap();
+    let counts = |range, limit| {
+        let found = reader.metric_names(range, limit, || false).unwrap();
+        found
+            .into_iter()
+            .map(|m| (m.name, m.series))
+            .collect::<Vec<_>>()
+    };
+    let pair = |name: &str, series| (name.to_string(), series);
+    assert_eq!(counts(0..DAY, 10), [pair("a", 2), pair("b", 1)]);
+    assert_eq!(
+        counts(0..2 * DAY, 10),
+        [pair("a", 3), pair("b", 1), pair("c", 1)]
+    );
+    assert_eq!(counts(DAY..2 * DAY, 10), [pair("a", 2), pair("c", 1)]);
+    assert_eq!(counts(0..2 * DAY, 2), [pair("a", 3), pair("b", 1)]);
+}
+
+#[test]
 fn p95_over_a_stored_cumulative_histogram() {
     let histogram = |time, counts: Vec<u64>| Point {
         start_time_unix_nano: 1,

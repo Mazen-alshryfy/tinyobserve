@@ -142,6 +142,8 @@ pub struct MetricName {
     pub kind: MetricNameKind,
     /// Unit of the values.
     pub unit: String,
+    /// Distinct Series of this entry over the range.
+    pub series: u64,
 }
 
 /// Result of listing metric names.
