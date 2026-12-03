@@ -18,7 +18,7 @@ It is made for a small machine: a 1 GB VM or a Raspberry Pi. In the one-hour tes
 You need Docker with Compose v2 and `openssl`. Pick a release, then download the Compose file and the container config, and replace the placeholder tokens:
 
 ```sh
-VERSION=v0.5.0
+VERSION=v0.6.0
 RAW="https://raw.githubusercontent.com/jdrouet/tinyobserve/$VERSION"
 mkdir -m0700 tinyobserve && cd tinyobserve
 curl -fsSL "$RAW/deploy/compose.example.yaml" -o compose.yaml
