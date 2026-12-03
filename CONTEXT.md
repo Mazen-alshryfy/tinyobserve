@@ -1,6 +1,6 @@
 # tinyobserve
 
-A low-footprint observability backend that receives logs, metrics and traces from an OpenTelemetry Collector, stores them, and lets people query them. Monitors and alerts exist. Dashboards are defined in the config file and shown on a web page.
+A low-footprint observability backend that receives logs, metrics and traces from an OpenTelemetry Collector, stores them, and lets people query them. Monitors and alerts exist. Dashboards are defined in the config file or in their own files, and shown on a web page.
 
 ## Language
 
@@ -49,7 +49,7 @@ _Avoid_: channel, integration, notifier, sink
 ### Dashboards
 
 **Dashboard**:
-A named, titled, ordered list of Panels with a default time range, defined in the config file and reloaded on SIGHUP. It has at most one Variable.
+A named, titled, ordered list of Panels with a default time range, defined in the config file or in its own file in the `dashboards` directory, which names it, and reloaded on SIGHUP. It has at most one Variable.
 _Avoid_: board, screen, view
 
 **Panel**:
