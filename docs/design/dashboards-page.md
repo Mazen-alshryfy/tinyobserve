@@ -518,7 +518,7 @@ Hints for the architect to verify:
 
 ## Out of scope
 
-Thresholds on `timeseries` Panels, the Variable, auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels and a Variable control in the range row. The `logs` Panel is specified below (story #184).
+Thresholds on `timeseries` Panels, the Variable (#186, see "Variable" below), auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels and a Variable control in the range row. The `logs` Panel is specified below (story #184).
 
 ## Logs Panel
 
@@ -698,3 +698,123 @@ Existing: `row()`, `between()`, `failure()`, `errorMessage()`, `rangeParams()`, 
 
 1. Not blocking. The limit of 20 is a design default: 20 rows of 44 px fill about one laptop screen. Change it if the operator wants more.
 2. Not blocking. An attribute key that contains `=`, or a string value with leading or trailing spaces, cannot round-trip through the logs page `attr` format. The Panel itself still filters on it; only its link loses that filter. Fix it in `readUrl()` if it ever matters.
+
+## Variable
+
+Design for story #186, "Filter every Panel of a Dashboard with a Variable". A Dashboard has at most one Variable: one attribute and a fixed list of values. The page shows it as a native `<select>` in the range row. The chosen value filters every Panel's Query, and the URL keeps it. Anything not said here works as for the range field.
+
+Job: when I check a service on its Dashboard, I want to switch every Panel to one environment at once, so I compare production and staging without keeping two Dashboards.
+
+### Config and API shape
+
+Proposed, for the architect to confirm:
+
+```json
+{"name": "timonier", "title": "timonier overview", "range": "6h",
+ "variable": {"attribute": "deployment.environment", "values": ["production", "staging"]},
+ "panels": []}
+```
+
+- `variable` is optional. Without it the page shows no Variable field and nothing below applies.
+- `values` has at least one item. Items are scalars, like Panel `attributes`, so a number stays a number in the Query. The first item is the default. No value discovery: the list is exactly what the config says.
+- Filtering: before a Panel runs, its Query gets `attributes[attribute] = value`. All three kinds (`timeseries`, `value`, `logs`) take it the same way. Recommended: the config check rejects a Panel that already sets the Variable's attribute (see Open questions).
+
+### Flow
+
+1. The operator opens a Dashboard that has a Variable. The page reads `var` from the URL. If it is missing or not equal to the text of one of the values, the page uses the first value. There is no error for an unknown value.
+2. The page writes `var` to the URL with the same `history.replaceState` call that writes `range`, so `/dashboards?name=timonier&range=6h&var=production`. The URL always carries `var`, even for the default, like `range`.
+3. Every Panel runs with the value, as in step 4 of the main flow.
+4. The operator picks another value. On `change`, every Panel reloads at once (the same `reload()` as a preset range change: abort, `aria-busy`, status line, queue). No button press is needed.
+5. Exits: as in the main flow. Reload, Back after a reload, and a shared link all show the same value.
+
+### Layout
+
+The field goes in the `.filters` row, first, before Time range.
+
+```
+wide (48rem and up):
+| deployment.environment   Time range                                 |
+| [production        v]    [Last 6 hours v]  [Update charts]          |
+
+narrow (below 48rem), 320 px:
+| deployment.environment       |
+| [production              v]  |
+| Time range                   |
+| [Last 6 hours            v]  |
+| [      Update charts       ] |
+```
+
+- Markup: `<div class="field field-range">` holding `<label for="dashboard-var">` and `<select id="dashboard-var">`, inserted before `range-field` in the form. Reusing `field-range` gives `order: 1` in both layouts and the 12rem width in the wide one, with no new layout CSS. Nothing in the JS selects by the `field-range` class (only by the `range-field` ID), so sharing it is safe.
+- One `<option>` per value, in config order. The option text and the URL value are the value as text (`String(value)`). The option value can be its index, so the typed value is read back from the config.
+- The field is built on `open()` and removed on `render()`, so a Dashboard without a Variable, the list view and "Dashboard not found" never show a stale field.
+- 320 px: `.field select` is already `width: 100%`. A long attribute name in the label must wrap instead of overflowing: one rule, `.field-range label { overflow-wrap: anywhere; }`. Long values are cut by the native select, which is fine. No horizontal scroll at 320 px or 200% zoom.
+
+### States
+
+| State | What the operator sees |
+|---|---|
+| Several values | The select with the URL value or the first value selected. |
+| One value | The same select with one option, enabled. It still names the filter that applies to every Panel. |
+| `var` in the URL not in the list | The first value is selected and the URL is rewritten to it. No notice. |
+| Loading (after open or a change) | The select stays enabled. Panels show their loading state and the status line says "Loading N panels…". A second change aborts the first load, as the range does. |
+| Panels empty or failed | Per Panel, as today. The empty sentence does not name the Variable; the select above shows it. |
+| No Variable in the config | No field. The range row looks as it does today. |
+| Focus | The README outline from `.field select`. |
+
+### Accessibility
+
+- Native `<select>` with a visible `<label for>` whose text is the attribute name, for example "deployment.environment". No placeholder, no extra ARIA.
+- Focus order: All dashboards, Variable, Time range, (From, To), Update charts, then the Panels.
+- Keyboard: the browser's own select keys. A change reloads like the range select does, and the status line announces "Loading N panels…" then the summary once.
+- Contrast: label `--color-text` on `--color-bg`, control as every `.field select`. No new colour pairing.
+
+### Tokens
+
+None new. The field uses the existing `.field` and `.field select` rules (`--space-1` gap, `--target` height, `--space-2` `--space-3` padding, `--color-border`, `--radius`, `--text-base`). The one new rule above uses no token.
+
+### Copy
+
+- Label: the attribute name from the config, as is.
+- Options: each value as text.
+- No new status, notice or error text.
+
+### "Open in Logs"
+
+The logs Panel link carries the Variable as one more `attr`, built from the same filtered Query, so `logsParams()` quotes it the same way: `/?range=6h&service=timonier&attr=deployment.environment=production`. `reload()` already rewrites the link hrefs, so a Variable change updates them. The header nav links (Logs, Metrics, Traces) carry the range only, as today.
+
+### Byte budget
+
+`dashboards.js` (17,229 B) plus `dashboards.css` (3,608 B) is 20,837 B today against the 24 KiB cap (24,576 B), so 3,739 B are left. The value Panel thresholds work in flight spends from the same headroom. This design should cost about 600 to 800 B of JS (build the field, read and write `var`, merge the attribute in one place shared by the three kinds) and under 50 B of CSS. Native `<select>` and existing classes keep it there. If the cap is still hit after thresholds land, raise it in the budget test and in `README.md` rather than cutting accessibility.
+
+### Affected surfaces
+
+Hints for the architect to verify:
+
+- `telemetry` Dashboard config: an optional `variable` with `attribute` and a non-empty `values` list; the definitions response carries it; `deploy/config.example.toml` shows one.
+- `dashboards.js`: `open()` builds the field and reads `var`; `render()` removes it; `reload()` writes `var` with the range; one helper adds the attribute to `p.panel.query` for `metricData()`, `logs()` and `logsParams()`.
+- `dashboards.css`: the label wrap rule.
+- `CONTEXT.md`: the Variable is built.
+
+### UI acceptance criteria
+
+1. A Dashboard with a Variable shows a select labelled with its attribute name, first in the range row, in both layouts.
+2. On open with no `var` in the URL, the first value is selected, the URL gets `var=<first value>`, and every Panel's request body has that attribute.
+3. Picking another value reloads every Panel at once, with the new attribute in each request, and updates `var` in the URL. Reload and a shared link keep it.
+4. A `var` that is not in the list selects the first value and the URL is rewritten to it, with no error.
+5. With one value, the select shows that one option and the filter applies.
+6. A Dashboard without a Variable shows no field; opening one after the other never leaves a stale field.
+7. "Open in Logs" carries `attr=<attribute>=<value>` and the logs page shows the same lines as the Panel.
+8. Keyboard alone reaches the select with a visible outline; a screen reader reads the attribute name as its label.
+9. No horizontal scroll at 320 px or 200% zoom, even with a 40 character attribute name.
+10. The asset tests pass: `dashboards.js` with `dashboards.css` under 24 KiB, no `innerHTML`, no inline style, no em dash, no external host.
+
+### Dependencies
+
+Existing: the `.filters` row, `.field`, `.field-range`, `reload()`, `logsParams()`, `rangeParams()`, the Panel queue and status line. Must land with this story: the `variable` config field and its place in the definitions response.
+
+### Open questions
+
+1. Not blocking. A Panel that sets the Variable's attribute itself conflicts with the Variable. Recommended: the config check rejects it at startup with a clear message. Fallback if the architect prefers: the Variable value wins.
+2. Not blocking. The URL key is `var`. With at most one Variable this is enough; a second Variable would need a key per attribute.
+
+Out of scope: more than one Variable, an "All" option, value discovery from stored data, and carrying the Variable in the header nav links.

@@ -231,3 +231,7 @@
     gap: var(--space-4);
   }
 }
+
+.field-range label {
+  overflow-wrap: anywhere;
+}

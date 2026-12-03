@@ -49,7 +49,7 @@ _Avoid_: channel, integration, notifier, sink
 ### Dashboards
 
 **Dashboard**:
-A named, titled, ordered list of Panels with a default time range, defined in the config file and reloaded on SIGHUP. It will get at most one Variable.
+A named, titled, ordered list of Panels with a default time range, defined in the config file and reloaded on SIGHUP. It has at most one Variable.
 _Avoid_: board, screen, view
 
 **Panel**:
@@ -57,7 +57,7 @@ One Query shown with one visualization, set by its `kind`: `timeseries`, `value`
 _Avoid_: widget, tile, chart
 
 **Variable**:
-A Dashboard-wide filter, chosen from a dropdown, that applies to every Panel's Query. Planned, not built yet.
+A Dashboard-wide filter on one attribute such as `deployment.environment`, with a fixed list of values from the config. The reader picks one from a dropdown and it applies to every Panel's Query. The first value is the default. It is an attribute filter, not a service.
 _Avoid_: template variable, parameter
 
 ### Metrics

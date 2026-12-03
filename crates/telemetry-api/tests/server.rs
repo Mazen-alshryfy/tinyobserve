@@ -1303,6 +1303,7 @@ fn dashboard(name: &str) -> Dashboard {
         name: name.into(),
         title: "T".into(),
         range: TimeRange::Hours6,
+        variable: None,
         panels: vec![panel],
     }
 }

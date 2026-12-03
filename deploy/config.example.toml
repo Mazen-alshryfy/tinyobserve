@@ -56,6 +56,10 @@ disk_cap_percent = 80
 #title = "timonier overview"
 #range = "6h"
 #
+#[dashboards.variable]
+#attribute = "deployment.environment"
+#values = ["production", "staging"]
+#
 #[[dashboards.panels]]
 #kind = "timeseries"
 #title = "Latency p95"

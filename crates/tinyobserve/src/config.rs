@@ -220,6 +220,17 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_that_sets_the_variable_attribute_is_refused() {
+        let text = DASHBOARD
+            .replace(
+                "[[dashboards.panels]]",
+                "[dashboards.variable]\nattribute = \"env\"\nvalues = [\"production\"]\n[[dashboards.panels]]",
+            )
+            + "[dashboards.panels.query.attributes]\nenv = \"dev\"\n";
+        assert!(parse_err(&text).contains("dashboards[0].panels[0].query.attributes"));
+    }
+
+    #[test]
     fn syntax_error_hides_the_token() {
         let err = parse_err("[ingest]\ntokens = [\"secret-abc\" \"x\"]");
         assert!(err.contains("line 2") && err.contains("tokens"), "{err}");
