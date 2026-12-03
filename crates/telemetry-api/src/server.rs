@@ -443,6 +443,10 @@ async fn dashboard_definitions<S>(state: &State<S>, request: Request<Incoming>) 
     if let Err(reply) = read_request(state, request).await {
         return reply;
     }
+    list_dashboards(state)
+}
+
+fn list_dashboards<S>(state: &State<S>) -> Reply {
     let encoded = serde_json::to_vec(&Listing {
         dashboards: &state.dashboards.borrow(),
     });

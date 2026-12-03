@@ -252,6 +252,7 @@ The endpoint has these read-only tools:
 
 - `search_logs`: takes the same fields as the log search in [section 6](#6-check-timoniers-real-logs), including `cursor`, and returns the same JSON as text, with the same 4 MiB cap.
 - `list_monitors`: takes no arguments and returns the same JSON as `POST /api/alerts`, the Monitors with the state of each Alert (see [Monitors and Connectors](#monitors-and-connectors)).
+- `list_dashboards`: takes no arguments and returns the same JSON as `POST /api/dashboards`, the Dashboards with their Panels and queries (see [Dashboards](#dashboards)). It reflects the current config, including dashboards files after a SIGHUP.
 
 A missing or wrong token gets 401. The session cookie of the UI is not accepted. A client that sends an `Origin` header, such as a browser-based one, gets 403. The client stores the token in its own config, so protect that file.
 

@@ -1505,6 +1505,50 @@ fn dashboards_follow_the_live_source() {
     assert_eq!(names(&post_to(DASHBOARDS, addr, &[AUTH, JSON], "")), ["c"]);
 }
 
+fn list_dashboards(addr: SocketAddr) -> (bool, String) {
+    let reply = mcp_call(addr, &serde_json::json!({"name": "list_dashboards"})).json();
+    let result = &reply["result"];
+    (
+        result["isError"].as_bool().unwrap(),
+        result["content"][0]["text"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[test]
+fn list_dashboards_returns_the_live_dashboards_body() {
+    let (addr, source) = start_with_live_dashboards();
+    let rest = post_to(DASHBOARDS, addr, &[AUTH, JSON], "");
+    let (is_error, text) = list_dashboards(addr);
+    assert!(!is_error);
+    assert_eq!(text.as_bytes(), rest.body);
+    assert!(text.contains(r#""metric":"m""#));
+
+    source.send_replace(vec![dashboard("c")]);
+    let rest = post_to(DASHBOARDS, addr, &[AUTH, JSON], "");
+    let (_, text) = list_dashboards(addr);
+    assert_eq!(text.as_bytes(), rest.body);
+    let listed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(listed["dashboards"][0]["name"], "c");
+    assert_eq!(listed["dashboards"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn list_dashboards_takes_no_arguments() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let params = serde_json::json!({"name": "list_dashboards", "arguments": {"x": 1}});
+    assert_eq!(mcp_call(addr, &params).json()["error"]["code"], -32602);
+}
+
+#[test]
+fn tools_list_has_a_read_only_list_dashboards() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let listed = post_to("/mcp", addr, &[AUTH, JSON], body).json();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "list_dashboards");
+    assert_eq!(tool.unwrap()["annotations"]["readOnlyHint"], true);
+}
+
 #[test]
 fn dashboards_with_bearer_return_the_definitions_in_config_order() {
     let addr = start_with_a_dashboard();

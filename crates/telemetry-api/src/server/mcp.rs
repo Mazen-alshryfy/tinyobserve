@@ -5,12 +5,16 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tinyobserve_telemetry::LogStore;
 
-use super::{Reply, State, error, json, list_alerts, read_request, search_logs, unauthorized};
+use super::{
+    Reply, State, error, json, list_alerts, list_dashboards, read_request, search_logs,
+    unauthorized,
+};
 use crate::Alerts;
 
 const VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 const SEARCH_LOGS: &str = "search_logs";
 const LIST_MONITORS: &str = "list_monitors";
+const LIST_DASHBOARDS: &str = "list_dashboards";
 const MAX_ID_BYTES: usize = 256;
 
 const PARSE_ERROR: i32 = -32700;
@@ -198,7 +202,7 @@ async fn dispatch<S: LogStore, L: Alerts>(
         "ping" => success(id, json!({})),
         "tools/list" => success(
             id,
-            json!({"tools": [search_logs_tool(), list_monitors_tool()]}),
+            json!({"tools": [search_logs_tool(), list_monitors_tool(), list_dashboards_tool()]}),
         ),
         "tools/call" => {
             let arguments = match params.remove("arguments") {
@@ -215,6 +219,10 @@ async fn dispatch<S: LogStore, L: Alerts>(
                     tool_result(id, list_alerts(state, alerts).await).await
                 }
                 Some(LIST_MONITORS) => invalid_params(id, "list_monitors takes no arguments"),
+                Some(LIST_DASHBOARDS) if arguments.is_empty() => {
+                    tool_result(id, list_dashboards(state)).await
+                }
+                Some(LIST_DASHBOARDS) => invalid_params(id, "list_dashboards takes no arguments"),
                 _ => invalid_params(id, "unknown tool"),
             }
         }
@@ -243,6 +251,15 @@ fn list_monitors_tool() -> Value {
     json!({
         "name": LIST_MONITORS,
         "description": "List the Monitors with the current state of each Alert (ok, firing or no_data). Returns the same data as the alerts page and the same response as POST /api/alerts.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
+    })
+}
+
+fn list_dashboards_tool() -> Value {
+    json!({
+        "name": LIST_DASHBOARDS,
+        "description": "List every Dashboard with its Panels and each Panel's query. Returns the same response as POST /api/dashboards, read live so it follows config reloads.",
         "annotations": {"readOnlyHint": true},
         "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}},
     })
