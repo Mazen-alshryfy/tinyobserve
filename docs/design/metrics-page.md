@@ -9,7 +9,7 @@ When a service in my homelab looks slow or busy, I want to chart one of its metr
 ## What the API gives us
 
 - `POST /api/metrics/query`: `name`, `start_unix_nano`, `end_unix_nano`, `step_nanos`, `aggregation` (`sum`, `avg`, `min`, `max`, `last`, `rate`, `p50`, `p95`, `p99`), optional `attributes` (exact match on point or resource attributes) and `by` (attribute keys). The answer is `timestamps_unix_nano` (step starts, decimal strings) and `groups` (`labels`, `values` with `null` for a step without data). Groups with no value at all are left out.
-- Limits, all `400` with `{"error"}`: range over 31 days, more than 1000 steps, more than 100 groups, more than 10000 series, memory, points read. A kind mismatch is also `400`: `rate needs a sum metric`, `p50, p95 and p99 need a histogram metric`, `histograms support only p50, p95 and p99`.
+- Limits, all `400` with `{"error"}`: range over 31 days, more than 1000 steps, more than 100 groups, more than 10000 series, memory, points read. A kind mismatch is also `400`: `rate needs a sum metric`, `quantiles need a histogram metric or a summary`, `histograms support only quantiles`, `summaries support only quantiles, avg and rate`.
 - `503` with `Retry-After: 1` and `query timed out`, `too many requests in flight` or `storage is not available`. `500` with `search failed`. `401` when signed out.
 - `rate` does not prorate: an increase counts in the step of the later point, so a step shorter than the collection interval gives `null` steps next to high ones.
 - `POST /api/metrics/names`: range in, `{"names": [...], "truncated": bool}` out, at most 1000, day-file granularity.
@@ -313,7 +313,7 @@ Server `400` messages mapped to a field (match by substring of `error`):
 
 | `error` contains | Field | Message |
 |---|---|---|
-| `needs a sum metric`, `need a histogram metric`, `support only p50`, `quantile, it has`, `mixes summaries` | Aggregation | "Error: This metric can't use this aggregation (server said: {error}). Pick another one." |
+| `needs a sum metric`, `need a histogram metric`, `support only quantiles`, `quantile, it has`, `mixes summaries` | Aggregation | "Error: This metric can't use this aggregation (server said: {error}). Pick another one." |
 | `too many steps` | Step | "Error: Too many points. Pick a larger step." |
 | `too many groups` | Group by | "Error: More than 100 groups. Remove a key or add an attribute filter." |
 

@@ -27,7 +27,7 @@ window.routeMetrics = (() => {
   const FIELD_ERRORS = [
     ["needs a sum metric", "agg", AGG_ERROR],
     ["need a histogram metric", "agg", AGG_ERROR],
-    ["support only p50", "agg", AGG_ERROR],
+    ["support only quantiles", "agg", AGG_ERROR],
     ["quantile, it has", "agg", AGG_ERROR],
     ["mixes summaries", "agg", AGG_ERROR],
     ["too many steps", "step", "Error: Too many points. Pick a larger step."],
