@@ -188,6 +188,15 @@ pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardErro
             if values.is_empty() {
                 return Err(refuse("variable.values".into(), "must not be empty"));
             }
+            if let Some(k) = values
+                .iter()
+                .position(|v| matches!(v, Scalar::Double(d) if !d.is_finite()))
+            {
+                return Err(refuse(
+                    format!("variable.values[{k}]"),
+                    "must be a finite number",
+                ));
+            }
             // The URL carries the value as text, so values that print alike are repeats.
             let text: Vec<String> = values
                 .iter()
@@ -486,6 +495,10 @@ mod tests {
         assert_eq!(
             refusal(&[with("env", vec![s("x"), s("y"), s("x")])]),
             "dashboards[0].variable.values[2] repeats an earlier entry"
+        );
+        assert_eq!(
+            refusal(&[with("env", vec![Scalar::Double(f64::NAN)])]),
+            "dashboards[0].variable.values[0] must be a finite number"
         );
         assert_eq!(
             refusal(&[with("env", vec![s("3"), Scalar::Int(3)])]),
