@@ -19,7 +19,7 @@ use tinyobserve_telemetry_otlp::{
     KeyValue, LogRecord, MAX_BODY_BYTES, MAX_DECODED_BYTES, MAX_ITEMS, MAX_POINTS, MAX_RECORDS,
     MAX_SPANS, Metric, NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ResourceSpans,
     ScopeLogs, ScopeMetrics, ScopeSpans, SetAside, Span, SpanEvent, SpanLink, SpanStatus, Status,
-    Sum, metric, number_data_point,
+    Sum, Summary, SummaryDataPoint, ValueAtQuantile, metric, number_data_point,
 };
 use tinyobserve_telemetry_sqlite::SqliteStore;
 
@@ -1132,18 +1132,39 @@ fn gauge_metric(name: &str, now: u64, value: i64) -> Metric {
     )
 }
 
-fn set_aside_metrics(exponential: usize, summaries: usize) -> Vec<Metric> {
-    let points = |count| SetAside {
-        data_points: vec![Empty {}; count],
-    };
-    vec![
-        named(
-            "e",
-            "1",
-            metric::Data::ExponentialHistogram(points(exponential)),
-        ),
-        named("s", "1", metric::Data::Summary(points(summaries))),
-    ]
+fn set_aside_metrics(exponential: usize) -> Vec<Metric> {
+    vec![named(
+        "e",
+        "1",
+        metric::Data::ExponentialHistogram(SetAside {
+            data_points: vec![Empty {}; exponential],
+        }),
+    )]
+}
+
+const SUMMARY_NAME: &str = "go_gc_duration_seconds";
+const SUMMARY_QUANTILES: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+fn summary_metric(name: &str, points: usize) -> Metric {
+    let now = now_nanos();
+    let data_points = (0..points as u64)
+        .map(|i| SummaryDataPoint {
+            start_time_unix_nano: now - 1_000,
+            time_unix_nano: now + i,
+            count: 10 + i,
+            sum: 100.0 + i as f64,
+            quantile_values: SUMMARY_QUANTILES
+                .iter()
+                .map(|q| ValueAtQuantile {
+                    quantile: *q,
+                    value: q * 10.0,
+                })
+                .collect(),
+            attributes: vec![attribute("http.route", "/health")],
+            flags: 0,
+        })
+        .collect();
+    named(name, "s", metric::Data::Summary(Summary { data_points }))
 }
 
 fn find<'a>(points: &'a [telemetry::Point], name: &str) -> &'a telemetry::Point {
@@ -1302,20 +1323,51 @@ fn too_many_data_points_are_refused() {
 }
 
 #[test]
-fn exponential_histograms_and_summaries_are_set_aside() {
+fn mixed_batch_stores_summaries_and_sets_aside_exponential_histograms() {
     let server = Server::start("metrics_set_aside");
     let now = now_nanos();
-    let mut metrics = vec![gauge_metric("kept", now, 1)];
-    metrics.extend(set_aside_metrics(2, 1));
+    let mut metrics = vec![
+        gauge_metric("kept", now, 1),
+        summary_metric(SUMMARY_NAME, 1),
+    ];
+    metrics.extend(set_aside_metrics(2));
     let response =
         server.post_metrics(&export_metrics(vec![resource_metrics("timonier", metrics)]));
     let (rejected, message) = partial_success(&response);
-    assert_eq!(rejected, 3);
+    assert_eq!(rejected, 2);
     assert!(!message.is_empty());
 
     let points = server.stored_points();
-    assert_eq!(points.len(), 1);
-    assert_eq!(&*points[0].name, "kept");
+    assert_eq!(points.len(), 2);
+    assert_eq!(&*find(&points, "kept").name, "kept");
+    assert_eq!(
+        find(&points, SUMMARY_NAME).value,
+        telemetry::PointValue::Summary(telemetry::Summary {
+            count: 10,
+            sum: 100.0,
+            quantiles: vec![
+                (0.0, 0.0),
+                (0.25, 2.5),
+                (0.5, 5.0),
+                (0.75, 7.5),
+                (1.0, 10.0)
+            ],
+        })
+    );
+}
+
+#[test]
+fn summaries_alone_get_no_partial_success() {
+    let server = Server::start("metrics_summaries_alone");
+    let body = export_metrics(vec![resource_metrics(
+        "timonier",
+        vec![summary_metric(SUMMARY_NAME, 2)],
+    )]);
+    let response = server.post_metrics(&body);
+    assert_eq!(response.status, 200);
+    let reply = ExportMetricsServiceResponse::decode(response.body.as_slice()).unwrap();
+    assert!(reply.partial_success.is_none());
+    assert_eq!(server.stored_points().len(), 2);
 }
 
 #[test]
@@ -1384,8 +1436,7 @@ fn all_set_aside_batch_is_refused_when_disk_is_full() {
     )]);
     assert_disk_full(&server.post_metrics(&kept));
 
-    let only_set_aside =
-        export_metrics(vec![resource_metrics("timonier", set_aside_metrics(2, 1))]);
+    let only_set_aside = export_metrics(vec![resource_metrics("timonier", set_aside_metrics(2))]);
     assert_disk_full(&server.post_metrics(&only_set_aside));
     assert!(server.stored_points().is_empty());
 }
@@ -1952,8 +2003,10 @@ fn set_aside_and_refused_batches_are_counted_under_tinyobserve() {
     let server = launch_fast("self_metrics_counts");
     let now = now_nanos();
 
-    let metrics = export_metrics(vec![resource_metrics("timonier", set_aside_metrics(2, 3))]);
-    assert_eq!(partial_success(&server.post_metrics(&metrics)).0, 5);
+    let mut set_aside = set_aside_metrics(2);
+    set_aside.push(summary_metric(SUMMARY_NAME, 3));
+    let metrics = export_metrics(vec![resource_metrics("timonier", set_aside)]);
+    assert_eq!(partial_success(&server.post_metrics(&metrics)).0, 2);
 
     let no_trace = Span {
         trace_id: Vec::new(),
@@ -1980,7 +2033,7 @@ fn set_aside_and_refused_batches_are_counted_under_tinyobserve() {
     assert_eq!(log_partial_success(&server.post_valid(&out_of_window)).0, 2);
 
     let wanted = [
-        ("tinyobserve.ingest.set_aside", "unsupported_point_kind", 5),
+        ("tinyobserve.ingest.set_aside", "unsupported_point_kind", 2),
         ("tinyobserve.ingest.set_aside", "invalid_span_id", 2),
         ("tinyobserve.ingest.refused", "write_failed", 2),
         ("tinyobserve.ingest.set_aside", "out_of_window", 2),

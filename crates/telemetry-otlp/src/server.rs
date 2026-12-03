@@ -422,7 +422,7 @@ fn metrics_reply(result: Result<u64, IngestError>, unsupported: u64) -> Reply {
     let parts = [
         (
             unsupported,
-            "are exponential histograms or summaries, which are not supported",
+            "are exponential histograms, which are not supported",
         ),
         (out, OUT_OF_WINDOW_REASON),
     ];
@@ -669,20 +669,31 @@ mod tests {
     #[test]
     fn a_set_aside_metric_is_logged_once_a_minute() {
         let (mut logged, t0) = (HashMap::new(), Instant::now());
-        let lines = set_aside_lines(&mut logged, vec![metric("svc", "m", "summary")], t0);
+        let lines = set_aside_lines(
+            &mut logged,
+            vec![metric("svc", "m", "exponential histogram")],
+            t0,
+        );
         assert_eq!(
             lines,
-            [r#"set aside 3 data points of summary "m" from service "svc": not supported"#]
+            [
+                r#"set aside 3 data points of exponential histogram "m" from service "svc": not supported"#
+            ]
         );
         let again = |logged: &mut SetAsideLogged, secs| {
             let at = t0 + Duration::from_secs(secs);
-            set_aside_lines(logged, vec![metric("svc", "m", "summary")], at).len()
+            set_aside_lines(
+                logged,
+                vec![metric("svc", "m", "exponential histogram")],
+                at,
+            )
+            .len()
         };
         assert_eq!(again(&mut logged, 59), 0);
         assert_eq!(again(&mut logged, 60), 1);
         let other = vec![
-            metric("svc", "m", "exponential histogram"),
-            metric("other", "m", "summary"),
+            metric("svc", "n", "exponential histogram"),
+            metric("other", "m", "exponential histogram"),
         ];
         let at = t0 + Duration::from_secs(61);
         assert_eq!(set_aside_lines(&mut logged, other, at).len(), 2);
@@ -693,7 +704,7 @@ mod tests {
         let name = "a\nb\u{1b}[31m";
         let lines = set_aside_lines(
             &mut HashMap::new(),
-            vec![metric("svc", name, "summary")],
+            vec![metric("svc", name, "exponential histogram")],
             Instant::now(),
         );
         assert_eq!(lines.len(), 1);
@@ -704,13 +715,13 @@ mod tests {
     fn the_set_aside_log_memory_is_bounded() {
         let (mut logged, t0) = (HashMap::new(), Instant::now());
         let many = (0..MAX_NAMED_SET_ASIDE)
-            .map(|i| metric("svc", &format!("m{i}"), "summary"))
+            .map(|i| metric("svc", &format!("m{i}"), "exponential histogram"))
             .collect();
         assert_eq!(
             set_aside_lines(&mut logged, many, t0).len(),
             MAX_NAMED_SET_ASIDE
         );
-        let new = || vec![metric("svc", "new", "summary")];
+        let new = || vec![metric("svc", "new", "exponential histogram")];
         let at = t0 + Duration::from_secs(1);
         assert!(set_aside_lines(&mut logged, new(), at).is_empty());
         assert_eq!(logged.len(), MAX_NAMED_SET_ASIDE);
@@ -819,7 +830,7 @@ mod tests {
         assert_eq!(partial.rejected_data_points, 5);
         assert_eq!(
             partial.error_message,
-            "set aside 5 data points: 3 are exponential histograms or summaries, which are not \
+            "set aside 5 data points: 3 are exponential histograms, which are not \
              supported; 2 have a timestamp older than the retention or more than 1h in the future"
         );
     }

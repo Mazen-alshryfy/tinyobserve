@@ -182,7 +182,7 @@ pub mod metric {
         #[prost(message, tag = "10")]
         ExponentialHistogram(super::SetAside),
         #[prost(message, tag = "11")]
-        Summary(super::SetAside),
+        Summary(super::Summary),
     }
 }
 
@@ -210,7 +210,7 @@ pub struct Histogram {
     pub aggregation_temporality: i32,
 }
 
-// Exponential histograms and summaries are only counted, so their points decode to nothing.
+// Exponential histograms are only counted, so their points decode to nothing.
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct SetAside {
     #[prost(message, repeated, tag = "1")]
@@ -219,6 +219,38 @@ pub struct SetAside {
 
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct Empty {}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Summary {
+    #[prost(message, repeated, tag = "1")]
+    pub data_points: Vec<SummaryDataPoint>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SummaryDataPoint {
+    #[prost(fixed64, tag = "2")]
+    pub start_time_unix_nano: u64,
+    #[prost(fixed64, tag = "3")]
+    pub time_unix_nano: u64,
+    #[prost(fixed64, tag = "4")]
+    pub count: u64,
+    #[prost(double, tag = "5")]
+    pub sum: f64,
+    #[prost(message, repeated, tag = "6")]
+    pub quantile_values: Vec<ValueAtQuantile>,
+    #[prost(message, repeated, tag = "7")]
+    pub attributes: Vec<KeyValue>,
+    #[prost(uint32, tag = "8")]
+    pub flags: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ValueAtQuantile {
+    #[prost(double, tag = "1")]
+    pub quantile: f64,
+    #[prost(double, tag = "2")]
+    pub value: f64,
+}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct NumberDataPoint {
@@ -470,9 +502,12 @@ enum Kind {
     NumberData,
     HistogramData,
     SetAsideData,
+    SummaryData,
     NumberPoint,
     HistogramPoint,
     SetAsidePoint,
+    SummaryPoint,
+    QuantileValue,
     TracesRequest,
     ResourceSpans,
     ScopeSpans,
@@ -494,10 +529,13 @@ fn child(parent: Kind, field: u64) -> Option<Kind> {
         (ScopeMetrics, 2) => Metric,
         (Metric, 5 | 7) => NumberData,
         (Metric, 9) => HistogramData,
-        (Metric, 10 | 11) => SetAsideData,
+        (Metric, 10) => SetAsideData,
+        (Metric, 11) => SummaryData,
         (NumberData, 1) => NumberPoint,
         (HistogramData, 1) => HistogramPoint,
         (SetAsideData, 1) => SetAsidePoint,
+        (SummaryData, 1) => SummaryPoint,
+        (SummaryPoint, 6) => QuantileValue,
         (TracesRequest, 1) => ResourceSpans,
         (ResourceSpans, 1) => Resource,
         (ResourceSpans, 2) => ScopeSpans,
@@ -505,7 +543,7 @@ fn child(parent: Kind, field: u64) -> Option<Kind> {
         (Span, 11) => SpanEvent,
         (Span, 13) => SpanLink,
         (Span, 9) | (SpanEvent, 3) | (SpanLink, 4) => KeyValue,
-        (NumberPoint, 7) | (HistogramPoint, 9) => KeyValue,
+        (NumberPoint | SummaryPoint, 7) | (HistogramPoint, 9) => KeyValue,
         (Resource | KeyValueList, 1) | (LogRecord, 6) => KeyValue,
         (LogRecord, 5) | (KeyValue, 2) | (ArrayValue, 1) => AnyValue,
         (AnyValue, 5) => ArrayValue,
@@ -570,6 +608,7 @@ fn count_items(
                             | Kind::NumberPoint
                             | Kind::HistogramPoint
                             | Kind::SetAsidePoint
+                            | Kind::SummaryPoint
                             | Kind::Span
                     ));
                     if counts.items > MAX_ITEMS || counts.records > counts.max_records {
@@ -691,7 +730,7 @@ fn note_set_aside(
     }
 }
 
-/// Stored points, the count of exponential histogram and summary points set aside,
+/// Stored points, the count of exponential histogram points set aside,
 /// and those set-aside metrics by name.
 pub fn into_points(
     req: ExportMetricsServiceRequest,
@@ -724,20 +763,10 @@ pub fn into_points(
                     );
                     continue;
                 }
-                Some(metric::Data::Summary(points)) => {
-                    set_aside += points.data_points.len() as u64;
-                    note_set_aside(
-                        &mut named,
-                        &service,
-                        &metric.name,
-                        "summary",
-                        points.data_points.len(),
-                    );
-                    continue;
-                }
                 Some(metric::Data::Gauge(gauge)) => gauge.data_points.len(),
                 Some(metric::Data::Sum(sum)) => sum.data_points.len(),
                 Some(metric::Data::Histogram(histogram)) => histogram.data_points.len(),
+                Some(metric::Data::Summary(summary)) => summary.data_points.len(),
             };
             let per_point = resource_len + metric.name.len() + metric.unit.len();
             expanded = expanded.saturating_add(per_point.saturating_mul(stored));
@@ -801,6 +830,26 @@ pub fn into_points(
                             },
                             temporality: temporality(histogram.aggregation_temporality),
                         };
+                        out.push(build(
+                            point.attributes,
+                            point.start_time_unix_nano,
+                            point.time_unix_nano,
+                            point.flags,
+                            value,
+                        ));
+                    }
+                }
+                Some(metric::Data::Summary(summary)) => {
+                    for point in summary.data_points {
+                        let value = telemetry::PointValue::Summary(telemetry::Summary {
+                            count: point.count,
+                            sum: point.sum,
+                            quantiles: point
+                                .quantile_values
+                                .into_iter()
+                                .map(|q| (q.quantile, q.value))
+                                .collect(),
+                        });
                         out.push(build(
                             point.attributes,
                             point.start_time_unix_nano,
@@ -1330,12 +1379,40 @@ mod tests {
         .concat();
         let histogram = [ld(0x0A, &histogram_point), vec![0x10, 1]].concat();
         let set_aside = ld(0x0A, &[]);
+        let quantile = |q: f64, v: f64| {
+            ld(
+                0x32,
+                &[
+                    vec![0x09],
+                    q.to_le_bytes().to_vec(),
+                    vec![0x11],
+                    v.to_le_bytes().to_vec(),
+                ]
+                .concat(),
+            )
+        };
+        let summary_point = [
+            vec![0x11],
+            1u64.to_le_bytes().to_vec(),
+            vec![0x19],
+            2u64.to_le_bytes().to_vec(),
+            vec![0x21],
+            3u64.to_le_bytes().to_vec(),
+            vec![0x29],
+            4.5f64.to_le_bytes().to_vec(),
+            quantile(0.5, 1.5),
+            quantile(0.99, 2.5),
+            ld(0x3A, &attr),
+            vec![0x40, 7],
+        ]
+        .concat();
+        let summary = ld(0x0A, &summary_point);
         let metrics = [
             [ld(0x0A, b"g"), ld(0x1A, b"u"), ld(0x2A, &gauge)].concat(),
             [ld(0x0A, b"s"), ld(0x3A, &sum)].concat(),
             [ld(0x0A, b"h"), ld(0x4A, &histogram)].concat(),
             ld(0x52, &set_aside),
-            ld(0x5A, &set_aside),
+            [ld(0x0A, b"q"), ld(0x5A, &summary)].concat(),
         ];
         let scope = metrics
             .iter()
@@ -1392,7 +1469,23 @@ mod tests {
         let Some(metric::Data::Summary(summary)) = &found[4].data else {
             panic!("not a summary");
         };
-        assert_eq!(summary.data_points.len(), 1);
+        let point = &summary.data_points[0];
+        assert_eq!((point.start_time_unix_nano, point.time_unix_nano), (1, 2));
+        assert_eq!((point.count, point.sum), (3, 4.5));
+        assert_eq!(
+            point.quantile_values,
+            [
+                ValueAtQuantile {
+                    quantile: 0.5,
+                    value: 1.5
+                },
+                ValueAtQuantile {
+                    quantile: 0.99,
+                    value: 2.5
+                }
+            ]
+        );
+        assert_eq!((&point.attributes, point.flags), (&attrs, 7));
     }
 
     fn points_wire(metrics: &[(u8, usize)]) -> Vec<u8> {
@@ -1407,6 +1500,15 @@ mod tests {
     #[test]
     fn too_many_data_points_is_too_large() {
         let wire = points_wire(&[(0x2A, MAX_POINTS + 1)]);
+        assert!(matches!(
+            decode_metrics(&wire, false),
+            Err(DecodeError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn too_many_summary_points_is_too_large() {
+        let wire = points_wire(&[(0x5A, MAX_POINTS + 1)]);
         assert!(matches!(
             decode_metrics(&wire, false),
             Err(DecodeError::TooLarge)
@@ -1446,6 +1548,27 @@ mod tests {
             decode_metrics(&wire, false),
             Err(DecodeError::TooLarge)
         ));
+    }
+
+    fn too_large_summary_point(point: &[u8]) {
+        let wire = ld_long(
+            0x0A,
+            &ld_long(0x12, &ld_long(0x12, &ld_long(0x5A, &ld_long(0x0A, point)))),
+        );
+        assert!(matches!(
+            decode_metrics(&wire, false),
+            Err(DecodeError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn too_many_summary_point_attributes_is_too_large() {
+        too_large_summary_point(&[0x3A, 0x00].repeat(MAX_ITEMS + 50_000));
+    }
+
+    #[test]
+    fn too_many_quantile_values_is_too_large() {
+        too_large_summary_point(&[0x32, 0x00].repeat(MAX_ITEMS + 50_000));
     }
 
     fn number_point(time: u64, value: Option<number_data_point::Value>) -> NumberDataPoint {
@@ -1648,7 +1771,7 @@ mod tests {
             "svc",
             vec![
                 metric_of("e", Some(metric::Data::ExponentialHistogram(set_aside()))),
-                metric_of("s", Some(metric::Data::Summary(set_aside()))),
+                metric_of("x", Some(metric::Data::ExponentialHistogram(set_aside()))),
                 metric_of("none", None),
             ],
         )]);
@@ -1660,7 +1783,7 @@ mod tests {
             named,
             [
                 set_aside_metric("svc", "e", "exponential histogram", 3),
-                set_aside_metric("svc", "s", "summary", 3),
+                set_aside_metric("svc", "x", "exponential histogram", 3),
             ]
         );
     }
@@ -1679,10 +1802,10 @@ mod tests {
         }
     }
 
-    fn summary(name: &str, points: usize) -> Metric {
+    fn exponential(name: &str, points: usize) -> Metric {
         metric_of(
             name,
-            Some(metric::Data::Summary(SetAside {
+            Some(metric::Data::ExponentialHistogram(SetAside {
                 data_points: vec![Empty {}; points],
             })),
         )
@@ -1698,9 +1821,65 @@ mod tests {
     fn repeated_set_aside_metric_aggregates() {
         let named = named_for(resource_metrics(
             "svc",
-            vec![summary("s", 2), summary("s", 3)],
+            vec![exponential("s", 2), exponential("s", 3)],
         ));
-        assert_eq!(named, [set_aside_metric("svc", "s", "summary", 5)]);
+        assert_eq!(
+            named,
+            [set_aside_metric("svc", "s", "exponential histogram", 5)]
+        );
+    }
+
+    #[test]
+    fn summaries_translate() {
+        let summary = Summary {
+            data_points: vec![SummaryDataPoint {
+                start_time_unix_nano: 1,
+                time_unix_nano: 5,
+                count: 3,
+                sum: 4.5,
+                quantile_values: vec![
+                    ValueAtQuantile {
+                        quantile: 0.5,
+                        value: 1.5,
+                    },
+                    ValueAtQuantile {
+                        quantile: 0.99,
+                        value: 2.5,
+                    },
+                ],
+                attributes: vec![kv("k", Value::IntValue(1))],
+                flags: 3,
+            }],
+        };
+        let req = metrics_request(vec![resource_metrics(
+            "svc",
+            vec![metric_of("q", Some(metric::Data::Summary(summary)))],
+        )]);
+        let (points, set_aside, named) = into_points(req).unwrap();
+        assert_eq!((set_aside, named.len()), (0, 0));
+        assert_eq!(
+            points[0].value,
+            telemetry::PointValue::Summary(telemetry::Summary {
+                count: 3,
+                sum: 4.5,
+                quantiles: vec![(0.5, 1.5), (0.99, 2.5)],
+            })
+        );
+        assert_eq!(
+            (
+                points[0].start_time_unix_nano,
+                points[0].time_unix_nano,
+                points[0].flags
+            ),
+            (1, 5, 3)
+        );
+        assert_eq!(
+            points[0].attributes,
+            [telemetry::KeyValue {
+                key: "k".into(),
+                value: Some(telemetry::AnyValue::Int(1)),
+            }]
+        );
     }
 
     #[test]
@@ -1709,7 +1888,7 @@ mod tests {
             resource: Some(Resource { attributes }),
             scope_metrics: vec![ScopeMetrics {
                 scope: None,
-                metrics: vec![summary("s", 1)],
+                metrics: vec![exponential("s", 1)],
             }],
         };
         let service_of = |attributes| named_for(with_attributes(attributes))[0].service.clone();
@@ -1732,7 +1911,7 @@ mod tests {
     fn set_aside_names_are_truncated() {
         let named = named_for(resource_metrics(
             &"x".repeat(1 << 20),
-            vec![summary(&"é".repeat(200), 1)],
+            vec![exponential(&"é".repeat(200), 1)],
         ));
         assert!(named[0].service.len() <= 128);
         assert!(named[0].name.len() <= 128);
@@ -1743,7 +1922,7 @@ mod tests {
     #[test]
     fn set_aside_list_is_capped_but_total_is_not() {
         let metrics = (0..=MAX_NAMED_SET_ASIDE)
-            .map(|i| summary(&format!("m{i}"), 1))
+            .map(|i| exponential(&format!("m{i}"), 1))
             .collect();
         let req = metrics_request(vec![resource_metrics("svc", metrics)]);
         let (_, total, named) = into_points(req).unwrap();
