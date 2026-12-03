@@ -7,14 +7,13 @@ After=network-online.target
 [Service]
 Type=simple
 # DynamicUser cannot read /etc, so root copies the config and dashboards directory at start and reload.
-# The + prefix runs these commands as root without the sandbox.
+# The + prefix runs it as root without the sandbox. Root only renames into the runtime directory,
+# and the service user deletes the old dashboards copy (ADR 0021).
 RuntimeDirectory=tinyobserve
 RuntimeDirectoryMode=0700
-ExecStartPre=+/usr/bin/install -m 0444 /etc/tinyobserve/config.toml /run/tinyobserve/config.toml
-ExecStartPre=+/bin/sh -ec 'rm -rf /run/tinyobserve/dashboards; [ -d /etc/tinyobserve/dashboards ] || exit 0; install -d -m 0555 /run/tinyobserve/dashboards; for file in /etc/tinyobserve/dashboards/*.toml; do [ -f "$$file" ] || continue; install -m 0444 -T "$$file" "/run/tinyobserve/dashboards/$${file##*/}"; done'
+ExecStartPre=+/bin/sh -ec 'run=/run/tinyobserve; uid=$$(stat -c %%u "$$run"); gid=$$(stat -c %%g "$$run"); test "$$uid" -gt 0 && test "$$gid" -gt 0 || exit 1; stage=$$(mktemp -d /run/tinyobserve-staging.XXXXXX); trap "rm -rf $$stage" EXIT; svc() { setpriv --reuid="$$uid" --regid="$$gid" --clear-groups -- "$$@"; }; pub() { perl -e "rename shift, shift or die" "$$1" "$$2" || { echo "tinyobserve: cannot rename $$1 to $$2 (exit status $$?)" >&2; exit 1; }; }; install -m 0444 /etc/tinyobserve/config.toml "$$stage/config.toml"; if [ -d /etc/tinyobserve/dashboards ]; then install -d -m 0555 "$$stage/dashboards"; for file in /etc/tinyobserve/dashboards/*.toml; do [ -f "$$file" ] || continue; install -m 0444 -T "$$file" "$$stage/dashboards/$${file##*/}"; done; chown -R "$$uid:$$gid" "$$stage/dashboards"; fi; pub "$$stage/config.toml" "$$run/config.toml"; if [ -e "$$run/dashboards" ] || [ -L "$$run/dashboards" ]; then [ -L "$$run/dashboards" ] || svc chmod -R u+rwx "$$run/dashboards"; svc rm -rf "$$run/dashboards"; fi; if [ -d "$$stage/dashboards" ]; then pub "$$stage/dashboards" "$$run/dashboards"; fi'
 ExecStart=/usr/bin/tinyobserve --config /run/tinyobserve/config.toml
-ExecReload=+/usr/bin/install -m 0444 /etc/tinyobserve/config.toml /run/tinyobserve/config.toml
-ExecReload=+/bin/sh -ec 'rm -rf /run/tinyobserve/dashboards; [ -d /etc/tinyobserve/dashboards ] || exit 0; install -d -m 0555 /run/tinyobserve/dashboards; for file in /etc/tinyobserve/dashboards/*.toml; do [ -f "$$file" ] || continue; install -m 0444 -T "$$file" "/run/tinyobserve/dashboards/$${file##*/}"; done'
+ExecReload=+/bin/sh -ec 'run=/run/tinyobserve; uid=$$(stat -c %%u "$$run"); gid=$$(stat -c %%g "$$run"); test "$$uid" -gt 0 && test "$$gid" -gt 0 || exit 1; stage=$$(mktemp -d /run/tinyobserve-staging.XXXXXX); trap "rm -rf $$stage" EXIT; svc() { setpriv --reuid="$$uid" --regid="$$gid" --clear-groups -- "$$@"; }; pub() { perl -e "rename shift, shift or die" "$$1" "$$2" || { echo "tinyobserve: cannot rename $$1 to $$2 (exit status $$?)" >&2; exit 1; }; }; install -m 0444 /etc/tinyobserve/config.toml "$$stage/config.toml"; if [ -d /etc/tinyobserve/dashboards ]; then install -d -m 0555 "$$stage/dashboards"; for file in /etc/tinyobserve/dashboards/*.toml; do [ -f "$$file" ] || continue; install -m 0444 -T "$$file" "$$stage/dashboards/$${file##*/}"; done; chown -R "$$uid:$$gid" "$$stage/dashboards"; fi; pub "$$stage/config.toml" "$$run/config.toml"; if [ -e "$$run/dashboards" ] || [ -L "$$run/dashboards" ]; then [ -L "$$run/dashboards" ] || svc chmod -R u+rwx "$$run/dashboards"; svc rm -rf "$$run/dashboards"; fi; if [ -d "$$stage/dashboards" ]; then pub "$$stage/dashboards" "$$run/dashboards"; fi'
 ExecReload=+/usr/bin/systemctl kill --signal=HUP --kill-whom=main tinyobserve.service
 DynamicUser=yes
 StateDirectory=tinyobserve

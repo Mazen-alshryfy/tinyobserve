@@ -147,7 +147,58 @@ jobs:
           sudo rm /etc/tinyobserve/dashboards/smoke.toml
           sudo systemctl reload tinyobserve
           wait_dashboards "$smoke"' | length == 0'
-          test ! -e /run/tinyobserve/dashboards/smoke.toml
+          sudo test ! -e /run/tinyobserve/dashboards/smoke.toml
+          uid="$(stat -c %u /run/tinyobserve)"
+          gid="$(stat -c %g /run/tinyobserve)"
+          test "$uid" -gt 0
+          test "$gid" -gt 0
+          as_service() { sudo setpriv --reuid="$uid" --regid="$gid" --clear-groups -- sh -ec "$1"; }
+          pid="$(systemctl show -p MainPID --value tinyobserve)"
+          escape="$(sudo mktemp -d /var/tmp/escape.XXXXXX)"
+          keep="$(sudo mktemp -d /var/tmp/keep.XXXXXX)"
+          sudo chmod 0755 "$escape" "$keep"
+          sudo install -m0644 /dev/null "$keep/file"
+          check_clean() {
+            out="$(sudo find "$escape" -mindepth 1)"
+            test -z "$out"
+            test "$(sudo stat -c %a "$keep")" = 755
+            test "$(sudo stat -c %a "$keep/file")" = 644
+            sudo test -f /run/tinyobserve/config.toml
+            sudo test ! -L /run/tinyobserve/config.toml
+            sudo test -d /run/tinyobserve/dashboards
+            sudo test ! -L /run/tinyobserve/dashboards
+            test "$(sudo stat -c %u /run/tinyobserve/dashboards)" = "$uid"
+            test "$(sudo stat -c %u /run/tinyobserve/dashboards/smoke.toml)" = "$uid"
+            test "$(systemctl show -p MainPID --value tinyobserve)" = "$pid"
+            out="$(sudo find /run -maxdepth 1 -name 'tinyobserve-staging.*')"
+            test -z "$out"
+          }
+
+          printf 'title = "Smoke 3"\nrange = "1h"\n' | sudo install -m0600 /dev/stdin /etc/tinyobserve/dashboards/smoke.toml
+          as_service "
+            ln -sfn '$escape' /run/tinyobserve/config.toml
+            chmod u+w /run/tinyobserve/dashboards
+            ln -s '$keep' /run/tinyobserve/dashboards/x
+            ln -s '$keep/file' /run/tinyobserve/dashboards/y.toml
+            mkdir -m 000 /run/tinyobserve/dashboards/locked
+          "
+          sudo test -L /run/tinyobserve/config.toml
+          sudo test -L /run/tinyobserve/dashboards/x
+          sudo systemctl reload tinyobserve
+          wait_dashboards "$smoke"' | map(.title) == ["Smoke 3"]'
+          check_clean
+          sudo test ! -L /run/tinyobserve/dashboards/x
+          sudo test ! -e /run/tinyobserve/dashboards/locked
+
+          printf 'title = "Smoke 4"\nrange = "1h"\n' | sudo install -m0600 /dev/stdin /etc/tinyobserve/dashboards/smoke.toml
+          as_service "
+            mv -T /run/tinyobserve/dashboards /run/tinyobserve/planted
+            ln -s '$escape' /run/tinyobserve/dashboards
+          "
+          sudo test -L /run/tinyobserve/dashboards
+          sudo systemctl reload tinyobserve
+          wait_dashboards "$smoke"' | map(.title) == ["Smoke 4"]'
+          check_clean
         env:
           TARGET: ${{ matrix.target }}
       - name: Service log
