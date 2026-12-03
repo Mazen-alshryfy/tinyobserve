@@ -1,5 +1,7 @@
 # The service runs as a dynamic user in a hardened systemd unit
 
+Amended by ADR 0021: root also copies the `dashboards` directory into the runtime directory.
+
 The Debian package installs `deploy/tinyobserve.service`. The unit runs tinyobserve with no fixed account and as little access as it needs. tinyobserve has no TLS, so the example config listens on loopback only.
 
 1. **Identity and state.** `DynamicUser=yes` gives the process a transient user. `StateDirectory=tinyobserve` with `StateDirectoryMode=0700` is its data directory, and `UMask=0077` keeps every file it creates private.

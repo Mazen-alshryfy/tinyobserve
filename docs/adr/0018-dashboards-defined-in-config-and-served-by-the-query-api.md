@@ -1,5 +1,7 @@
 # Dashboards are defined in config and served by the query API
 
+Amended by ADR 0021: Dashboards also live one per file in a `dashboards` directory, and the whole-config validation covers every file.
+
 Dashboards live in the TOML config file under `[[dashboards]]`, like Monitors (ADR 0002). The `telemetry` core crate owns the section. There is no `dashboards` crate, because it would have no ports to justify one (ADR 0003).
 
 1. **Panel Query.** A Panel Query uses the metric Monitor fields: `metric`, `aggregation`, `by` and `attributes`. It has no `step_secs`: the browser picks the step from the time range it shows.

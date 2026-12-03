@@ -9,6 +9,8 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./config.toml:/etc/tinyobserve/config.toml:ro
+      # Optional. One file per Dashboard, applied with docker compose kill -s HUP tinyobserve.
+      # - ./dashboards:/etc/tinyobserve/dashboards:ro
       - data:/var/lib/tinyobserve
 
 volumes:

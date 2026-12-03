@@ -25,6 +25,36 @@ pub struct Dashboard {
     pub panels: Vec<Panel>,
 }
 
+/// A Dashboard file: the Dashboard fields without a name, which the file name gives.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardFile {
+    /// Heading shown to the reader.
+    pub title: String,
+    /// Time range the Dashboard opens on.
+    pub range: TimeRange,
+    /// Attribute the reader can pick a value of for the whole Dashboard.
+    #[serde(default)]
+    pub variable: Option<Variable>,
+    /// Panels in display order.
+    #[serde(default, deserialize_with = "panels")]
+    pub panels: Vec<Panel>,
+}
+
+impl DashboardFile {
+    /// The Dashboard this file defines under `name`.
+    #[must_use]
+    pub fn named(self, name: String) -> Dashboard {
+        Dashboard {
+            name,
+            title: self.title,
+            range: self.range,
+            variable: self.variable,
+            panels: self.panels,
+        }
+    }
+}
+
 /// A time range preset of the time range picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeRange {
@@ -155,6 +185,20 @@ pub struct DashboardError {
     index: usize,
     field: String,
     problem: &'static str,
+}
+
+impl DashboardError {
+    /// The refused setting, such as `panels[0].query.metric`.
+    #[must_use]
+    pub fn field(&self) -> &str {
+        &self.field
+    }
+
+    /// What is wrong with the setting.
+    #[must_use]
+    pub fn problem(&self) -> &'static str {
+        self.problem
+    }
 }
 
 /// Checks the Dashboards of a config: names are unique and not empty, the Variable has an attribute and distinct values, Panel titles, metrics and logs services are not empty, thresholds only sit on value panels and are ordered, and no Panel filters on the Variable attribute.
@@ -379,6 +423,50 @@ mod tests {
     fn rejected(extra: &str, path: &str) {
         let err = parse(&format!("{HEAD}{extra}")).unwrap_err();
         assert!(err.starts_with(path), "{err}");
+    }
+
+    const FILE: &str = "title = \"A\"\nrange = \"6h\"\n[variable]\nattribute = \"env\"\nvalues = [\"a\"]\n[[panels]]\nkind = \"timeseries\"\n[panels.query]\nmetric = \"m\"\naggregation = \"rate\"\n";
+
+    fn file_error(text: &str) -> String {
+        toml::from_str::<DashboardFile>(text)
+            .unwrap_err()
+            .message()
+            .to_string()
+    }
+
+    #[test]
+    fn a_top_level_file_parses() {
+        let file: DashboardFile = toml::from_str(FILE).unwrap();
+        let dashboard = file.named("x".into());
+        assert_eq!(dashboard.name, "x");
+        assert_eq!(dashboard.title, "A");
+        assert_eq!(dashboard.range, TimeRange::Hours6);
+        assert!(dashboard.variable.is_some());
+        assert_eq!(dashboard.panels.len(), 1);
+    }
+
+    #[test]
+    fn a_file_refuses_a_name_and_a_wrapper() {
+        assert!(file_error(&format!("name = \"a\"\n{FILE}")).contains("unknown field"));
+        assert!(file_error(&format!("[[dashboards]]\n{FILE}")).contains("unknown field"));
+    }
+
+    #[test]
+    fn a_file_panel_error_is_indexed() {
+        let err = file_error(&format!("{FILE}bogus = 1\n"));
+        assert!(err.starts_with("panels[0]"), "{err}");
+    }
+
+    #[test]
+    fn the_error_getters_name_the_setting() {
+        let mut file: DashboardFile = toml::from_str(FILE).unwrap();
+        let Panel::Timeseries(panel) = &mut file.panels[0] else {
+            panic!("expected a timeseries Panel");
+        };
+        panel.query.metric.clear();
+        let err = validate_dashboards(&[file.named("x".into())]).unwrap_err();
+        assert_eq!(err.field(), "panels[0].query.metric");
+        assert_eq!(err.problem(), "must not be empty");
     }
 
     #[test]

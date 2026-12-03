@@ -1,6 +1,6 @@
 # tinyobserve
 
-A low-footprint observability backend that receives logs, metrics and traces from an OpenTelemetry Collector, stores them, and lets people query them. Monitors and alerts exist. Dashboards are defined in the config file and shown on a web page.
+A low-footprint observability backend that receives logs, metrics and traces from an OpenTelemetry Collector, stores them, and lets people query them. Monitors and alerts exist. Dashboards are defined in the config file or in their own files, and shown on a web page.
 
 ## Language
 
@@ -21,7 +21,7 @@ How long data of one Signal is kept before it is deleted. A global disk cap can 
 _Avoid_: TTL, expiry
 
 **API token**:
-A secret from `api.tokens` that grants read access to the query API.
+A secret from `api.tokens` that grants read access to the query API and to the MCP endpoint at `/mcp`, which accepts it as a Bearer header only.
 _Avoid_: read token, password
 
 **Session**:
@@ -49,7 +49,7 @@ _Avoid_: channel, integration, notifier, sink
 ### Dashboards
 
 **Dashboard**:
-A named, titled, ordered list of Panels with a default time range, defined in the config file and reloaded on SIGHUP. It has at most one Variable.
+A named, titled, ordered list of Panels with a default time range, defined in the config file or in its own file in the `dashboards` directory, which names it, and reloaded on SIGHUP. It has at most one Variable.
 _Avoid_: board, screen, view
 
 **Panel**:

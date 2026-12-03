@@ -35,6 +35,8 @@ const JSON: &str = "application/json";
 const ASSET_CSP: &str =
     "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+mod mcp;
+
 type Reply = Response<Full<Bytes>>;
 
 struct State<S> {
@@ -133,6 +135,7 @@ async fn handle<S: LogStore + MetricStore + TraceStore, L: Alerts>(
         "/api/alerts" => alert_states(state, alerts, request).await,
         "/api/dashboards" => dashboard_definitions(state, request).await,
         "/api/session" => session(state, request).await,
+        "/mcp" => mcp::handle(state, request).await,
         _ => {
             if request.method() == Method::GET
                 && let Some((body, content_type)) = state.assets.and_then(|lookup| lookup(path))
@@ -285,11 +288,14 @@ async fn search<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Re
         Ok(read) => read,
         Err(reply) => return reply,
     };
-    let (query, limit, after) = match parse_request(&body) {
+    search_logs(state, &body).await
+}
+
+async fn search_logs<S: LogStore>(state: &State<S>, body: &[u8]) -> Reply {
+    let (query, limit, after) = match parse_request(body) {
         Ok(parsed) => parsed,
         Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    drop(body);
     answer(
         "log search",
         state.config.search_timeout_secs,
