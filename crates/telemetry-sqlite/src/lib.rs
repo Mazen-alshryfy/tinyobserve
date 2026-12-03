@@ -158,6 +158,11 @@ enum Read {
         usize,
         oneshot::Sender<Result<Vec<telemetry::MetricName>, QueryError>>,
     ),
+    MetricTags(
+        String,
+        Range<u64>,
+        oneshot::Sender<Result<telemetry::MetricTags, QueryError>>,
+    ),
     Traces(
         TraceQuery,
         usize,
@@ -229,6 +234,18 @@ impl SqliteLogStore {
                         Read::MetricNames(range, limit, reply) => {
                             let result = reader
                                 .metric_names(range, limit, || reply.is_closed())
+                                .map_err(query_error);
+                            let _ = reply.send(result);
+                        }
+                        Read::MetricTags(name, range, reply) => {
+                            let result = reader
+                                .metric_tags(
+                                    &name,
+                                    range,
+                                    telemetry::MAX_TAG_VALUES,
+                                    telemetry::DEFAULT_METRIC_LIMITS.bytes,
+                                    || reply.is_closed(),
+                                )
                                 .map_err(query_error);
                             let _ = reply.send(result);
                         }
@@ -400,6 +417,16 @@ impl telemetry::MetricStore for SqliteLogStore {
         limit: usize,
     ) -> Result<Vec<telemetry::MetricName>, QueryError> {
         self.ask(|reply| Read::MetricNames(start_unix_nano..end_unix_nano, limit, reply))
+            .await?
+    }
+
+    async fn tags(
+        &self,
+        name: String,
+        start_unix_nano: u64,
+        end_unix_nano: u64,
+    ) -> Result<telemetry::MetricTags, QueryError> {
+        self.ask(|reply| Read::MetricTags(name, start_unix_nano..end_unix_nano, reply))
             .await?
     }
 }

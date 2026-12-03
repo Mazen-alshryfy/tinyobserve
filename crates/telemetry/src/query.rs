@@ -253,6 +253,20 @@ impl<S: MetricStore> Search<S> {
         self.store.aggregate(query).await
     }
 
+    /// Rejects an empty name or an invalid range, then reads the tags of the metric.
+    pub async fn metric_tags(
+        &self,
+        name: String,
+        start: u64,
+        end: u64,
+    ) -> Result<MetricTags, QueryError> {
+        if name.is_empty() {
+            return Err(QueryError::InvalidQuery("metric name must not be empty"));
+        }
+        let end = checked_range(start, end)?;
+        self.store.tags(name, start, end).await
+    }
+
     /// Lists metrics with a series in the range, ascending, truncated at `MAX_NAMES`.
     pub async fn metric_names(&self, start: u64, end: u64) -> Result<MetricNames, QueryError> {
         let end = checked_range(start, end)?;

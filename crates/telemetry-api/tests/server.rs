@@ -10,7 +10,7 @@ use serde_json::Value;
 use tinyobserve_telemetry::{
     Aggregation, AnyValue, Cursor, Dashboard, Error, KeyValue, LogCount, LogCountQuery, LogRecord,
     LogStore, MetricGroup, MetricName, MetricNameKind, MetricQuery, MetricResult, MetricStore,
-    Page, Panel, PanelQuery, Point, Query, QueryError, Scalar, Search, Span, TimeRange,
+    MetricTags, Page, Panel, PanelQuery, Point, Query, QueryError, Scalar, Search, Span, TimeRange,
     TimeseriesPanel, Trace, TracePage, TraceQuery, TraceRoot, TraceStore, TraceSummary,
 };
 use tinyobserve_telemetry_api::{Alerts, AlertsError, Assets, Config, MAX_BODY_BYTES, run};
@@ -118,6 +118,10 @@ impl MetricStore for Fake {
                 unit: "By".into(),
             },
         ])
+    }
+
+    async fn tags(&self, _: String, _: u64, _: u64) -> Result<MetricTags, QueryError> {
+        Ok(MetricTags::default())
     }
 }
 

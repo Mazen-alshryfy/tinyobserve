@@ -332,6 +332,14 @@ pub trait MetricStore: Send + Sync {
         end_unix_nano: u64,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send;
+
+    /// Series count and tag keys with their most common values for one metric in the range.
+    fn tags(
+        &self,
+        name: String,
+        start_unix_nano: u64,
+        end_unix_nano: u64,
+    ) -> impl Future<Output = Result<MetricTags, QueryError>> + Send;
 }
 
 /// Storage for trace spans.
@@ -890,12 +898,22 @@ mod tests {
         ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send {
             std::future::ready(Err(QueryError::StorageUnavailable))
         }
+
+        fn tags(
+            &self,
+            _: String,
+            _: u64,
+            _: u64,
+        ) -> impl Future<Output = Result<MetricTags, QueryError>> + Send {
+            std::future::ready(Err(QueryError::StorageUnavailable))
+        }
     }
 
     #[derive(Default)]
     struct MetricSearchFake {
         queries: Arc<Mutex<Vec<MetricQuery>>>,
         names: Arc<Mutex<Vec<(u64, u64, usize)>>>,
+        tags: Arc<Mutex<Vec<(String, u64, u64)>>>,
         name_count: usize,
     }
 
@@ -929,6 +947,16 @@ mod tests {
                     unit: String::new(),
                 })
                 .collect()))
+        }
+
+        fn tags(
+            &self,
+            name: String,
+            start: u64,
+            end: u64,
+        ) -> impl Future<Output = Result<MetricTags, QueryError>> + Send {
+            self.tags.lock().unwrap().push((name, start, end));
+            std::future::ready(Ok(MetricTags::default()))
         }
     }
 
@@ -1100,6 +1128,41 @@ mod tests {
         let (result, calls) = names_search(1, 5, 5);
         assert!(result.is_err());
         assert!(calls.is_empty());
+    }
+
+    type TagCalls = Vec<(String, u64, u64)>;
+
+    fn tags_search(name: &str, start: u64, end: u64) -> (Result<MetricTags, QueryError>, TagCalls) {
+        let fake = MetricSearchFake::default();
+        let seen = Arc::clone(&fake.tags);
+        let result = poll_ready(Search::new(fake).metric_tags(name.into(), start, end));
+        let calls = seen.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    #[test]
+    fn metric_tags_check_the_name_and_the_range() {
+        let over = 31 * 24 * 3_600_000_000_000 + 1;
+        for (name, start, end) in [("", 0, 100), ("m", 5, 5), ("m", 6, 5), ("m", 0, over)] {
+            let (result, calls) = tags_search(name, start, end);
+            assert!(result.is_err(), "{name:?} {start} {end}");
+            assert!(calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn metric_tags_clamp_an_end_above_i64_max() {
+        let start = i64::MAX as u64 - 100;
+        let (result, calls) = tags_search("m", start, u64::MAX);
+        result.unwrap();
+        assert_eq!(calls, vec![("m".to_string(), start, i64::MAX as u64 + 1)]);
+    }
+
+    #[test]
+    fn metric_tags_ask_the_store_for_the_metric() {
+        let (result, calls) = tags_search("m", 1, 100);
+        assert_eq!(result.unwrap(), MetricTags::default());
+        assert_eq!(calls, vec![("m".to_string(), 1, 100)]);
     }
 
     fn point(time: u64, start: u64) -> Point {
@@ -1481,6 +1544,15 @@ mod tests {
             _: u64,
             _: usize,
         ) -> impl Future<Output = Result<Vec<MetricName>, QueryError>> + Send {
+            std::future::ready(Err(QueryError::StorageUnavailable))
+        }
+
+        fn tags(
+            &self,
+            _: String,
+            _: u64,
+            _: u64,
+        ) -> impl Future<Output = Result<MetricTags, QueryError>> + Send {
             std::future::ready(Err(QueryError::StorageUnavailable))
         }
     }
