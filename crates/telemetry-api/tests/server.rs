@@ -79,6 +79,7 @@ impl LogStore for Fake {
 }
 
 const BROKEN_NAMES_START: u64 = 7;
+const HUGE_TAGS: &str = "metric has too many series to list over this range, pick a shorter range";
 
 impl MetricStore for Fake {
     fn append(&self, _: Vec<Point>) -> impl Future<Output = Result<(), Error>> + Send {
@@ -129,6 +130,7 @@ impl MetricStore for Fake {
             }
             "down" => Err(QueryError::StorageUnavailable),
             "broken" => Err(QueryError::ReadFailed("boom".into())),
+            "huge" => Err(QueryError::InvalidQuery(HUGE_TAGS)),
             _ => Ok(MetricTags {
                 series: 1,
                 tags: vec![Tag {
@@ -1082,6 +1084,14 @@ fn metric_query_returns_the_documented_shape() {
             }]
         })
     );
+}
+
+#[test]
+fn a_metric_with_too_many_series_gets_400_with_the_message() {
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let response = post_to(TAGS, addr, &[AUTH, JSON], &tags_body("huge"));
+    assert_eq!(response.status, 400);
+    assert_eq!(response.error(), HUGE_TAGS);
 }
 
 #[test]

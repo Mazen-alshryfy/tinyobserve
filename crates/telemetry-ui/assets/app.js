@@ -897,6 +897,9 @@ async function runTags(query) {
       showSignin(flag() ? SESSION_ENDED : "");
       return;
     }
+    if (response.status === 400 && (await errorMessage(response.clone())).includes("too many series")) {
+      return fail("This metric has too many Series to list over this range. Pick a shorter range.");
+    }
     if (!response.ok) return fail(await failure(response, "query"));
     const data = await response.json();
     if (!controller.signal.aborted) renderTags(data, name);
