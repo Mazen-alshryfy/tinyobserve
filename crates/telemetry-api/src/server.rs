@@ -32,6 +32,8 @@ const JSON: &str = "application/json";
 const ASSET_CSP: &str =
     "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+mod mcp;
+
 type Reply = Response<Full<Bytes>>;
 
 struct State<S> {
@@ -129,6 +131,7 @@ async fn handle<S: LogStore + MetricStore + TraceStore, L: Alerts>(
         "/api/alerts" => alert_states(state, alerts, request).await,
         "/api/dashboards" => dashboard_definitions(state, request).await,
         "/api/session" => session(state, request).await,
+        "/mcp" => mcp::handle(state, request).await,
         _ => {
             if request.method() == Method::GET
                 && let Some((body, content_type)) = state.assets.and_then(|lookup| lookup(path))

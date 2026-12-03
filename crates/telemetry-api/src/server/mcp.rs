@@ -1,0 +1,304 @@
+use http_body_util::{BodyExt, Full};
+use hyper::header::{AUTHORIZATION, HeaderValue, ORIGIN};
+use hyper::{Method, Request, Response, StatusCode, body::Incoming};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use tinyobserve_telemetry::LogStore;
+
+use super::{Reply, State, error, json, read_request, search_logs, unauthorized};
+
+const VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
+const TOOL: &str = "search_logs";
+const MAX_ID_BYTES: usize = 256;
+
+const PARSE_ERROR: i32 = -32700;
+const INVALID_REQUEST: i32 = -32600;
+const METHOD_NOT_FOUND: i32 = -32601;
+const INVALID_PARAMS: i32 = -32602;
+
+enum Message {
+    Request {
+        id: Value,
+        method: String,
+        params: Map<String, Value>,
+    },
+    Notification,
+    Response,
+}
+
+enum Invalid {
+    Json,
+    Request,
+}
+
+#[derive(Serialize)]
+struct Success<'a, T> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: T,
+}
+
+#[derive(Serialize)]
+struct ToolResult<'a> {
+    content: [Text<'a>; 1],
+    #[serde(rename = "isError")]
+    is_error: bool,
+}
+
+#[derive(Serialize)]
+struct Text<'a> {
+    r#type: &'static str,
+    text: &'a str,
+}
+
+pub(super) async fn handle<S: LogStore>(state: &State<S>, request: Request<Incoming>) -> Reply {
+    if request.method() != Method::POST {
+        return error(StatusCode::METHOD_NOT_ALLOWED, "use POST");
+    }
+    let headers = request.headers();
+    if headers.contains_key(ORIGIN) {
+        return error(StatusCode::FORBIDDEN, "origin not allowed");
+    }
+    if !state
+        .config
+        .accepts(headers.get(AUTHORIZATION).map(HeaderValue::as_bytes))
+    {
+        return unauthorized();
+    }
+    if let Some(version) = headers.get("mcp-protocol-version")
+        && !VERSIONS.iter().any(|known| version == known)
+    {
+        return error(StatusCode::BAD_REQUEST, "unsupported MCP-Protocol-Version");
+    }
+    let (body, _permit) = match read_request(state, request).await {
+        Ok(read) => read,
+        Err(reply) => return reply,
+    };
+    match parse_message(&body) {
+        Err(Invalid::Json) => failure(
+            StatusCode::BAD_REQUEST,
+            &Value::Null,
+            PARSE_ERROR,
+            "parse error",
+        ),
+        Err(Invalid::Request) => failure(
+            StatusCode::BAD_REQUEST,
+            &Value::Null,
+            INVALID_REQUEST,
+            "invalid request",
+        ),
+        Ok(Message::Notification | Message::Response) => {
+            let mut reply = Response::new(Full::default());
+            *reply.status_mut() = StatusCode::ACCEPTED;
+            reply
+        }
+        Ok(Message::Request { id, method, params }) => dispatch(state, &id, &method, params).await,
+    }
+}
+
+fn valid_id(id: &Value) -> bool {
+    match id {
+        Value::String(text) => text.len() <= MAX_ID_BYTES,
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        _ => false,
+    }
+}
+
+fn parse_message(body: &[u8]) -> Result<Message, Invalid> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| Invalid::Json)?;
+    let Value::Object(mut object) = value else {
+        return Err(Invalid::Request);
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(Invalid::Request);
+    }
+    let id = object.remove("id");
+    if id.as_ref().is_some_and(|id| !valid_id(id)) {
+        return Err(Invalid::Request);
+    }
+    match object.remove("method") {
+        None => {
+            let outcomes = ["result", "error"]
+                .iter()
+                .filter(|key| object.contains_key(**key))
+                .count();
+            if id.is_some() && outcomes == 1 {
+                Ok(Message::Response)
+            } else {
+                Err(Invalid::Request)
+            }
+        }
+        Some(Value::String(method)) => {
+            let params = match object.remove("params") {
+                None => Map::new(),
+                Some(Value::Object(params)) => params,
+                Some(_) => return Err(Invalid::Request),
+            };
+            Ok(match id {
+                Some(id) => Message::Request { id, method, params },
+                None => Message::Notification,
+            })
+        }
+        Some(_) => Err(Invalid::Request),
+    }
+}
+
+fn negotiate(requested: &str) -> &'static str {
+    VERSIONS
+        .into_iter()
+        .find(|known| *known == requested)
+        .unwrap_or(VERSIONS[0])
+}
+
+fn success<T: Serialize>(id: &Value, result: T) -> Reply {
+    let body = serde_json::to_vec(&Success {
+        jsonrpc: "2.0",
+        id,
+        result,
+    });
+    json(StatusCode::OK, body.unwrap_or_default())
+}
+
+fn failure(status: StatusCode, id: &Value, code: i32, message: &str) -> Reply {
+    let body = json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}});
+    json(status, body.to_string().into_bytes())
+}
+
+fn invalid_params(id: &Value, message: &str) -> Reply {
+    failure(StatusCode::OK, id, INVALID_PARAMS, message)
+}
+
+async fn dispatch<S: LogStore>(
+    state: &State<S>,
+    id: &Value,
+    method: &str,
+    mut params: Map<String, Value>,
+) -> Reply {
+    match method {
+        "initialize" => match params.get("protocolVersion").and_then(Value::as_str) {
+            Some(requested) => success(
+                id,
+                json!({
+                    "protocolVersion": negotiate(requested),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "tinyobserve", "version": env!("CARGO_PKG_VERSION")},
+                }),
+            ),
+            None => invalid_params(id, "protocolVersion must be a string"),
+        },
+        "ping" => success(id, json!({})),
+        "tools/list" => success(id, json!({"tools": [tool()]})),
+        "tools/call" => {
+            if params.get("name").and_then(Value::as_str) != Some(TOOL) {
+                return invalid_params(id, "unknown tool");
+            }
+            let arguments = match params.remove("arguments") {
+                None => Map::new(),
+                Some(Value::Object(arguments)) => arguments,
+                Some(_) => return invalid_params(id, "arguments must be an object"),
+            };
+            let encoded = serde_json::to_vec(&arguments).unwrap_or_default();
+            let reply = search_logs(state, &encoded).await;
+            let is_error = reply.status() != StatusCode::OK;
+            let Ok(collected) = reply.into_body().collect().await;
+            let body = collected.to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            success(
+                id,
+                ToolResult {
+                    content: [Text {
+                        r#type: "text",
+                        text: &text,
+                    }],
+                    is_error,
+                },
+            )
+        }
+        _ => failure(StatusCode::OK, id, METHOD_NOT_FOUND, "method not found"),
+    }
+}
+
+fn tool() -> Value {
+    let nanos = json!({"oneOf": [
+        {"type": "integer", "minimum": 0},
+        {"type": "string", "pattern": "^[0-9]+$"},
+    ]});
+    json!({
+        "name": TOOL,
+        "description": "Search logs, newest first. Takes the same fields and returns the same response as POST /api/logs/search. Times are nanoseconds since the Unix epoch, as integers or decimal strings. Pass next_cursor back as cursor to read the next page. Models do not know the current time, so compute it.",
+        "annotations": {"readOnlyHint": true},
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["start_unix_nano", "end_unix_nano"],
+            "properties": {
+                "start_unix_nano": nanos,
+                "end_unix_nano": nanos,
+                "service": {"type": ["string", "null"]},
+                "text": {"type": ["string", "null"]},
+                "min_severity": {"enum": ["trace", "debug", "info", "warn", "error", "fatal", null]},
+                "attributes": {
+                    "type": "object",
+                    "additionalProperties": {"type": ["string", "number", "boolean"]},
+                },
+                "limit": {"type": ["integer", "null"], "minimum": 1},
+                "cursor": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$"},
+            },
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(body: &str) -> &'static str {
+        match parse_message(body.as_bytes()) {
+            Ok(Message::Request { .. }) => "request",
+            Ok(Message::Notification) => "notification",
+            Ok(Message::Response) => "response",
+            Err(Invalid::Json) => "json",
+            Err(Invalid::Request) => "invalid",
+        }
+    }
+
+    #[test]
+    fn messages_are_classified() {
+        let long = format!(
+            r#"{{"jsonrpc":"2.0","id":"{}","method":"ping"}}"#,
+            "x".repeat(300)
+        );
+        let table = [
+            (r#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#, "request"),
+            (r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, "request"),
+            (r#"{"jsonrpc":"2.0","method":"ping"}"#, "notification"),
+            (r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, "response"),
+            (r#"{"jsonrpc":"2.0","id":1,"error":{}}"#, "response"),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{}}"#,
+                "invalid",
+            ),
+            (r#"{"jsonrpc":"2.0","id":1}"#, "invalid"),
+            ("{nope", "json"),
+            (r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, "invalid"),
+            (r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#, "invalid"),
+            (r#"{"jsonrpc":"2.0","id":1,"method":5}"#, "invalid"),
+            (r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#, "invalid"),
+            (r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#, "invalid"),
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[]}"#,
+                "invalid",
+            ),
+            (&long, "invalid"),
+        ];
+        for (body, expected) in table {
+            assert_eq!(kind(body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn versions_are_negotiated() {
+        assert_eq!(negotiate("2025-06-18"), "2025-06-18");
+        assert_eq!(negotiate("1999-01-01"), "2025-11-25");
+    }
+}
