@@ -1,0 +1,35 @@
+title = "Checkout"
+range = "1h"
+
+[variable]
+attribute = "deployment.environment"
+values = ["production", "staging"]
+
+[[panels]]
+kind = "timeseries"
+title = "Checkout latency"
+
+[panels.query]
+metric = "checkout.latency"
+aggregation = "avg"
+by = ["http.route"]
+
+[[panels]]
+kind = "value"
+title = "Checkout latency, whole range"
+
+[panels.query]
+metric = "checkout.latency"
+aggregation = "avg"
+
+[panels.thresholds]
+warn = 0.5
+critical = 1
+
+[[panels]]
+kind = "logs"
+title = "Checkout errors"
+
+[panels.query]
+service = "checkout"
+min_severity = "error"

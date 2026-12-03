@@ -1,0 +1,34 @@
+import { expect, test } from "@playwright/test";
+import { signIn } from "./sign-in.js";
+
+test("show a metric's tags", async ({ page }) => {
+  await signIn(page, "/metrics");
+  await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
+  await page.getByRole("button", { name: "Show chart" }).click();
+
+  const tags = page.getByRole("region", { name: "Tags" });
+  await expect(tags).toContainText("2 Series of checkout.latency in this time range");
+  await expect(tags).toContainText("deployment.environment");
+  await expect(tags).toContainText("http.route");
+});
+
+test("restore the URL and cap the lines", async ({ page }) => {
+  await signIn(page, "/metrics");
+  await page.goto("/metrics?range=1h&name=queue.depth&agg=max&by=queue");
+  await expect(page.getByLabel("Metric", { exact: true })).toHaveValue("queue.depth");
+  await expect(page.getByLabel("Group by")).toHaveValue("queue");
+  await expect(page.getByLabel("Aggregation")).toHaveValue("max");
+  await expect(page.getByRole("status").first()).toContainText("Showing 8 of 9 lines");
+
+  const chart = page.getByRole("img", { name: /Chart of queue\.depth/ });
+  await chart.hover({ position: { x: 200, y: 60 } });
+  await expect(page.getByText(/^At \d{2}:\d{2}/)).toBeVisible();
+
+  await page.getByText("1 more line").click();
+  const extra = page.getByRole("checkbox", { name: /^queue=q1 / });
+  await extra.click();
+  await expect(page.getByRole("status").first()).toContainText(
+    "Up to 8 lines at once. Uncheck one first.",
+  );
+  await expect(extra).not.toBeChecked();
+});
