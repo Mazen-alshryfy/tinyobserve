@@ -207,7 +207,14 @@ window.routeDashboards = (() => {
     const response = await fetchPanel(p, "/api/metrics/query", request, signal, "query");
     if (typeof response === "string") return response;
     const data = await response.json();
-    const metrics = await Promise.race([win.units, new Promise((done) => setTimeout(() => done([]), UNITS_WAIT_MS))]);
+    let timer, stop;
+    const metrics = await Promise.race([win.units, new Promise((done) => {
+      stop = () => done([]);
+      timer = setTimeout(stop, UNITS_WAIT_MS);
+      signal.addEventListener("abort", stop);
+    })]);
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
     if (signal.aborted) return "aborted";
     if (!data.groups.length) {
       const range = between(nanos(win.start), nanos(win.end));
@@ -344,10 +351,15 @@ window.routeDashboards = (() => {
     summarize();
   }
 
+  function discard() {
+    for (const p of cards) p.chart?.destroy();
+    cards = [];
+  }
+
   async function runAll(signal) {
     let next = 0;
     const worker = async () => {
-      while (next < cards.length) await runPanel(cards[next++], signal);
+      while (!signal.aborted && next < cards.length) await runPanel(cards[next++], signal);
     };
     await Promise.all(Array.from({ length: PARALLEL }, worker));
     if (!signal.aborted) summarize();
@@ -418,7 +430,7 @@ window.routeDashboards = (() => {
     const title = $("dashboards-title");
     controller?.abort();
     opened = null;
-    cards = [];
+    discard();
     $("dashboard-var")?.parentNode.remove();
     body.panel.hidden = body.notice.hidden = body.form.hidden = body.grid.hidden = true;
     body.list.hidden = name !== null;
@@ -500,7 +512,7 @@ window.routeDashboards = (() => {
     controller?.abort();
     dashboards = null;
     opened = null;
-    cards = [];
+    discard();
     if (built) {
       body.list.replaceChildren();
       body.grid.replaceChildren();
