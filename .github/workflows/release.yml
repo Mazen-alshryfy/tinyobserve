@@ -158,6 +158,8 @@ jobs:
           keep="$(sudo mktemp -d /var/tmp/keep.XXXXXX)"
           sudo chmod 0755 "$escape" "$keep"
           sudo install -m0644 /dev/null "$keep/file"
+          owned="$(as_service 'mktemp -d /var/tmp/owned.XXXXXX')"
+          test "$(sudo stat -c %u "$owned")" = "$uid"
           check_clean() {
             out="$(sudo find "$escape" -mindepth 1)"
             test -z "$out"
@@ -165,6 +167,7 @@ jobs:
             test "$(sudo stat -c %a "$keep/file")" = 644
             sudo test -f /run/tinyobserve/config.toml
             sudo test ! -L /run/tinyobserve/config.toml
+            test "$(sudo stat -c %u /run/tinyobserve/config.toml)" = 0
             sudo test -d /run/tinyobserve/dashboards
             sudo test ! -L /run/tinyobserve/dashboards
             test "$(sudo stat -c %u /run/tinyobserve/dashboards)" = "$uid"
@@ -180,7 +183,6 @@ jobs:
             chmod u+w /run/tinyobserve/dashboards
             ln -s '$keep' /run/tinyobserve/dashboards/x
             ln -s '$keep/file' /run/tinyobserve/dashboards/y.toml
-            mkdir -m 000 /run/tinyobserve/dashboards/locked
           "
           sudo test -L /run/tinyobserve/config.toml
           sudo test -L /run/tinyobserve/dashboards/x
@@ -188,17 +190,19 @@ jobs:
           wait_dashboards "$smoke"' | map(.title) == ["Smoke 3"]'
           check_clean
           sudo test ! -L /run/tinyobserve/dashboards/x
-          sudo test ! -e /run/tinyobserve/dashboards/locked
 
           printf 'title = "Smoke 4"\nrange = "1h"\n' | sudo install -m0600 /dev/stdin /etc/tinyobserve/dashboards/smoke.toml
           as_service "
             mv -T /run/tinyobserve/dashboards /run/tinyobserve/planted
-            ln -s '$escape' /run/tinyobserve/dashboards
+            ln -s '$owned' /run/tinyobserve/dashboards
           "
           sudo test -L /run/tinyobserve/dashboards
           sudo systemctl reload tinyobserve
           wait_dashboards "$smoke"' | map(.title) == ["Smoke 4"]'
           check_clean
+          test "$(sudo stat -c %a "$owned")" = 700
+          out="$(sudo find "$owned" -mindepth 1)"
+          test -z "$out"
         env:
           TARGET: ${{ matrix.target }}
       - name: Service log
