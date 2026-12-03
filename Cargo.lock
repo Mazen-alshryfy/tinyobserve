@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve-alerting"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "http",
  "serde",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve-alerting-ntfy"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "http",
  "http-body-util",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve-alerting-sqlite"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "rusqlite",
  "tinyobserve-alerting",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve-alerting-webhook"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "http",
  "http-body-util",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve-telemetry"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve-telemetry-api"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve-telemetry-otlp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "http-body-util",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve-telemetry-sqlite"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "libc",
  "prost",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "tinyobserve-telemetry-ui"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "tokio"
