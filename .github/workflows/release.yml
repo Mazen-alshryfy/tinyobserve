@@ -115,6 +115,39 @@ jobs:
           test "$state" = active
           wait_ready
           post_record
+
+          dashboards() {
+            curl --silent --show-error --fail --request POST \
+              --header "Authorization: Bearer $api" \
+              --header 'Content-Type: application/json' \
+              http://127.0.0.1:8080/api/dashboards
+          }
+          wait_dashboards() {
+            for _ in $(seq 20); do
+              if dashboards | jq -e "$1" >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            dashboards
+            return 1
+          }
+          smoke='[.dashboards[] | select(.name == "smoke")]'
+          sudo install -d -m0700 /etc/tinyobserve/dashboards
+          printf 'title = "Smoke"\nrange = "1h"\n' | sudo install -m0600 /dev/stdin /etc/tinyobserve/dashboards/smoke.toml
+          sudo systemctl reload tinyobserve
+          wait_dashboards "$smoke"' | map(.title) == ["Smoke"]'
+          test "$(sudo stat -c %a /run/tinyobserve/dashboards/smoke.toml)" = 444
+          test "$(sudo stat -c %a /run/tinyobserve/dashboards)" = 555
+
+          printf 'title = "Smoke 2"\nrange = "1h"\n' | sudo install -m0600 /dev/stdin /etc/tinyobserve/dashboards/smoke.toml
+          sudo systemctl reload tinyobserve
+          wait_dashboards "$smoke"' | map(.title) == ["Smoke 2"]'
+
+          sudo rm /etc/tinyobserve/dashboards/smoke.toml
+          sudo systemctl reload tinyobserve
+          wait_dashboards "$smoke"' | length == 0'
+          test ! -e /run/tinyobserve/dashboards/smoke.toml
         env:
           TARGET: ${{ matrix.target }}
       - name: Service log
