@@ -77,6 +77,12 @@ disk_cap_percent = 80
 #metric = "http.server.request.duration"
 #aggregation = "p95"
 #
+## Colour the number: warn and critical, at least one. Use worse = "lower" when less is bad.
+#[dashboards.panels.thresholds]
+#warn = 0.5
+#critical = 1
+##worse = "lower"
+#
 #[[dashboards.panels]]
 #kind = "logs"
 #title = "timonier errors"

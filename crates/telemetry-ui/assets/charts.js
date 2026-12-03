@@ -13,9 +13,10 @@ window.makeChart = (() => {
 
   function fmt(value, unit) {
     if (value === null) return "no value";
-    const a = Math.abs(value);
+    const r = Number(value.toPrecision(3));
+    const a = Math.abs(r);
     const [div, prefix] = a >= 1e9 ? [1e9, "G"] : a >= 1e6 ? [1e6, "M"] : a >= 1e4 ? [1e3, "k"] : [1, ""];
-    return [Number((value / div).toPrecision(3)), prefix, unit].filter((part) => part !== "").join(" ");
+    return [Number((r / div).toPrecision(3)), prefix, unit].filter((part) => part !== "").join(" ");
   }
 
   function unitLabel(unit, agg) {

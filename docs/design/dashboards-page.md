@@ -277,6 +277,161 @@ Hints for the architect: the `Panel` enum and `validate_dashboards` in `telemetr
 1. Not blocking, but it touches the success signal. "timonier's error count over the range" has no direct aggregation. For a counter, `rate` gives the average per second over the range and `last` gives the running total since the counter started. Neither is "errors in the last 6 hours". Accept `rate` for now, or add an `increase` aggregation in its own story?
 2. Not blocking. All Groups show, up to the API's 100. Cap the tiles (for example at 8, like chart lines) only if a real Dashboard needs it.
 
+## Thresholds on value tiles
+
+Story #185, "Colour a Dashboard number by thresholds". A `value` Panel may set thresholds next to its `query`. Each tile then shows a level, OK, Warning or Critical, as a text label and a coloured bar. Everything not said here works as in "Value tiles". Thresholds on `timeseries` Panels are out of scope.
+
+### Job
+
+When I glance at a Dashboard, I want each number to tell me if it is fine or not, so I can spot a problem without knowing the healthy range of every metric by heart.
+
+### Config shape
+
+Two named limits and a direction, next to `query` in the Panel:
+
+```toml
+[[dashboards.panels]]
+kind = "value"
+title = "Latency p95"
+
+[dashboards.panels.query]
+metric = "http.server.request.duration"
+aggregation = "p95"
+
+[dashboards.panels.thresholds]
+warn = 0.5
+critical = 1
+# worse = "lower"   for a number where less is bad, like free disk
+```
+
+The definitions endpoint returns it as is: `"thresholds": {"warn": 0.5, "critical": 1, "worse": "higher"}`, with `worse` filled in when the config leaves it out.
+
+- `warn` and `critical` are numbers in the unit of the raw query result, before any `k`, `M` or `G` prefix: seconds for the example above, per second for `rate`. Both are optional, but at least one must be set.
+- `worse` is `"higher"` (the default) or `"lower"`.
+- `validate_dashboards` rejects these at startup, with a message that names the Dashboard and the Panel:
+  - `thresholds` on a `timeseries` Panel.
+  - `thresholds` with neither `warn` nor `critical`.
+  - A limit that is not finite.
+  - With both set: `warn >= critical` when `worse = "higher"`, or `warn <= critical` when `worse = "lower"`.
+
+### Semantics
+
+The browser compares the raw value of each tile, not the rounded number it shows.
+
+| `worse` | Critical | Warning | OK |
+|---|---|---|---|
+| `"higher"` | value `>= critical` | value `>= warn` | otherwise |
+| `"lower"` | value `<= critical` | value `<= warn` | otherwise |
+
+- A limit counts as crossed when the value reaches it, so with `critical = 1` the value `1` is Critical.
+- With only `warn` set, a tile is OK or Warning. With only `critical`, it is OK or Critical.
+- Neutral: a Panel with no `thresholds` shows its tiles as today, with no label and no bar. A tile whose value is `null` ("No data") has no level. A Panel with no data has no tile, so no level either.
+- Every tile of a grouped Panel gets its own level from the same limits.
+
+### Tile visual states
+
+```
++-- li.tile.tile-critical --+
+|| route=/orders            |   group label, only with `by`
+|| Critical                 |   level label
+|| 1.18 s                   |   number, then unit
++---------------------------+
+ ^ bar: inset 0.25rem on the left, in the level colour
+```
+
+| State | Class on `li.tile` | Level label | Bar |
+|---|---|---|---|
+| Neutral (no thresholds, or `null` value) | none | none | none |
+| OK | `tile-ok` | "OK" in `--color-ok` | `--color-ok` |
+| Warning | `tile-warn` | "Warning" in `--color-sev-warn` | `--color-sev-warn` |
+| Critical | `tile-critical` | "Critical" in `--color-sev-error` | `--color-sev-error` |
+
+- Level label: `<span class="tile-level">` after the group label and before the value, `--text-small`, `--weight-bold`, `--font-sans`, sentence case. It is real text, not an icon, so the README rule "text labels instead of icons" holds.
+- Bar: `box-shadow: inset var(--space-1) 0 0 <level token>` on the tile. A box shadow takes no space, so neutral and level tiles keep the same padding and their numbers line up. Do not give neutral tiles a transparent border: forced colours would paint it.
+- The number and unit keep `--color-text` and `--color-text-muted`. Only the label and the bar carry colour, so the number keeps its 15.2 / 13.3 contrast.
+- The tile background stays `--color-surface` in every state. No tinted backgrounds, which would need their own contrast pairs.
+- Loading, error and no-data states of the card are unchanged. On a range change the old tiles keep their level at `opacity: 0.6` until the new values replace them.
+- Focus and disabled: tiles have no control, so nothing new.
+
+### Tokens
+
+One new token in `README.md`: `--color-ok`, light `#17753a`, dark `#6dd58c`. The severity tokens give amber and red. `--color-series-6` (lime) is not reused: series colours mean "slot N", not "fine".
+
+| Pair (on the tile's `--color-surface`) | Light | Dark | Needs |
+|---|---|---|---|
+| `--color-ok` "OK" | 5.2 | 9.0 | 4.5 |
+| `--color-sev-warn` "Warning" | 6.2 | 8.8 | 4.5 |
+| `--color-sev-error` "Critical" | 5.9 | 7.2 | 4.5 |
+| The same three as the bar (UI component) | 5.2 / 6.2 / 5.9 | 9.0 / 8.8 / 7.2 | 3 |
+
+Measured with WCAG 2.1 relative luminance against `--color-surface` (`#f3f4f6` light, `#1d2026` dark). Also used: `--space-1`, `--text-small`, `--weight-bold`, `--font-sans`.
+
+### Forced colours and high contrast
+
+- With `forced-colors: active` (Windows high contrast), the browser drops the box shadow and paints the label in the system text colour. The level stays readable from the label text alone. No `forced-colors` rule is needed and none is added.
+- Do not set `forced-color-adjust: none` on tiles.
+
+### Accessibility
+
+- A screen reader reads a tile in order: group label, level, value. For example "route=/orders", "Critical", "1.18 s".
+- Tiles are still not live regions. The page status line, written once per load, adds the count of tiles not OK when there is one: "3 panels, last 6 hours. 1 critical, 2 warning. Times are in Europe/Paris." With no Warning or Critical tile it reads as today.
+- Colour is never the only cue: each level has its own word.
+
+### Number formatting fix
+
+A value just under 10,000 that rounds up must show `10 k`, not `10000`. Today `9999.6` rounds to `10000` in the tile path for 1,000 to 9,999. `fmt` has the same flaw: it picks the `k`, `M`, `G` prefix from the unrounded value, so `999999` shows `1000 k` in charts and tiles. Fix it in `fmt`: round to 3 significant digits first, then pick the prefix from the rounded value. The tile path rounds to a whole number first and uses `fmt` when the result is 10,000 or more.
+
+| Value | Shows |
+|---|---|
+| 9999.4 | `9999` |
+| 9999.6 | `10 k` |
+| 999999 | `1 M` (tiles and charts) |
+| 1234 | `1234` |
+| 12345 | `12.3 k` |
+
+### Copy
+
+| Element | Text |
+|---|---|
+| Level labels | OK, Warning, Critical |
+| Status line addition | "{n} critical, {m} warning." Leave out a part that is 0. |
+| Config errors (prefixed with the Dashboard name and Panel number) | "thresholds are only allowed on value panels" / "thresholds need warn or critical" / "warn must be below critical when higher is worse" / "warn must be above critical when lower is worse" / "warn and critical must be finite numbers" |
+
+### Verifying dark mode and forced colours
+
+Contrast numbers are not enough; look at the tiles. Use a config with three value Panels whose limits put one tile in each level, plus one Panel without thresholds. Then:
+
+1. In Playwright, call `page.emulateMedia({ colorScheme: "dark" })` and take a screenshot of the tile row. Repeat with `"light"`.
+2. Call `page.emulateMedia({ forcedColors: "active" })` (Chromium) and check that each level label is still readable and the neutral tile has no bar or border.
+3. By hand: Chrome DevTools, Rendering panel, "Emulate CSS media feature prefers-color-scheme" and "Emulate CSS media feature forced-colors".
+
+The `design-reviewer` runs steps 1 and 2 and attaches the screenshots to the PR.
+
+### Affected surfaces
+
+Hints for the architect: `Panel::Value` and `validate_dashboards` in `telemetry`'s `dashboard` module (a `thresholds` field on value Panels only, so `Value` probably stops sharing `TimeseriesPanel`), `deploy/config.example.toml` and `docs/install.md` (example), `dashboards.js` (`KINDS.value`: level per tile, status line counts), `dashboards.css` (`.tile-level`, three level classes), `app.css` (`--color-ok` in both themes), `charts.js` (`fmt`), `README.md` (token and contrast rows, done with this spec).
+
+### UI acceptance criteria
+
+1. A value Panel without `thresholds` looks as it did before this story: no label, no bar.
+2. With `warn = 0.5`, `critical = 1`: `0.4` shows "OK" with a green bar, `0.5` "Warning" with an amber bar, `1` and `3` "Critical" with a red bar.
+3. With `worse = "lower"`, `warn = 20`, `critical = 5`: `30` is OK, `20` Warning, `5` Critical.
+4. Each tile of a grouped Panel has its own level. A `null` tile shows "No data" and no level.
+5. The level label sits between the group label and the number and is read in that order by a screen reader.
+6. Light and dark screenshots show the label colours and bars from the token table.
+7. With forced colours on, every level is still identifiable from its text, and no neutral tile shows a border.
+8. `9999.6` shows `10 k`, `9999.4` shows `9999`, `999999` shows `1 M`.
+9. A config with `thresholds` on a `timeseries` Panel, or with `warn` and `critical` in the wrong order, fails at startup with the message above.
+10. The status line reports Critical and Warning counts once per load.
+11. The asset tests pass (budget, no `innerHTML`, no inline style, no em dash).
+
+### Open questions
+
+1. Stakeholder call, blocking only the config shape. Proposed: two named limits, `warn` and `critical`, plus `worse = "higher" | "lower"`. The alternative is an ordered list of steps (Grafana style), which allows more levels and bands like "bad if too high or too low". Two limits cover the brief, and steps can be added later without breaking this shape.
+2. Not blocking. Levels compare the raw value, so with `critical = 1` a value of `0.9996` shows `1` but is OK. Proposed: keep the raw comparison, it is the true value.
+3. Not blocking. The tile does not show the limits. A hint like "Critical at 1 s or more" would help a new reader but adds text to every tile. Proposed: leave it out.
+4. Not blocking. "OK" shows on every tile that has thresholds. Proposed: keep it, so "has thresholds and is fine" differs from "has no thresholds".
+
 ## Page states
 
 | State | What the user sees | Status line | Focus |
@@ -363,7 +518,7 @@ Hints for the architect to verify:
 
 ## Out of scope
 
-Thresholds (#185, see "Room for #185 thresholds"), the Variable (#186, see "Variable" below), auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels and a Variable control in the range row. The `logs` Panel is specified below (story #184).
+Thresholds on `timeseries` Panels, the Variable (#186, see "Variable" below), auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels and a Variable control in the range row. The `logs` Panel is specified below (story #184).
 
 ## Logs Panel
 

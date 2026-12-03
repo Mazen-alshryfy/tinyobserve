@@ -818,6 +818,11 @@ title = "Latency p95, whole range"
 metric = "http.server.request.duration"
 aggregation = "p95"
 
+[dashboards.panels.thresholds]
+warn = 0.5
+critical = 1
+# worse = "lower"   for a number where less is bad, like free disk
+
 [[dashboards.panels]]
 kind = "logs"
 title = "timonier errors"
@@ -830,6 +835,8 @@ min_severity = "error"
 The `[dashboards.variable]` table is optional. It has one `attribute` and a non-empty list of `values`, and the first value is the default. The page shows the values in a dropdown and keeps the choice in the URL as `var`. Every Panel, and its "Open in Logs" link, gets the filter. Startup is refused for an empty attribute, empty or repeated values, and a Panel whose `query.attributes` already sets the Variable's attribute; the message names the Panel.
 
 A `value` Panel takes the same fields as a `timeseries` Panel. Its number follows the aggregation: `rate` is the average per second over the range, and `sum` is the total.
+
+A `value` Panel can also set `thresholds`. The keys are `warn` and `critical` (set at least one) and `worse`, which is `"higher"` (the default) or `"lower"`. The limits are in the unit of the raw query result, seconds in the example and per second for `rate`, before any `k`, `M` or `G` prefix. A value that reaches a limit counts as crossing it. The tile shows OK, Warning or Critical as text and as a coloured bar. Startup is refused, with a message that names the setting, for `thresholds` on a `timeseries` Panel, for neither limit, for a limit that is not finite, and for limits in the wrong order: `warn` must be below `critical` when higher is worse, and above it when lower is worse.
 
 An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. An invalid Dashboard in a reload keeps the previous Dashboards and logs the same setting. To apply a change to a Dashboard, run `sudo systemctl reload tinyobserve`.
 
