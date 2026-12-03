@@ -785,7 +785,11 @@ On a manual install, fetch the new unit file from the release when you upgrade, 
 
 ### Dashboards
 
-A Dashboard is a named list of Panels that you define in the config file. Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. The `kind` is `timeseries` (a chart) or `value` (one number per Group over the whole range, with the metric's unit). The query has a `metric` and an `aggregation` (the values of a metric Monitor), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
+A Dashboard is a named list of Panels that you define in the config file. Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. The `kind` is `timeseries` (a chart), `value` (one number per Group over the whole range, with the metric's unit) or `logs` (the newest matching log lines).
+
+A `timeseries` or `value` query has a `metric` and an `aggregation` (the values of a metric Monitor), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
+
+A `logs` query has only optional settings: `service`, `min_severity` (one of `trace`, `debug`, `info`, `warn`, `error` or `fatal`), `text` and `attributes`. It has no `by` and no step. The Panel shows the 20 newest matching lines and links to the Logs page.
 
 ```toml
 [[dashboards]]
@@ -809,6 +813,14 @@ title = "Latency p95, whole range"
 [dashboards.panels.query]
 metric = "http.server.request.duration"
 aggregation = "p95"
+
+[[dashboards.panels]]
+kind = "logs"
+title = "timonier errors"
+
+[dashboards.panels.query]
+service = "timonier"
+min_severity = "error"
 ```
 
 A `value` Panel takes the same fields as a `timeseries` Panel. Its number follows the aggregation: `rate` is the average per second over the range, and `sum` is the total.

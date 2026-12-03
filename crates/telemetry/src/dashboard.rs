@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{Aggregation, Scalar};
+use crate::{Aggregation, Scalar, Severity};
 
 /// A named page of Panels defined in the config file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +51,8 @@ pub enum TimeRange {
 pub enum Panel {
     /// A metric drawn as lines over time.
     Timeseries(TimeseriesPanel),
+    /// The newest log lines that match a filter.
+    Logs(LogsPanel),
     /// One number per Group over the whole time range.
     Value(TimeseriesPanel),
 }
@@ -81,6 +83,31 @@ pub struct PanelQuery {
     pub attributes: BTreeMap<String, Scalar>,
 }
 
+/// The newest log lines that match a filter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogsPanel {
+    /// Heading of the Panel.
+    pub title: Option<String>,
+    /// Which log lines the Panel lists.
+    pub query: LogPanelQuery,
+}
+
+/// The filter of a logs Panel; every setting is optional.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogPanelQuery {
+    /// Service name.
+    pub service: Option<String>,
+    /// Lowest severity shown.
+    pub min_severity: Option<Severity>,
+    /// Case-insensitive substring the body must contain.
+    pub text: Option<String>,
+    /// Filters as scalar key-value pairs.
+    #[serde(default)]
+    pub attributes: BTreeMap<String, Scalar>,
+}
+
 /// A Dashboard setting that the config refuses; names the setting and the problem, never a value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("dashboards[{index}].{field} {problem}")]
@@ -90,7 +117,7 @@ pub struct DashboardError {
     problem: &'static str,
 }
 
-/// Checks the Dashboards of a config: names are unique and not empty, titles and metrics are not empty.
+/// Checks the Dashboards of a config: names are unique and not empty, Panel titles, metrics and logs services are not empty.
 ///
 /// # Errors
 /// Returns the first setting that is refused.
@@ -114,22 +141,36 @@ pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardErro
             return Err(refuse("title".into(), "must not be empty"));
         }
         for (j, panel) in dashboard.panels.iter().enumerate() {
-            let (Panel::Timeseries(panel) | Panel::Value(panel)) = panel;
-            if panel.title.as_deref() == Some("") {
-                return Err(refuse(format!("panels[{j}].title"), "must not be empty"));
-            }
-            if panel.query.metric.is_empty() {
-                return Err(refuse(
-                    format!("panels[{j}].query.metric"),
-                    "must not be empty",
-                ));
-            }
-            let by = &panel.query.by;
-            if let Some(k) = (0..by.len()).find(|&k| by[..k].contains(&by[k])) {
-                return Err(refuse(
-                    format!("panels[{j}].query.by[{k}]"),
-                    "repeats an earlier entry",
-                ));
+            match panel {
+                Panel::Timeseries(panel) | Panel::Value(panel) => {
+                    if panel.title.as_deref() == Some("") {
+                        return Err(refuse(format!("panels[{j}].title"), "must not be empty"));
+                    }
+                    if panel.query.metric.is_empty() {
+                        return Err(refuse(
+                            format!("panels[{j}].query.metric"),
+                            "must not be empty",
+                        ));
+                    }
+                    let by = &panel.query.by;
+                    if let Some(k) = (0..by.len()).find(|&k| by[..k].contains(&by[k])) {
+                        return Err(refuse(
+                            format!("panels[{j}].query.by[{k}]"),
+                            "repeats an earlier entry",
+                        ));
+                    }
+                }
+                Panel::Logs(panel) => {
+                    if panel.title.as_deref() == Some("") {
+                        return Err(refuse(format!("panels[{j}].title"), "must not be empty"));
+                    }
+                    if panel.query.service.as_deref() == Some("") {
+                        return Err(refuse(
+                            format!("panels[{j}].query.service"),
+                            "must not be empty",
+                        ));
+                    }
+                }
             }
         }
     }
@@ -222,7 +263,7 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(found[1].panels.is_empty());
         let Panel::Timeseries(panel) = &found[0].panels[0] else {
-            panic!("timeseries")
+            panic!("expected a timeseries Panel");
         };
         assert_eq!(panel.title.as_deref(), Some("Rate"));
         assert_eq!(panel.query.aggregation, Aggregation::P95);
@@ -277,6 +318,105 @@ mod tests {
         assert!(err.starts_with("dashboards[0] unknown variant"), "{err}");
     }
 
+    const LOGS: &str = "[[dashboards.panels]]\nkind = \"logs\"\n";
+
+    #[test]
+    fn a_logs_panel_parses() {
+        let text = format!(
+            "{HEAD}{LOGS}title = \"errors\"\n[dashboards.panels.query]\nservice = \"timonier\"\n\
+             min_severity = \"error\"\ntext = \"boom\"\n\
+             [dashboards.panels.query.attributes]\n\"http.route\" = \"/api/orders\"\n"
+        );
+        let found = parse(&text).unwrap();
+        let Panel::Logs(panel) = &found[0].panels[0] else {
+            panic!("expected a logs Panel");
+        };
+        assert_eq!(panel.title.as_deref(), Some("errors"));
+        assert_eq!(panel.query.service.as_deref(), Some("timonier"));
+        assert_eq!(panel.query.min_severity, Some(Severity::Error));
+        assert_eq!(panel.query.text.as_deref(), Some("boom"));
+        assert_eq!(
+            panel.query.attributes,
+            BTreeMap::from([(
+                "http.route".to_string(),
+                Scalar::String("/api/orders".into())
+            )])
+        );
+        assert_eq!(validate_dashboards(&found), Ok(()));
+    }
+
+    #[test]
+    fn a_minimal_logs_panel_parses() {
+        let found = parse(&format!("{HEAD}{LOGS}[dashboards.panels.query]\n")).unwrap();
+        let Panel::Logs(panel) = &found[0].panels[0] else {
+            panic!("expected a logs Panel");
+        };
+        assert_eq!(panel.title, None);
+        assert_eq!(panel.query.service, None);
+        assert_eq!(panel.query.min_severity, None);
+        assert_eq!(panel.query.text, None);
+        assert!(panel.query.attributes.is_empty());
+        assert_eq!(validate_dashboards(&found), Ok(()));
+    }
+
+    #[test]
+    fn a_logs_panel_rejects_bad_settings() {
+        let logs = format!("{LOGS}[dashboards.panels.query]\n");
+        for extra in [
+            "by = [\"x\"]\n",
+            "step_secs = 60\n",
+            "metric = \"m\"\n",
+            "min_severity = \"loud\"\n",
+            "[dashboards.panels.query.attributes]\nk = [1]\n",
+        ] {
+            rejected(&format!("{logs}{extra}"), "dashboards[0].panels[0]");
+        }
+    }
+
+    #[test]
+    fn a_logs_panel_is_validated() {
+        let logs = |title, service| Dashboard {
+            panels: vec![Panel::Logs(LogsPanel {
+                title,
+                query: LogPanelQuery {
+                    service,
+                    min_severity: None,
+                    text: None,
+                    attributes: BTreeMap::new(),
+                },
+            })],
+            ..dashboard("a", None)
+        };
+        assert_eq!(
+            refusal(&[logs(Some(String::new()), None)]),
+            "dashboards[0].panels[0].title must not be empty"
+        );
+        assert_eq!(
+            refusal(&[logs(None, Some(String::new()))]),
+            "dashboards[0].panels[0].query.service must not be empty"
+        );
+    }
+
+    #[test]
+    fn a_logs_panel_serializes_for_the_api() {
+        let panel = Panel::Logs(LogsPanel {
+            title: None,
+            query: LogPanelQuery {
+                service: Some("timonier".into()),
+                min_severity: Some(Severity::Error),
+                text: None,
+                attributes: BTreeMap::from([(
+                    "http.route".to_string(),
+                    Scalar::String("/api/orders".into()),
+                )]),
+            },
+        });
+        assert_eq!(
+            serde_json::to_string(&panel).unwrap(),
+            r#"{"kind":"logs","title":null,"query":{"service":"timonier","min_severity":"error","text":null,"attributes":{"http.route":"/api/orders"}}}"#
+        );
+    }
+
     fn dashboard(name: &str, panel: Option<PanelQuery>) -> Dashboard {
         Dashboard {
             name: name.into(),
@@ -317,7 +457,7 @@ mod tests {
         assert_eq!(refusal(&[d]), "dashboards[0].title must not be empty");
         let mut d = dashboard("a", Some(query()));
         let Panel::Timeseries(p) = &mut d.panels[0] else {
-            panic!("timeseries")
+            panic!("expected a timeseries Panel");
         };
         p.title = Some(String::new());
         assert_eq!(
