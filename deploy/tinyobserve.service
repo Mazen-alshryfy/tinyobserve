@@ -6,13 +6,15 @@ After=network-online.target
 
 [Service]
 Type=simple
-# DynamicUser cannot read /etc, so root copies the config at start and on every reload.
+# DynamicUser cannot read /etc, so root copies the config and dashboards directory at start and reload.
 # The + prefix runs these commands as root without the sandbox.
 RuntimeDirectory=tinyobserve
 RuntimeDirectoryMode=0700
 ExecStartPre=+/usr/bin/install -m 0444 /etc/tinyobserve/config.toml /run/tinyobserve/config.toml
+ExecStartPre=+/bin/sh -ec 'rm -rf /run/tinyobserve/dashboards; [ -d /etc/tinyobserve/dashboards ] || exit 0; install -d -m 0555 /run/tinyobserve/dashboards; for file in /etc/tinyobserve/dashboards/*.toml; do [ -f "$$file" ] || continue; install -m 0444 -T "$$file" "/run/tinyobserve/dashboards/$${file##*/}"; done'
 ExecStart=/usr/bin/tinyobserve --config /run/tinyobserve/config.toml
 ExecReload=+/usr/bin/install -m 0444 /etc/tinyobserve/config.toml /run/tinyobserve/config.toml
+ExecReload=+/bin/sh -ec 'rm -rf /run/tinyobserve/dashboards; [ -d /etc/tinyobserve/dashboards ] || exit 0; install -d -m 0555 /run/tinyobserve/dashboards; for file in /etc/tinyobserve/dashboards/*.toml; do [ -f "$$file" ] || continue; install -m 0444 -T "$$file" "/run/tinyobserve/dashboards/$${file##*/}"; done'
 ExecReload=+/usr/bin/systemctl kill --signal=HUP --kill-whom=main tinyobserve.service
 DynamicUser=yes
 StateDirectory=tinyobserve
