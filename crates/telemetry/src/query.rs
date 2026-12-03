@@ -94,6 +94,25 @@ pub enum QueryError {
     /// The read hit its time limit.
     #[error("storage read timed out")]
     TimedOut,
+    /// A summary lacks the requested quantile.
+    #[error("summary has no {wanted} quantile, it has {}", quantile_list(.available))]
+    MissingQuantile {
+        /// The quantile asked for.
+        wanted: f64,
+        /// Quantiles the summary has, in the order sent.
+        available: Vec<f64>,
+    },
+}
+
+fn quantile_list(quantiles: &[f64]) -> String {
+    if quantiles.is_empty() {
+        return "none".into();
+    }
+    quantiles
+        .iter()
+        .map(f64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Records per page when the caller gives no limit.
@@ -118,6 +137,8 @@ pub enum MetricNameKind {
     Counter,
     /// Distribution of recorded values.
     Histogram,
+    /// Summary with client-side quantiles.
+    Summary,
 }
 
 impl MetricNameKind {
@@ -129,6 +150,7 @@ impl MetricNameKind {
             Self::Counter => "counter",
             Self::UpDownCounter => "updowncounter",
             Self::Histogram => "histogram",
+            Self::Summary => "summary",
         }
     }
 }
