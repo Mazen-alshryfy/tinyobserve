@@ -777,7 +777,7 @@ Run:
 sudo systemctl reload tinyobserve
 ```
 
-This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section. The whole file is checked, so an error in any section fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors and Connectors stay in place.
+This copies the config again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section and the new `[[dashboards]]`. The whole file is checked, so an error in any section fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
 
 Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
 
@@ -825,7 +825,7 @@ min_severity = "error"
 
 A `value` Panel takes the same fields as a `timeseries` Panel. Its number follows the aggregation: `rate` is the average per second over the range, and `sum` is the total.
 
-An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. A change to a Dashboard needs `sudo systemctl restart tinyobserve`, because a reload does not apply it.
+An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. An invalid Dashboard in a reload keeps the previous Dashboards and logs the same setting. To apply a change to a Dashboard, run `sudo systemctl reload tinyobserve`.
 
 ## 8. Upgrade
 

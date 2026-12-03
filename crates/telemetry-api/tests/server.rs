@@ -255,7 +255,7 @@ fn start_with(
         search_timeout_secs,
         assets,
         alerts,
-        Vec::new(),
+        tokio::sync::watch::channel(Vec::new()).1,
     )
 }
 
@@ -264,7 +264,7 @@ fn start_with_dashboards(
     search_timeout_secs: u64,
     assets: Option<Assets>,
     alerts: impl Alerts,
-    dashboards: Vec<Dashboard>,
+    dashboards: tokio::sync::watch::Receiver<Vec<Dashboard>>,
 ) -> SocketAddr {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -1288,7 +1288,7 @@ fn alerts_that_never_answer_time_out() {
 const DASHBOARDS: &str = "/api/dashboards";
 const NO_DASHBOARDS: &[u8] = br#"{"dashboards":[]}"#;
 
-fn start_with_a_dashboard() -> SocketAddr {
+fn dashboard(name: &str) -> Dashboard {
     let panel = Panel::Timeseries(TimeseriesPanel {
         title: None,
         query: PanelQuery {
@@ -1298,20 +1298,49 @@ fn start_with_a_dashboard() -> SocketAddr {
             attributes: [("ok".to_string(), Scalar::Bool(true))].into(),
         },
     });
-    let dashboard = |name: &str| Dashboard {
+    Dashboard {
         name: name.into(),
         title: "T".into(),
         range: TimeRange::Hours6,
         variable: None,
-        panels: vec![panel.clone()],
-    };
-    start_with_dashboards(
+        panels: vec![panel],
+    }
+}
+
+fn start_with_live_dashboards() -> (SocketAddr, tokio::sync::watch::Sender<Vec<Dashboard>>) {
+    let (source, receiver) = tokio::sync::watch::channel(vec![dashboard("a"), dashboard("b")]);
+    let addr = start_with_dashboards(
         LONG_TIMEOUT_SECS,
         LONG_TIMEOUT_SECS,
         None,
         FakeAlerts(Ok(NO_ALERTS.to_vec())),
-        vec![dashboard("a"), dashboard("b")],
-    )
+        receiver,
+    );
+    (addr, source)
+}
+
+fn start_with_a_dashboard() -> SocketAddr {
+    start_with_live_dashboards().0
+}
+
+#[test]
+fn dashboards_follow_the_live_source() {
+    let (addr, source) = start_with_live_dashboards();
+    let names = |response: &Response| {
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        body["dashboards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|dashboard| dashboard["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&post_to(DASHBOARDS, addr, &[AUTH, JSON], "")),
+        ["a", "b"]
+    );
+    source.send_replace(vec![dashboard("c")]);
+    assert_eq!(names(&post_to(DASHBOARDS, addr, &[AUTH, JSON], "")), ["c"]);
 }
 
 #[test]

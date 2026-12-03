@@ -50,7 +50,7 @@ disk_cap_percent = 80
 #[alerting.monitors.query.attributes]
 #state = "user"
 
-# Optional. Dashboards of charts for the web UI. A change needs a restart.
+# Optional. Dashboards of charts for the web UI. Reloaded on SIGHUP.
 #[[dashboards]]
 #name = "timonier"
 #title = "timonier overview"
