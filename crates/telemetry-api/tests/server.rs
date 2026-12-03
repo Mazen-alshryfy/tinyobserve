@@ -10,8 +10,9 @@ use serde_json::Value;
 use tinyobserve_telemetry::{
     Aggregation, AnyValue, Cursor, Dashboard, Error, KeyValue, LogCount, LogCountQuery, LogRecord,
     LogStore, MetricGroup, MetricName, MetricNameKind, MetricQuery, MetricResult, MetricStore,
-    MetricTags, Page, Panel, PanelQuery, Point, Query, QueryError, Scalar, Search, Span, TimeRange,
-    TimeseriesPanel, Trace, TracePage, TraceQuery, TraceRoot, TraceStore, TraceSummary,
+    MetricTags, Page, Panel, PanelQuery, Point, Query, QueryError, Scalar, Search, Span, Tag,
+    TagKind, TagValue, TimeRange, TimeseriesPanel, Trace, TracePage, TraceQuery, TraceRoot,
+    TraceStore, TraceSummary,
 };
 use tinyobserve_telemetry_api::{Alerts, AlertsError, Assets, Config, MAX_BODY_BYTES, run};
 
@@ -120,8 +121,27 @@ impl MetricStore for Fake {
         ])
     }
 
-    async fn tags(&self, _: String, _: u64, _: u64) -> Result<MetricTags, QueryError> {
-        Ok(MetricTags::default())
+    async fn tags(&self, name: String, _: u64, _: u64) -> Result<MetricTags, QueryError> {
+        match name.as_str() {
+            "slow" => {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            "down" => Err(QueryError::StorageUnavailable),
+            "broken" => Err(QueryError::ReadFailed("boom".into())),
+            _ => Ok(MetricTags {
+                series: 1,
+                tags: vec![Tag {
+                    key: "host".into(),
+                    kind: TagKind::Resource,
+                    value_count: 1,
+                    values: vec![TagValue {
+                        value: AnyValue::String("a".into()),
+                        series: 1,
+                    }],
+                }],
+            }),
+        }
     }
 }
 
@@ -894,6 +914,7 @@ fn search_and_session_replies_are_not_cached() {
 
 const METRICS: &str = "/api/metrics/query";
 const NAMES: &str = "/api/metrics/names";
+const TAGS: &str = "/api/metrics/tags";
 
 fn metrics_body(name: &str, step: u64) -> String {
     format!(
@@ -903,6 +924,10 @@ fn metrics_body(name: &str, step: u64) -> String {
 
 const NAMES_BODY: &str = r#"{"start_unix_nano":1,"end_unix_nano":1000}"#;
 
+fn tags_body(name: &str) -> String {
+    format!(r#"{{"name":"{name}","start_unix_nano":1,"end_unix_nano":1000}}"#)
+}
+
 fn post_to(path: &str, addr: SocketAddr, headers: &[(&str, &str)], body: &str) -> Response {
     let mut headers = headers.to_vec();
     let length = body.len().to_string();
@@ -910,10 +935,11 @@ fn post_to(path: &str, addr: SocketAddr, headers: &[(&str, &str)], body: &str) -
     exchange(addr, "POST", path, &headers, body.as_bytes())
 }
 
-fn each_metric_path() -> [(&'static str, String); 2] {
+fn each_metric_path() -> [(&'static str, String); 3] {
     [
         (METRICS, metrics_body("m", 100)),
         (NAMES, NAMES_BODY.to_owned()),
+        (TAGS, tags_body("m")),
     ]
 }
 
@@ -988,6 +1014,18 @@ fn malformed_metric_requests_get_400() {
             "{body}"
         );
     }
+    for body in [
+        "not json",
+        r#"{"start_unix_nano":1,"end_unix_nano":1000}"#,
+        r#"{"name":"m","start_unix_nano":1}"#,
+        r#"{"name":"m","start_unix_nano":1,"end_unix_nano":1000,"x":1}"#,
+    ] {
+        assert_eq!(
+            post_to(TAGS, addr, &[AUTH, JSON], body).status,
+            400,
+            "{body}"
+        );
+    }
 }
 
 #[test]
@@ -998,6 +1036,15 @@ fn use_case_errors_come_back_as_400() {
     assert!(response.error().contains("step"));
     let empty_range = r#"{"start_unix_nano":5,"end_unix_nano":5}"#;
     assert_eq!(post_to(NAMES, addr, &[AUTH, JSON], empty_range).status, 400);
+    let empty_tag_range = r#"{"name":"m","start_unix_nano":5,"end_unix_nano":5}"#;
+    assert_eq!(
+        post_to(TAGS, addr, &[AUTH, JSON], empty_tag_range).status,
+        400
+    );
+    assert_eq!(
+        post_to(TAGS, addr, &[AUTH, JSON], &tags_body("")).status,
+        400
+    );
 }
 
 #[test]
@@ -1022,6 +1069,35 @@ fn metric_query_returns_the_documented_shape() {
             "truncated": false
         })
     );
+    let tags = post_to(TAGS, addr, &[AUTH, JSON], &tags_body("m")).json();
+    assert_eq!(
+        tags,
+        serde_json::json!({
+            "series": 1,
+            "tags": [{
+                "key": "host",
+                "kind": "resource",
+                "value_count": 1,
+                "values": [{"value": "a", "series": 1}]
+            }]
+        })
+    );
+}
+
+#[test]
+fn slow_and_failing_tag_reads_map_to_503_and_500() {
+    let addr = start(LONG_TIMEOUT_SECS, 1);
+    let slow = post_to(TAGS, addr, &[AUTH, JSON], &tags_body("slow"));
+    assert_eq!(slow.status, 503);
+    assert_eq!(slow.error(), "query timed out");
+    assert_eq!(slow.header("retry-after"), Some("1"));
+    assert_eq!(
+        post_to(TAGS, addr, &[AUTH, JSON], &tags_body("down")).status,
+        503
+    );
+    let broken = post_to(TAGS, addr, &[AUTH, JSON], &tags_body("broken"));
+    assert_eq!(broken.status, 500);
+    assert_eq!(broken.error(), "search failed");
 }
 
 #[test]
@@ -1418,6 +1494,7 @@ fn read_failures_log_one_line_per_request_kind() {
         "log search failed: boom",
         "metric query failed: boom",
         "metric names failed: boom",
+        "metric tags failed: boom",
         "trace search failed: boom",
         "trace get failed: boom",
     ] {
@@ -1440,6 +1517,7 @@ fn read_failures_child() {
         ),
         (METRICS, metrics_body("broken", 100)),
         (NAMES, names_body),
+        (TAGS, tags_body("broken")),
         (TRACES, traces_body("broken")),
         (TRACE, trace_body("dd")),
     ];

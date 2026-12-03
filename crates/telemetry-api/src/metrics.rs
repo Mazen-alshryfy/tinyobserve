@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 
-use tinyobserve_telemetry::{Aggregation, MetricNames, MetricQuery, MetricResult};
+use tinyobserve_telemetry::{Aggregation, MetricNames, MetricQuery, MetricResult, MetricTags};
 
 use crate::{BadRequest, any_json, attribute, nanos};
 
@@ -22,6 +22,14 @@ struct MetricsRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NamesRequest {
+    start_unix_nano: Value,
+    end_unix_nano: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TagsRequest {
+    name: String,
     start_unix_nano: Value,
     end_unix_nano: Value,
 }
@@ -47,6 +55,15 @@ pub(crate) fn parse_metrics_request(body: &[u8]) -> Result<MetricQuery, BadReque
 pub(crate) fn parse_names_request(body: &[u8]) -> Result<(u64, u64), BadRequest> {
     let request: NamesRequest = serde_json::from_slice(body)?;
     Ok((
+        nanos(&request.start_unix_nano, "start_unix_nano")?,
+        nanos(&request.end_unix_nano, "end_unix_nano")?,
+    ))
+}
+
+pub(crate) fn parse_tags_request(body: &[u8]) -> Result<(String, u64, u64), BadRequest> {
+    let request: TagsRequest = serde_json::from_slice(body)?;
+    Ok((
+        request.name,
         nanos(&request.start_unix_nano, "start_unix_nano")?,
         nanos(&request.end_unix_nano, "end_unix_nano")?,
     ))
@@ -93,9 +110,33 @@ pub(crate) fn encode_names(names: MetricNames) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+pub(crate) fn encode_tags(tags: MetricTags) -> Vec<u8> {
+    let listed: Vec<_> = tags
+        .tags
+        .iter()
+        .map(|tag| {
+            let values: Vec<_> = tag
+                .values
+                .iter()
+                .map(|v| serde_json::json!({ "value": any_json(&v.value), "series": v.series }))
+                .collect();
+            serde_json::json!({
+                "key": tag.key,
+                "kind": tag.kind.as_str(),
+                "value_count": tag.value_count,
+                "values": values,
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({ "series": tags.series, "tags": listed }))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
-    use tinyobserve_telemetry::{AnyValue, MetricGroup, MetricName, MetricNameKind};
+    use tinyobserve_telemetry::{
+        AnyValue, MetricGroup, MetricName, MetricNameKind, Tag, TagKind, TagValue,
+    };
 
     use super::*;
 
@@ -200,6 +241,55 @@ mod tests {
         assert_eq!(parse_names_request(body).unwrap(), (1, 9007199254740993));
         assert!(parse_names_request(br#"{"start_unix_nano":1}"#).is_err());
         assert!(parse_names_request(br#"{"start_unix_nano":1,"end_unix_nano":2,"x":1}"#).is_err());
+    }
+
+    #[test]
+    fn tags_request_parses_both_timestamp_forms() {
+        let body = br#"{"name":"m","start_unix_nano":1,"end_unix_nano":"9007199254740993"}"#;
+        assert_eq!(
+            parse_tags_request(body).unwrap(),
+            ("m".to_owned(), 1, 9007199254740993)
+        );
+    }
+
+    #[test]
+    fn tags_request_refuses_a_missing_name_and_unknown_fields() {
+        assert!(parse_tags_request(br#"{"start_unix_nano":1,"end_unix_nano":2}"#).is_err());
+        let extra = br#"{"name":"m","start_unix_nano":1,"end_unix_nano":2,"x":1}"#;
+        assert!(parse_tags_request(extra).is_err());
+    }
+
+    #[test]
+    fn encodes_tags_with_exact_ints() {
+        let json: Value = serde_json::from_slice(&encode_tags(MetricTags {
+            series: 3,
+            tags: vec![Tag {
+                key: "n".into(),
+                kind: TagKind::Point,
+                value_count: 5,
+                values: vec![TagValue {
+                    value: AnyValue::Int(9007199254740993),
+                    series: 2,
+                }],
+            }],
+        }))
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "series": 3,
+                "tags": [{
+                    "key": "n",
+                    "kind": "point",
+                    "value_count": 5,
+                    "values": [{"value": 9007199254740993_i64, "series": 2}]
+                }]
+            })
+        );
+        assert_eq!(
+            serde_json::to_string(&json["tags"][0]["values"][0]["value"]).unwrap(),
+            "9007199254740993"
+        );
     }
 
     fn encode(result: MetricResult) -> Value {

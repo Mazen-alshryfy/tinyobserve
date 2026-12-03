@@ -526,6 +526,17 @@ impl Server {
             })
             .collect()
     }
+
+    fn metric_tags(&self, name: &str, start: u64, end: u64) -> Value {
+        let body = json!({
+            "name": name,
+            "start_unix_nano": start.to_string(),
+            "end_unix_nano": end.to_string(),
+        });
+        let response = self.api_post("/api/metrics/tags", &[READER_AUTH], &body);
+        assert_eq!(response.status, 200, "{}", response.text());
+        serde_json::from_slice(&response.body).unwrap()
+    }
 }
 
 /// Midnight UTC of the day before today, so every test point is in the past.
@@ -774,6 +785,49 @@ fn names_are_sorted_and_have_day_granularity() {
         server.metric_names(base, base + DAY),
         [entry("alpha"), entry("mid")]
     );
+}
+
+#[test]
+fn tags_count_each_series_once_across_days() {
+    let server = Server::start("metrics_tags");
+    let base = yesterday();
+    for service in ["a", "b"] {
+        let points = ["cpu0", "cpu1"]
+            .into_iter()
+            .flat_map(|cpu| {
+                [base - 10 * SEC, base + 10 * SEC]
+                    .map(|time| number(time, base, 1, vec![attr("cpu", string(cpu))]))
+            })
+            .collect();
+        server.ingest_metrics(service, vec![gauge_of("system.cpu.usage", points)]);
+    }
+    let tags = server.metric_tags("system.cpu.usage", base - DAY, base + DAY);
+    assert_eq!(tags["series"], 4);
+    let found = |kind: &str| {
+        tags["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["kind"] == kind)
+            .unwrap()
+            .clone()
+    };
+    for (kind, key, values) in [
+        ("resource", "service.name", ["a", "b"]),
+        ("point", "cpu", ["cpu0", "cpu1"]),
+    ] {
+        let tag = found(kind);
+        assert_eq!(tag["key"], key);
+        assert_eq!(tag["value_count"], 2);
+        let listed: Vec<_> = tag["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| (v["value"].as_str().unwrap().to_owned(), v["series"].clone()))
+            .collect();
+        assert_eq!(listed, values.map(|v| (v.to_owned(), json!(2))));
+    }
+    assert_eq!(tags["tags"].as_array().unwrap().len(), 2);
 }
 
 #[test]
