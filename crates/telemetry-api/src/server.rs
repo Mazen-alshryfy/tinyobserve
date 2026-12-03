@@ -371,11 +371,14 @@ async fn traces_search<S: TraceStore>(state: &State<S>, request: Request<Incomin
         Ok(read) => read,
         Err(reply) => return reply,
     };
-    let (query, limit, after) = match parse_traces_request(&body) {
+    search_traces(state, &body).await
+}
+
+async fn search_traces<S: TraceStore>(state: &State<S>, body: &[u8]) -> Reply {
+    let (query, limit, after) = match parse_traces_request(body) {
         Ok(parsed) => parsed,
         Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    drop(body);
     answer(
         "trace search",
         state.config.search_timeout_secs,
@@ -391,11 +394,14 @@ async fn traces_get<S: TraceStore>(state: &State<S>, request: Request<Incoming>)
         Ok(read) => read,
         Err(reply) => return reply,
     };
-    let trace_id = match parse_trace_request(&body) {
+    get_trace(state, &body).await
+}
+
+async fn get_trace<S: TraceStore>(state: &State<S>, body: &[u8]) -> Reply {
+    let trace_id = match parse_trace_request(body) {
         Ok(trace_id) => trace_id,
         Err(err) => return error(StatusCode::BAD_REQUEST, &err.to_string()),
     };
-    drop(body);
     answer(
         "trace get",
         state.config.search_timeout_secs,
