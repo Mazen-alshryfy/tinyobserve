@@ -187,7 +187,7 @@ Option values are the API names (`avg`, `min`, `max`, `last`, `sum`, `rate`, `p5
 
 ### Library: uPlot 1.6.32, MIT
 
-- Package `uplot` 1.6.32 (latest release), MIT licence, copyright Leon Sorokin. Vendor `dist/uPlot.iife.min.js` as `crates/telemetry-ui/assets/uplot.js`, served at `/uplot.js`, injected by `app.js` on `/metrics` only, after the first successful query that returns data. There is no script tag in `index.html`.
+- Package `uplot` 1.6.32 (latest release), MIT licence, copyright Leon Sorokin. Vendor `dist/uPlot.iife.min.js` as `crates/telemetry-ui/assets/uplot.js`, served at `/uplot.js`, injected by `metrics.js` (which `app.js` loads on `/metrics` only), after the first successful query that returns data. There is no script tag in `index.html`.
 - Size measured from the npm tarball: 51,081 bytes minified, 22,021 bytes gzip. Its CSS file (1,857 bytes) is not shipped: about 10 of its rules are needed (positioning of `.u-wrap`, `.u-over`, `.u-under`, `.u-axis`, canvas, cursor lines, `.u-off`), and they go into `app.css` with tokens instead of raw colours.
 - Why uPlot: it draws time series on canvas, keeps `null` as a gap by default, has a cursor with per-series values, handles thousands of points, has no dependencies, and is the smallest maintained library that does this. The bundle uses no HTML parsing sink (`innerHTML`, `eval` and the rest of the `script_uses_no_html_parsing_sink` list are absent) and only sets styles through the CSSOM, which the asset CSP allows.
 - Two existing tests must be adapted:
@@ -366,7 +366,7 @@ Hints for the architect to verify:
 - `telemetry-ui`: new `assets/uplot.js`, `asset()` entries for `/uplot.js` and `/metrics` (serving `INDEX`), the two tests above.
 - `index.html`: header nav, the hidden `<h1>` move for logs, the metrics view section.
 - `app.css`: nav, chart box, legend, readout, table scroll box, the uPlot layout rules, new tokens.
-- `app.js`: view choice by path, nav href refresh, names loading, the metrics form and query, chart, legend, table. Reuse `fieldError`, `readFilters` range logic, `parseAttrs`, `post` (made to take a URL), `failure`, `showSignin`, `setStatus`. `showView` learns a third view and the title "Metrics".
+- `app.js`: view choice by path, nav href refresh. `metrics.js` (loaded by `app.js` on `/metrics`): names loading, the metrics form and query, chart, legend, table. Reuse `fieldError`, `readFilters` range logic, `parseAttrs`, `post` (made to take a URL), `failure`, `showSignin`, `setStatus`. `showView` learns a third view and the title "Metrics".
 - `README.md`: the new tokens and the nav component.
 
 ## UI acceptance criteria
@@ -409,7 +409,7 @@ Layout and accessibility:
 1. `/names` shape: replace `names` with `metrics` (proposed, the API is one release old and the page is its only consumer) or keep `names` and add `metrics` next to it.
 2. uPlot (51 KB, proposed) or a hand-written SVG chart (about 6 to 10 KB, more code to own). The issue already leans to uPlot.
 3. Only the time range is shared. Should each page also remember its own last filters when you come back (for example in `sessionStorage`)? Proposed: no, until someone asks.
-4. `uplot.js` is injected by `app.js` on `/metrics` only, after the first successful query that returns data. The logs page never loads it, which saves 52 KB per logs load.
+4. `uplot.js` is injected by `metrics.js` on `/metrics` only, after the first successful query that returns data. The logs page never loads it, which saves 52 KB per logs load.
 
 ## Tags of the picked metric (story #205)
 
@@ -517,11 +517,11 @@ No new tokens. Used: `--color-bg`, `--color-text`, `--color-text-muted` (summary
 
 ### Size
 
-Always-loaded assets are at 54,723 of 61,440 B, and `charts.js` at 8,846 of 12,288 B. Aim for under 2 KB added in total: the section and its panel in `index.html`, about 5 CSS rules (reuse `.more-filters`, the `.table-box` cell rules, `.hint`, `.error-panel`), and one render function. `charts.js` only loads after a chart with data, so tags code placed there would need that load moved. The architect picks.
+Always-loaded assets are at 47,223 of 61,440 B, `metrics.js` at 15,188 of 20,480 B, and `charts.js` at 8,846 of 12,288 B. Aim for under 2 KB added in total: the section and its panel in `index.html`, about 5 CSS rules (reuse `.more-filters`, the `.table-box` cell rules, `.hint`, `.error-panel`), and one render function. `charts.js` only loads after a chart with data, so tags code placed there would need that load moved. The architect picks.
 
 ### Affected surfaces (hints)
 
-`index.html` (tags section after `#chart-region`), `app.css` (`.tags`, `.tag-values`), `app.js` `runQuery` (start the parallel request) and a render function, the new endpoint in `telemetry-api` and `docs/install.md`.
+`index.html` (tags section after `#chart-region`), `app.css` (`.tags`, `.tag-values`), `metrics.js` `runQuery` (start the parallel request) and a render function, the new endpoint in `telemetry-api` and `docs/install.md`.
 
 ### UI acceptance criteria
 
@@ -603,11 +603,11 @@ No other new copy. Everything else reuses the field, summary, notice and panel t
 
 ### Size
 
-About 15 lines of `app.js` (button in `tagItem`, a click handler that edits the field and calls the chart query without `runTags`, a pressed sync) and one or two CSS rules. Under 1 KB added.
+About 15 lines of `metrics.js` (button in `tagItem`, a click handler that edits the field and calls the chart query without `runTags`, a pressed sync) and one or two CSS rules. Under 1 KB added.
 
 ### Affected surfaces (hints)
 
-`app.js` `tagItem` (button and its line), `runQuery` (a way to skip `runTags`), `updateSummary` reuse; `app.css` (`.tag-value`, cell padding). No change to `index.html`, the API or the URL format.
+`metrics.js` `tagItem` (button and its line), `runQuery` (a way to skip `runTags`), `updateSummary` reuse; `app.css` (`.tag-value`, cell padding). No change to `index.html`, the API or the URL format.
 
 ### UI acceptance criteria
 
