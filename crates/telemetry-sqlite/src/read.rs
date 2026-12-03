@@ -4,10 +4,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use prost::Message;
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::codec::{
-    corrupt, decode_attributes, read_point, read_record, read_span, read_value,
+    any_from_wire, corrupt, decode_attributes, read_point, read_record, read_span, read_value,
     temporality_from_sql,
 };
 use crate::days::day_name;
@@ -15,7 +16,7 @@ use crate::files::{MAIN_EXT, lock, owned_days};
 use crate::schema::{IS_ROOT, KIND_GAUGE, KIND_HISTOGRAM, KIND_SUM, SPAN_COLUMNS, SPAN_SIZE};
 use crate::{
     BASELINE_DAYS, Budget, DEFAULT_BUDGET, Error, MAX_TRACE_SPANS, NANOS_PER_DAY,
-    SEARCH_BUSY_TIMEOUT, SqliteStore,
+    SEARCH_BUSY_TIMEOUT, SqliteStore, wire,
 };
 use tinyobserve_telemetry::{
     self as telemetry, Aggregator, AnyValue, Cursor, KeyValue, LogCount, LogCountQuery, LogCounter,
@@ -347,6 +348,102 @@ impl SqliteStore {
             }
         }
         Ok(names.into_iter().collect())
+    }
+
+    /// Tags of the metric `name` over `range`, at most `values` values per tag.
+    pub fn metric_tags(
+        &self,
+        name: &str,
+        range: Range<u64>,
+        values: usize,
+        max_bytes: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<telemetry::MetricTags, Error> {
+        if range.start >= range.end {
+            return Ok(telemetry::MetricTags::default());
+        }
+        let deadline = Deadline::new(self.statement_deadline);
+        let mut seen = HashSet::new();
+        let mut counts: HashMap<(telemetry::TagKind, String), HashMap<Vec<u8>, u64>> =
+            HashMap::new();
+        let mut bytes = 0usize;
+        for day_index in range.start / NANOS_PER_DAY..=(range.end - 1) / NANOS_PER_DAY {
+            if cancelled() {
+                return Ok(telemetry::MetricTags::default());
+            }
+            let _guard = lock(&self.files);
+            let Some(conn) = self.open_metrics_day(day_index, &deadline)? else {
+                continue;
+            };
+            let mut select = conn.prepare(
+                "SELECT id, resource_attributes, attributes FROM series WHERE name = ?1",
+            )?;
+            let mut rows = select.query(params![name])?;
+            while let Some(row) = rows.next()? {
+                if cancelled() {
+                    return Ok(telemetry::MetricTags::default());
+                }
+                if !seen.insert(row.get::<_, i64>(0)?) {
+                    continue;
+                }
+                bytes += 16;
+                for (kind, column) in [
+                    (telemetry::TagKind::Resource, 1),
+                    (telemetry::TagKind::Point, 2),
+                ] {
+                    let blob: Vec<u8> = row.get(column)?;
+                    for kv in wire::KeyValueList::decode(blob.as_slice())?.values {
+                        let encoded = kv.value.unwrap_or_default().encode_to_vec();
+                        let key_len = kv.key.len();
+                        let entry = counts.entry((kind, kv.key)).or_default();
+                        if let Some(series) = entry.get_mut(&encoded) {
+                            *series += 1;
+                            continue;
+                        }
+                        bytes += key_len + encoded.len() + 64;
+                        entry.insert(encoded, 1);
+                    }
+                }
+                if bytes > max_bytes {
+                    return Err(QueryError::InvalidQuery(
+                        "metric has too many tag values, narrow the range",
+                    )
+                    .into());
+                }
+            }
+        }
+        let mut tags = Vec::with_capacity(counts.len());
+        for ((kind, key), map) in counts {
+            let value_count = map.len() as u64;
+            let mut entries: Vec<_> = map.into_iter().collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            entries.truncate(values);
+            let values = entries
+                .into_iter()
+                .map(|(encoded, series)| {
+                    Ok(telemetry::TagValue {
+                        value: any_from_wire(wire::AnyValue::decode(encoded.as_slice())?),
+                        series,
+                    })
+                })
+                .collect::<Result<_, Error>>()?;
+            tags.push(telemetry::Tag {
+                key,
+                kind,
+                value_count,
+                values,
+            });
+        }
+        tags.sort_by(|a, b| {
+            b.value_count
+                .cmp(&a.value_count)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.kind.cmp(&b.kind))
+        });
+        Ok(telemetry::MetricTags {
+            series: seen.len() as u64,
+            tags,
+        })
     }
 
     /// Records with `time_unix_nano` in `range`, ascending by time.

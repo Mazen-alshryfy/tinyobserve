@@ -3628,3 +3628,165 @@ fn count_logs_cost() {
         }
     }
 }
+
+fn with_tags(time: u64, resource: &Arc<[KeyValue]>, attributes: Vec<KeyValue>) -> Point {
+    Point {
+        attributes,
+        ..metric("m", time, resource, PointValue::Gauge(Number::Int(3)))
+    }
+}
+
+fn text(value: &str) -> Option<AnyValue> {
+    Some(AnyValue::String(value.into()))
+}
+
+fn tag_summary(tags: &telemetry::MetricTags) -> Vec<(String, telemetry::TagKind, u64)> {
+    tags.tags
+        .iter()
+        .map(|t| (t.key.clone(), t.kind, t.value_count))
+        .collect()
+}
+
+#[test]
+fn metric_tags_count_a_series_once_across_days() {
+    use telemetry::TagKind::{Point, Resource};
+    let dir = stored(
+        "tags_days",
+        vec![
+            gauge("m", 10, &attrs("svc")),
+            gauge("m", DAY + 10, &attrs("svc")),
+        ],
+    );
+    let reader = SqliteStore::open(&dir).unwrap();
+    let tags = reader
+        .metric_tags("m", 0..2 * DAY, 20, 1 << 20, || false)
+        .unwrap();
+    assert_eq!(tags.series, 1);
+    assert_eq!(
+        tag_summary(&tags),
+        [("a".into(), Point, 1), ("service.name".into(), Resource, 1)]
+    );
+}
+
+#[test]
+fn metric_tags_keep_resource_and_point_apart() {
+    use telemetry::TagKind::{Point, Resource};
+    let resource: Arc<[KeyValue]> = Arc::from(vec![kv("k", text("r"))]);
+    let dir = stored(
+        "tags_kinds",
+        vec![with_tags(10, &resource, vec![kv("k", text("p"))])],
+    );
+    let tags = SqliteStore::open(&dir)
+        .unwrap()
+        .metric_tags("m", 0..DAY, 20, 1 << 20, || false)
+        .unwrap();
+    assert_eq!(
+        tag_summary(&tags),
+        [("k".into(), Resource, 1), ("k".into(), Point, 1)]
+    );
+}
+
+#[test]
+fn metric_tags_list_most_series_first_and_cap_values() {
+    let resource = attrs("svc");
+    let point = |b: i64, a: &str| {
+        with_tags(
+            10,
+            &resource,
+            vec![kv("a", text(a)), kv("b", Some(AnyValue::Int(b)))],
+        )
+    };
+    let dir = stored(
+        "tags_cap",
+        vec![point(1, "x"), point(2, "x"), point(3, "z"), point(4, "y")],
+    );
+    let tags = SqliteStore::open(&dir)
+        .unwrap()
+        .metric_tags("m", 0..DAY, 2, 1 << 20, || false)
+        .unwrap();
+    assert_eq!(tags.series, 4);
+    let a = tags.tags.iter().find(|t| t.key == "a").unwrap();
+    assert_eq!(a.value_count, 3);
+    let listed: Vec<_> = a
+        .values
+        .iter()
+        .map(|v| (v.value.clone(), v.series))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (AnyValue::String("x".into()), 2),
+            (AnyValue::String("y".into()), 1)
+        ]
+    );
+    assert_eq!(tags.tags[0].key, "b");
+}
+
+#[test]
+fn metric_tags_of_unknown_metric_are_empty() {
+    let dir = stored("tags_unknown", vec![gauge("m", 10, &attrs("svc"))]);
+    let reader = SqliteStore::open(&dir).unwrap();
+    assert_eq!(
+        reader
+            .metric_tags("other", 0..DAY, 20, 1 << 20, || false)
+            .unwrap(),
+        telemetry::MetricTags::default()
+    );
+    assert_eq!(
+        reader
+            .metric_tags("m", 5 * DAY..6 * DAY, 20, 1 << 20, || false)
+            .unwrap(),
+        telemetry::MetricTags::default()
+    );
+}
+
+#[test]
+fn metric_tags_refuse_to_outgrow_the_byte_budget() {
+    let dir = stored("tags_budget", vec![gauge("m", 10, &attrs("svc"))]);
+    let err = SqliteStore::open(&dir)
+        .unwrap()
+        .metric_tags("m", 0..DAY, 20, 1, || false)
+        .unwrap_err();
+    assert!(matches!(err, Error::Query(QueryError::InvalidQuery(_))));
+}
+
+#[test]
+fn metric_without_attributes_has_a_series_and_no_tags() {
+    let bare: Arc<[KeyValue]> = Arc::from(vec![]);
+    let dir = stored("tags_bare", vec![with_tags(10, &bare, Vec::new())]);
+    let tags = SqliteStore::open(&dir)
+        .unwrap()
+        .metric_tags("m", 0..DAY, 20, 1 << 20, || false)
+        .unwrap();
+    assert_eq!(tags.series, 1);
+    assert!(tags.tags.is_empty());
+}
+
+#[test]
+fn metric_tags_keep_large_ints_exact() {
+    let big = (1i64 << 53) + 1;
+    let dir = stored(
+        "tags_big_int",
+        vec![with_tags(
+            10,
+            &attrs("svc"),
+            vec![kv("n", Some(AnyValue::Int(big)))],
+        )],
+    );
+    let tags = SqliteStore::open(&dir)
+        .unwrap()
+        .metric_tags("m", 0..DAY, 20, 1 << 20, || false)
+        .unwrap();
+    let n = tags.tags.iter().find(|t| t.key == "n").unwrap();
+    assert_eq!(n.values[0].value, AnyValue::Int(big));
+}
+
+#[test]
+fn cancelled_metric_tags_are_empty() {
+    let dir = stored("tags_cancelled", vec![gauge("m", 10, &attrs("svc"))]);
+    let tags = SqliteStore::open(&dir)
+        .unwrap()
+        .metric_tags("m", 0..DAY, 20, 1 << 20, || true)
+        .unwrap();
+    assert_eq!(tags, telemetry::MetricTags::default());
+}
