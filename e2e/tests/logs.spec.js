@@ -21,3 +21,16 @@ test("search, expand and page logs", async ({ page }) => {
   await expect(page.getByText("No older logs in this range.")).toBeVisible();
   await expect(logs.getByRole("listitem").filter({ hasText: "order 1 placed" })).toBeVisible();
 });
+
+test("a saved attr URL keeps its meaning", async ({ page }) => {
+  await signIn(page, "/?range=1h&attr=%22tier%22%3Dgold&attr=deployment.environment%3Dstaging");
+  await expect(page.getByRole("status")).toContainText("Showing 1 log");
+  await expect(page.getByRole("list", { name: "Logs, newest first" })).toContainText("card expired (staging)");
+  await expect(page.getByLabel("Attributes", { exact: true })).toHaveValue(
+    '"\\"tier\\""=gold\ndeployment.environment=staging',
+  );
+
+  await page.reload();
+  await expect(page.getByRole("status")).toContainText("Showing 1 log");
+  await expect(page).toHaveURL(/qattr=/);
+});

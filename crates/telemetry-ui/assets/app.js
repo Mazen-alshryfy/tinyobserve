@@ -291,12 +291,27 @@ function parseAttrs(text) {
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
     if (!lines[i].trim()) continue;
+    const q = /^\s*"((?:[^"\\]|\\.)*)"\s*=(.*)$/s.exec(lines[i]);
     const at = lines[i].indexOf("=");
-    const key = at < 0 ? "" : lines[i].slice(0, at).trim();
+    const key = q ? q[1].replace(/\\(.)/g, "$1") : at < 0 ? "" : lines[i].slice(0, at).trim();
     if (!key) return { error: i + 1 };
-    attrs[key] = typed(lines[i].slice(at + 1).trim());
+    attrs[key] = typed((q ? q[2] : lines[i].slice(at + 1)).trim());
   }
   return { attrs };
+}
+
+// A key is quoted when its bare form would not read back.
+function keyText(key) {
+  return /^\s|^"|=|\s$/.test(key) ? `"${key.replace(/["\\]/g, "\\$&")}"` : key;
+}
+
+function attrLine(key, value) {
+  return `${keyText(key)}=${typeof value === "string" && (typed(value) !== value || value.trim() !== value) ? `"${value}"` : value}`;
+}
+
+// `attr` keeps the plain key=value rule for saved URLs; quoted-key lines go to `qattr`.
+function addAttr(params, line) {
+  params.append(/^\s*"/.test(line) ? "qattr" : "attr", line);
 }
 
 function attrLines() {
@@ -401,7 +416,7 @@ function snapshot() {
     const value = id === "service" ? $(id).value.trim() : $(id).value;
     if (value) params.set(id, value);
   }
-  for (const line of attrLines()) params.append("attr", line);
+  for (const line of attrLines()) addAttr(params, line);
   return params;
 }
 
@@ -419,9 +434,16 @@ function readUrl() {
       $("from").value = $("to").value = "";
     }
   }
-  const attrs = params.getAll("attr").filter((line) => !parseAttrs(line).error);
-  $("attributes").value = attrs.join("\n");
-  $("more-filters").open = attrs.length > 0;
+  const attrs = [];
+  for (const [name, line] of params) {
+    const at = line.indexOf("=");
+    const legacy = name === "attr" && /^\s*"/.test(line) && at >= 0;
+    if (legacy) attrs.push(keyText(line.slice(0, at).trim()) + line.slice(at));
+    else if (name === "attr" || name === "qattr") attrs.push(line);
+  }
+  const ok = attrs.filter((line) => !parseAttrs(line).error);
+  $("attributes").value = ok.join("\n");
+  $("more-filters").open = ok.length > 0;
 }
 
 function setStatus(text) {

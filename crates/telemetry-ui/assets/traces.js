@@ -192,7 +192,7 @@ window.routeTraces = (() => {
       const value = $(id).value.trim();
       if (value) params.set(key, value);
     }
-    for (const line of attrLines()) params.append("attr", line);
+    for (const line of attrLines()) addAttr(params, line);
     if ($("errors-only").checked) params.set("errors", "1");
     return params;
   }
