@@ -3266,6 +3266,37 @@ fn metric_names_count_distinct_series_across_days() {
 }
 
 #[test]
+fn metric_names_merge_by_bytes_and_split_kinds_across_days() {
+    let dir = stored(
+        "agg_names_merge",
+        vec![
+            gauge("z", 10, &attrs("s1")),
+            gauge("é", 11, &attrs("s1")),
+            gauge("k", 12, &attrs("s1")),
+            sum_point("k", DAY + 10, 1, true, 0),
+            gauge("é", DAY + 11, &attrs("s2")),
+        ],
+    );
+    let reader = SqliteStore::open(&dir).unwrap();
+    let found: Vec<_> = reader
+        .metric_names(0..2 * DAY, 10, || false)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.name, m.kind, m.series))
+        .collect();
+    let entry = |name: &str, kind, series| (name.to_string(), kind, series);
+    assert_eq!(
+        found,
+        [
+            entry("k", telemetry::MetricNameKind::Gauge, 1),
+            entry("k", telemetry::MetricNameKind::Counter, 1),
+            entry("z", telemetry::MetricNameKind::Gauge, 1),
+            entry("é", telemetry::MetricNameKind::Gauge, 2),
+        ]
+    );
+}
+
+#[test]
 fn p95_over_a_stored_cumulative_histogram() {
     let histogram = |time, counts: Vec<u64>| Point {
         start_time_unix_nano: 1,
