@@ -10,7 +10,7 @@ use tinyobserve_telemetry_otlp::any_value::Value as Wire;
 use tinyobserve_telemetry_otlp::{
     AnyValue, ExportLogsServiceRequest, ExportMetricsServiceRequest, Gauge, KeyValue, LogRecord,
     Metric, NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ScopeLogs, ScopeMetrics,
-    metric, number_data_point,
+    Summary, SummaryDataPoint, ValueAtQuantile, metric, number_data_point,
 };
 
 const SEC: u64 = 1_000_000_000;
@@ -101,13 +101,33 @@ fn main() {
             .map(|(q, t)| point(t, "queue", &format!("q{q}"), f64::from(q)))
             .collect(),
     );
+    let gc = Metric {
+        name: "go_gc_duration_seconds".into(),
+        unit: "s".into(),
+        data: Some(metric::Data::Summary(Summary {
+            data_points: minutes()
+                .zip(1u64..)
+                .map(|(t, n)| SummaryDataPoint {
+                    start_time_unix_nano: now - 56 * MIN,
+                    time_unix_nano: t,
+                    count: 100 * n,
+                    sum: 0.5 * n as f64,
+                    quantile_values: [(0.5, 0.002), (0.95, 0.004), (0.99, 0.008)]
+                        .map(|(quantile, value)| ValueAtQuantile { quantile, value })
+                        .to_vec(),
+                    attributes: vec![attr("gc.phase", "mark")],
+                    flags: 0,
+                })
+                .collect(),
+        })),
+    };
     post(
         &addr,
         &token,
         "/v1/metrics",
         ExportMetricsServiceRequest {
             resource_metrics: vec![
-                metrics_for("production", vec![latency("/pay", 0.2), depth]),
+                metrics_for("production", vec![latency("/pay", 0.2), depth, gc]),
                 metrics_for("staging", vec![latency("/cart", 0.8)]),
             ],
         }

@@ -199,7 +199,7 @@ The Panel is the unit of loading, error and retry, because it is one query. The 
 
 ### Number and unit
 
-- Unit: as in "Units" of `metrics-page.md`: the `/names` unit, `{requests}` shown as `requests`, `1` and empty shown as nothing, `/s` added for `rate` (`per second` when there is no unit). No unit found (names call failed or timed out, or the metric has several units): the number shows alone.
+- Unit: as in "Units" of `metrics-page.md`: the `/names` unit, `{requests}` shown as `requests`, `1` and empty shown as nothing, `/s` added for `rate` (`per second` when there is no unit, and always for a summary, whose rate counts observations). No unit found (names call failed or timed out, or the metric has several units): the number shows alone.
 - Number: the chart format, 3 significant digits, `k`, `M`, `G` from 10,000. One change for tiles: from 1,000 to 9,999 the value is rounded to a whole number, so 1234 shows `1234`, not `1230`.
 - `0` is a real value and shows as `0`. No data never shows as `0` (see states).
 

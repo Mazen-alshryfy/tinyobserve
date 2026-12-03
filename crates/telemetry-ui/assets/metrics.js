@@ -6,6 +6,7 @@ window.routeMetrics = (() => {
     counter: ["rate", "last"],
     updowncounter: ["last", "avg", "min", "max", "sum", "rate"],
     histogram: ["p95", "p50", "p99"],
+    summary: ["p95", "p50", "p99", "avg", "rate"],
   };
 
   function aggregationsFor(kind) {
@@ -27,6 +28,8 @@ window.routeMetrics = (() => {
     ["needs a sum metric", "agg", AGG_ERROR],
     ["need a histogram metric", "agg", AGG_ERROR],
     ["support only p50", "agg", AGG_ERROR],
+    ["quantile, it has", "agg", AGG_ERROR],
+    ["mixes summaries", "agg", AGG_ERROR],
     ["too many steps", "step", "Error: Too many points. Pick a larger step."],
     ["too many groups", "by", "Error: More than 100 groups. Remove a key or add an attribute filter."],
   ];
@@ -203,7 +206,7 @@ window.routeMetrics = (() => {
     state.last = [start, end];
     const label = (id) => $(id).selectedOptions[0].textContent;
     const when = $("range").value === "custom" ? null : label("range").toLowerCase();
-    return { body, url, name, step, by, agg: body.aggregation, aggText: label("agg"), unit: descriptor(name)?.unit ?? "", when, span: [start, end] };
+    return { body, url, name, step, by, agg: body.aggregation, aggText: label("agg"), unit: descriptor(name)?.unit ?? "", kind: descriptor(name)?.kind, when, span: [start, end] };
   }
 
   function showPanel(sentence) {

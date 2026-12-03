@@ -19,9 +19,9 @@ window.makeChart = (() => {
     return [Number((r / div).toPrecision(3)), prefix, unit].filter((part) => part !== "").join(" ");
   }
 
-  function unitLabel(unit, agg) {
+  function unitLabel(unit, agg, kind) {
     const base = unit === "1" ? "" : unit.replace(/^\{(.*)\}$/, "$1");
-    return agg === "rate" ? (base ? base + "/s" : "per second") : base;
+    return agg === "rate" ? (base && kind !== "summary" ? base + "/s" : "per second") : base;
   }
 
   function isolated(values) {
@@ -179,7 +179,7 @@ window.makeChart = (() => {
           .map((g) => ({ name: groupName(g.labels, query.name), values: g.values, max: Math.max(...g.values.filter((v) => v !== null)) }))
           .sort((a, b) => (b.max > a.max) - (b.max < a.max));
         groups.forEach((group, i) => (group.slot = i < 8 ? i : -1));
-        const unit = unitLabel(query.unit, query.agg);
+        const unit = unitLabel(query.unit, query.agg, query.kind);
         view = {
           xs,
           groups,
