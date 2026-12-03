@@ -711,6 +711,7 @@ h2 {
   width: 100%;
 }
 .metric-counts a {
+  color: var(--color-accent);
   display: flex;
   align-items: center;
   min-height: var(--target);
