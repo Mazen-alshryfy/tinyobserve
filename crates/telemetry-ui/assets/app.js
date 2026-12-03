@@ -884,6 +884,7 @@ async function runTags(query) {
   $("tags-summary").textContent = "Loading tags…";
   $("tags-retry").onclick = () => runTags(query);
   const fail = (sentence) => {
+    if (controller.signal.aborted) return;
     $("tags-list").replaceChildren();
     $("tags-summary").textContent = "";
     $("tags-error-text").textContent = sentence;
@@ -891,6 +892,7 @@ async function runTags(query) {
   };
   try {
     const response = await post("/api/metrics/tags", { name, start_unix_nano, end_unix_nano }, controller.signal);
+    if (controller.signal.aborted) return;
     if (response.status === 401) {
       showSignin(flag() ? SESSION_ENDED : "");
       return;
