@@ -319,7 +319,7 @@ jobs:
             test "$(systemctl show -p RemoveIPC --value tinyobserve)" = yes
             test "$(exec_cmds ExecStartEx)" = 'argv[]=/usr/bin/tinyobserve --config /etc/tinyobserve/config.toml ; flags= ;'
             # shellcheck disable=SC2016
-            test "$(exec_cmds ExecReloadEx)" = 'argv[]=/bin/kill -HUP $MAINPID ; flags= ;'
+            test "$(exec_cmds ExecReloadEx)" = "$(printf '%s\n' 'argv[]=/usr/bin/tinyobserve --check --config /etc/tinyobserve/config.toml ; flags= ;' 'argv[]=/bin/kill -HUP $MAINPID ; flags= ;')"
             test -z "$(systemctl show -p ExecStartPre -p ExecStartPost -p ExecStop -p ExecStopPost --value tinyobserve)"
           }
           check_modes() {
@@ -376,7 +376,36 @@ jobs:
           wait_ready
           wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke"]'
           check_dashboard_modes smoke.toml
+
+          # A reload that fails the config check is refused and the old dashboards stay
           printf 'title = "Smoke 2"\nrange = "1h"\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin "$dash/smoke.toml"
+          printf 'title = 1\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin "$dash/broken.toml"
+          id="$(systemctl show -p InvocationID --value tinyobserve)"
+          test -n "$id"
+          cursor="$(sudo journalctl -u tinyobserve -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+          test -n "$cursor"
+          if sudo systemctl reload tinyobserve; then
+            echo "reload accepted a broken dashboard" >&2
+            exit 1
+          fi
+          test "$(systemctl is-active tinyobserve)" = active
+          test "$(systemctl show -p InvocationID --value tinyobserve)" = "$id"
+          wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke"]'
+          named=
+          for _ in $(seq 10); do
+            if sudo journalctl -u tinyobserve --after-cursor "$cursor" --no-pager \
+              | grep -F 'broken.toml' | grep -qF 'error: '; then
+              named=yes
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$named" ]; then
+            echo "the refused reload did not name broken.toml" >&2
+            sudo journalctl -u tinyobserve --after-cursor "$cursor" --no-pager >&2
+            exit 1
+          fi
+          sudo rm "$dash/broken.toml"
           sudo systemctl reload tinyobserve
           wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke 2"]'
 
