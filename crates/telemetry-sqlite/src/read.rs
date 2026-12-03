@@ -13,7 +13,9 @@ use crate::codec::{
 };
 use crate::days::day_name;
 use crate::files::{MAIN_EXT, lock, owned_days};
-use crate::schema::{IS_ROOT, KIND_GAUGE, KIND_HISTOGRAM, KIND_SUM, SPAN_COLUMNS, SPAN_SIZE};
+use crate::schema::{
+    IS_ROOT, KIND_GAUGE, KIND_HISTOGRAM, KIND_SUM, KIND_SUMMARY, SPAN_COLUMNS, SPAN_SIZE,
+};
 use crate::{
     BASELINE_DAYS, Budget, DEFAULT_BUDGET, Error, MAX_TRACE_SPANS, NANOS_PER_DAY,
     SEARCH_BUSY_TIMEOUT, SqliteStore, wire,
@@ -904,6 +906,7 @@ fn metric_name(
         (KIND_SUM, true) => telemetry::MetricNameKind::Counter,
         (KIND_SUM, false) => telemetry::MetricNameKind::UpDownCounter,
         (KIND_HISTOGRAM, _) => telemetry::MetricNameKind::Histogram,
+        (KIND_SUMMARY, _) => telemetry::MetricNameKind::Summary,
         _ => return Err(corrupt("kind")),
     };
     Ok(telemetry::MetricName {
@@ -937,6 +940,7 @@ pub(crate) fn kind_from_sql(
             temporality,
         }),
         KIND_HISTOGRAM => Ok(MetricKind::Histogram { temporality }),
+        KIND_SUMMARY => Ok(MetricKind::Summary),
         _ => Err(corrupt("kind")),
     }
 }

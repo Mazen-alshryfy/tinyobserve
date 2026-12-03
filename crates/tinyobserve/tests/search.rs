@@ -13,7 +13,8 @@ use tinyobserve_telemetry_otlp::{
     AnyValue, ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest,
     Gauge, Histogram, HistogramDataPoint, InstrumentationScope, KeyValue, LogRecord, Metric,
     NumberDataPoint, Resource, ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs,
-    ScopeMetrics, ScopeSpans, Span, SpanStatus, Sum, metric, number_data_point,
+    ScopeMetrics, ScopeSpans, Span, SpanStatus, Sum, Summary, SummaryDataPoint, ValueAtQuantile,
+    metric, number_data_point,
 };
 
 mod common;
@@ -616,6 +617,36 @@ fn histogram_of(name: &str, points: Vec<HistogramDataPoint>) -> Metric {
     }
 }
 
+fn summary_point(
+    time: u64,
+    start: u64,
+    count: u64,
+    sum: f64,
+    quantiles: &[(f64, f64)],
+) -> SummaryDataPoint {
+    SummaryDataPoint {
+        start_time_unix_nano: start,
+        time_unix_nano: time,
+        count,
+        sum,
+        quantile_values: quantiles
+            .iter()
+            .map(|&(quantile, value)| ValueAtQuantile { quantile, value })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn summary_of(name: &str, points: Vec<SummaryDataPoint>) -> Metric {
+    Metric {
+        name: name.into(),
+        unit: "s".into(),
+        data: Some(metric::Data::Summary(Summary {
+            data_points: points,
+        })),
+    }
+}
+
 fn query_body(name: &str, start: u64, end: u64, step: u64, aggregation: &str) -> Value {
     json!({
         "name": name,
@@ -700,6 +731,97 @@ fn p95_latency_per_route_for_one_service() {
         };
         assert_values(&values(group), expected);
     }
+}
+
+#[test]
+fn summary_quantiles_return_stored_values_and_the_largest_per_step() {
+    let server = Server::start("metrics_summary_quantiles");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    let quantiles = |p50, p95, p99| [(0.5, p50), (0.95, p95), (0.99, p99)];
+    server.ingest_metrics(
+        "svc",
+        vec![summary_of(
+            "gc",
+            vec![
+                summary_point(at(30), base, 1, 1.0, &quantiles(50.0, 50.0, 50.0)),
+                summary_point(at(70), base, 2, 2.0, &quantiles(1.0, 2.0, 3.0)),
+                summary_point(at(100), base, 3, 3.0, &quantiles(4.0, 1.0, 9.0)),
+                summary_point(at(130), base, 4, 4.0, &quantiles(7.0, 0.5, 0.25)),
+            ],
+        )],
+    );
+    for (aggregation, expected) in [
+        ("p50", [Some(4.0), Some(7.0)]),
+        ("p95", [Some(2.0), Some(0.5)]),
+        ("p99", [Some(9.0), Some(0.25)]),
+    ] {
+        let result = server.metric_query(query_body("gc", at(60), at(180), 60 * SEC, aggregation));
+        assert_values(&single_group(&result), &expected);
+    }
+}
+
+#[test]
+fn a_summary_without_the_asked_quantile_is_a_bad_request_listing_its_quantiles() {
+    let server = Server::start("metrics_summary_missing_quantile");
+    let base = yesterday();
+    server.ingest_metrics(
+        "svc",
+        vec![summary_of(
+            "gc",
+            vec![summary_point(
+                base + 70 * SEC,
+                base,
+                1,
+                1.0,
+                &[(0.5, 1.0), (0.99, 2.0)],
+            )],
+        )],
+    );
+    let body = query_body("gc", base + 60 * SEC, base + 120 * SEC, 60 * SEC, "p95");
+    let response = server.api_post("/api/metrics/query", &[READER_AUTH], &body);
+    assert_eq!(response.status, 400);
+    let error: Value = serde_json::from_slice(&response.body).unwrap();
+    let message = error["error"].as_str().unwrap();
+    assert!(message.contains("0.5, 0.99"), "{message}");
+}
+
+#[test]
+fn summaries_reject_max() {
+    let server = Server::start("metrics_summary_max");
+    let base = yesterday();
+    server.ingest_metrics(
+        "svc",
+        vec![summary_of(
+            "gc",
+            vec![summary_point(base + 70 * SEC, base, 1, 1.0, &[])],
+        )],
+    );
+    let body = query_body("gc", base + 60 * SEC, base + 120 * SEC, 60 * SEC, "max");
+    let response = server.api_post("/api/metrics/query", &[READER_AUTH], &body);
+    assert_eq!(response.status, 400);
+}
+
+#[test]
+fn summary_avg_and_rate_come_from_the_counts_and_sums() {
+    let server = Server::start("metrics_summary_avg_rate");
+    let base = yesterday();
+    let at = |seconds: u64| base + seconds * SEC;
+    server.ingest_metrics(
+        "svc",
+        vec![summary_of(
+            "gc",
+            vec![
+                summary_point(at(30), base, 100, 100.0, &[]),
+                summary_point(at(90), base, 700, 700.0 + 300.0, &[]),
+                summary_point(at(150), base, 1000, 1000.0 + 600.0, &[]),
+            ],
+        )],
+    );
+    let avg = server.metric_query(query_body("gc", at(60), at(180), 60 * SEC, "avg"));
+    assert_values(&single_group(&avg), &[Some(1.5), Some(2.0)]);
+    let rate = server.metric_query(query_body("gc", at(60), at(180), 60 * SEC, "rate"));
+    assert_values(&single_group(&rate), &[Some(10.0), Some(5.0)]);
 }
 
 #[test]
@@ -864,6 +986,10 @@ fn names_report_kind_and_unit() {
             ),
             gauge_of("both", point.clone()),
             sum_of("both", true, point),
+            summary_of(
+                "gc",
+                vec![summary_point(base + 10 * SEC, base, 1, 1.0, &[])],
+            ),
         ],
     );
     let entry =
@@ -874,6 +1000,7 @@ fn names_report_kind_and_unit() {
             entry("both", "gauge", "1"),
             entry("both", "counter", "1"),
             entry("bytes", "counter", "By"),
+            entry("gc", "summary", "s"),
             entry("latency", "histogram", "s"),
             entry("load", "gauge", "%"),
             entry("queue", "updowncounter", "{item}"),

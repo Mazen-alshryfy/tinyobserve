@@ -1741,6 +1741,22 @@ fn histograms_round_trip() {
 }
 
 #[test]
+fn summaries_round_trip() {
+    let summary = |quantiles| {
+        PointValue::Summary(telemetry::Summary {
+            count: 3,
+            sum: 4.5,
+            quantiles,
+        })
+    };
+    round_trip(
+        "metric_summary_some",
+        summary(vec![(0.5, 1.0), (0.99, 2.5), (1.0, f64::INFINITY)]),
+    );
+    round_trip("metric_summary_none", summary(Vec::new()));
+}
+
+#[test]
 fn nan_gauge_round_trips() {
     let dir = temp_dir("metric_nan");
     let store = SqliteLogStore::start(&dir).unwrap();
@@ -2833,6 +2849,22 @@ fn sum_point(name: &str, time: u64, value: i64, monotonic: bool, flags: u32) -> 
     }
 }
 
+fn summary_point(time: u64, count: u64) -> Point {
+    Point {
+        start_time_unix_nano: 1,
+        ..metric(
+            "m",
+            time,
+            &attrs("svc"),
+            PointValue::Summary(telemetry::Summary {
+                count,
+                sum: count as f64,
+                quantiles: Vec::new(),
+            }),
+        )
+    }
+}
+
 fn counter_point(time: u64, value: i64) -> Point {
     sum_point("m", time, value, true, 0)
 }
@@ -3016,6 +3048,21 @@ fn baseline_is_found_in_the_previous_day_file() {
             counter_point(DAY - 5 * SEC, 100),
             counter_point(DAY + 5 * SEC, 150),
             counter_point(DAY + 15 * SEC, 250),
+        ],
+    );
+    let query = metric_query(DAY, DAY + 20 * SEC, 10 * SEC, telemetry::Aggregation::Rate);
+    let result = aggregate(&dir, &query, 100).unwrap();
+    assert_eq!(first_values(&result), vec![Some(5.0), Some(10.0)]);
+}
+
+#[test]
+fn summary_rate_baseline_is_found_in_the_previous_day_file() {
+    let dir = stored(
+        "agg_summary_baseline_prev",
+        vec![
+            summary_point(DAY - 5 * SEC, 100),
+            summary_point(DAY + 5 * SEC, 150),
+            summary_point(DAY + 15 * SEC, 250),
         ],
     );
     let query = metric_query(DAY, DAY + 20 * SEC, 10 * SEC, telemetry::Aggregation::Rate);

@@ -171,6 +171,17 @@ pub struct Histogram {
     pub explicit_bounds: Vec<f64>,
 }
 
+/// A summary of recorded values; `count` and `sum` are cumulative (OTLP summaries have no temporality).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    /// Number of recorded values.
+    pub count: u64,
+    /// Sum of recorded values.
+    pub sum: f64,
+    /// `(quantile, value)` pairs as sent.
+    pub quantiles: Vec<(f64, f64)>,
+}
+
 /// Payload of a metric point; the variant sets the metric kind.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PointValue {
@@ -192,6 +203,8 @@ pub enum PointValue {
         /// Whether the buckets cover a change or a running total.
         temporality: Temporality,
     },
+    /// Summary with client-side quantiles.
+    Summary(Summary),
 }
 
 /// One metric data point with the identity of its series.

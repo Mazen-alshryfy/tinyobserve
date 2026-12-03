@@ -3,7 +3,7 @@ use std::sync::Arc;
 use prost::Message;
 
 use crate::read::kind_from_sql;
-use crate::schema::{KIND_GAUGE, KIND_HISTOGRAM, KIND_SUM};
+use crate::schema::{KIND_GAUGE, KIND_HISTOGRAM, KIND_SUM, KIND_SUMMARY};
 use crate::{Error, wire};
 use tinyobserve_telemetry::{
     self as telemetry, AnyValue, KeyValue, LogRecord, MetricKind, Number, Point, PointValue, Span,
@@ -140,6 +140,7 @@ pub(crate) fn series_parts(value: &PointValue) -> (i64, bool, i64) {
         PointValue::Histogram { temporality, .. } => {
             (KIND_HISTOGRAM, false, temporality_to_sql(*temporality))
         }
+        PointValue::Summary(_) => (KIND_SUMMARY, false, 0),
     }
 }
 
@@ -195,6 +196,18 @@ pub(crate) fn value_to_sql(value: &PointValue) -> rusqlite::types::Value {
             }
             .encode_to_vec(),
         ),
+        PointValue::Summary(summary) => rusqlite::types::Value::Blob(
+            wire::Summary {
+                count: summary.count,
+                sum: summary.sum,
+                quantile_values: summary
+                    .quantiles
+                    .iter()
+                    .map(|&(quantile, value)| wire::ValueAtQuantile { quantile, value })
+                    .collect(),
+            }
+            .encode_to_vec(),
+        ),
     }
 }
 
@@ -235,6 +248,21 @@ pub(crate) fn read_value(
                 },
                 temporality,
             }
+        }
+        MetricKind::Summary => {
+            let Value::Blob(blob) = value else {
+                return Err(corrupt("value"));
+            };
+            let summary = wire::Summary::decode(blob.as_slice())?;
+            PointValue::Summary(telemetry::Summary {
+                count: summary.count,
+                sum: summary.sum,
+                quantiles: summary
+                    .quantile_values
+                    .into_iter()
+                    .map(|q| (q.quantile, q.value))
+                    .collect(),
+            })
         }
     })
 }

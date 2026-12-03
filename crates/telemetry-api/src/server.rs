@@ -266,6 +266,9 @@ fn query_error(kind: &str, err: QueryError) -> Reply {
         QueryError::ReadFailed(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "search failed"),
         QueryError::NotFound(message) => error(StatusCode::NOT_FOUND, message),
         QueryError::TimedOut => unavailable("storage read timed out"),
+        err @ QueryError::MissingQuantile { .. } => {
+            error(StatusCode::BAD_REQUEST, &err.to_string())
+        }
     }
 }
 

@@ -74,7 +74,7 @@ _Avoid_: time series, stream, metric (when the labelled instance is meant)
 A resource attribute or data-point attribute of a Series. Shown together on the Metrics page, marked by kind, since queries filter them differently.
 
 **Point**:
-One timestamped value of a Series: a number for Gauges and Sums, a count, sum and bucket counts for Histograms.
+One timestamped value of a Series: a number for Gauges and Sums, a count, sum and bucket counts for Histograms, and a count, sum and (quantile, value) pairs for Summaries.
 _Avoid_: sample, datapoint, measurement
 
 **Step**:

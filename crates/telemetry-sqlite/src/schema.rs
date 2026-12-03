@@ -81,3 +81,4 @@ pub(crate) const BATCHES_SCHEMA: &str =
 pub(crate) const KIND_GAUGE: i64 = 1;
 pub(crate) const KIND_SUM: i64 = 2;
 pub(crate) const KIND_HISTOGRAM: i64 = 3;
+pub(crate) const KIND_SUMMARY: i64 = 4;

@@ -216,7 +216,7 @@ window.routeDashboards = (() => {
       return "ok";
     }
     const hits = metrics.filter((metric) => metric.name === q.metric);
-    return { data, unit: hits.length === 1 ? hits[0].unit : "" };
+    return { data, unit: hits.length === 1 ? hits[0].unit : "", kind: hits.length === 1 ? hits[0].kind : undefined };
   }
 
   const LEVELS = { ok: "OK", warn: "Warning", critical: "Critical" };
@@ -234,12 +234,13 @@ window.routeDashboards = (() => {
       if (typeof got === "string") return got;
       await libs();
       if (signal.aborted) return "aborted";
-      const { data, unit } = got;
+      const { data, unit, kind } = got;
       p.chart ??= window.makeChart(p.box);
       p.chart.show(data, {
         name: q.metric,
         title,
         unit,
+        kind,
         agg: q.aggregation,
         aggText: AGG[q.aggregation],
         by: q.by,
@@ -256,7 +257,7 @@ window.routeDashboards = (() => {
       if (typeof got === "string") return got;
       await load("/charts.js", LIB_ERROR);
       if (signal.aborted) return "aborted";
-      const unit = makeChart.unitLabel(got.unit, q.aggregation);
+      const unit = makeChart.unitLabel(got.unit, q.aggregation, got.kind);
       const tiles = got.data.groups.map((g) => {
         const v = g.values[0];
         const level = levelOf(v, p.panel.thresholds);

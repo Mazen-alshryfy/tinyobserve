@@ -5,7 +5,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::query::has;
-use crate::{AnyValue, Histogram, KeyValue, Number, PointValue, QueryError, Temporality};
+use crate::{AnyValue, Histogram, KeyValue, Number, PointValue, QueryError, Summary, Temporality};
 
 /// Most steps one metric query may span; larger queries are rejected.
 pub const MAX_STEPS: u64 = 1000;
@@ -24,13 +24,13 @@ pub enum Aggregation {
     Max,
     /// Latest point in the step.
     Last,
-    /// Increase per second over the step, for sum metrics only.
+    /// Increase per second over the step, for sum metrics and summaries only.
     Rate,
-    /// 50th percentile estimated from histogram buckets, histograms only.
+    /// 50th percentile estimated from histogram buckets, or the stored quantile of a summary.
     P50,
-    /// 95th percentile estimated from histogram buckets, histograms only.
+    /// 95th percentile estimated from histogram buckets, or the stored quantile of a summary.
     P95,
-    /// 99th percentile estimated from histogram buckets, histograms only.
+    /// 99th percentile estimated from histogram buckets, or the stored quantile of a summary.
     P99,
 }
 
@@ -62,6 +62,8 @@ pub enum MetricKind {
         /// Whether the buckets cover a change or a running total.
         temporality: Temporality,
     },
+    /// Summary with client-side quantiles.
+    Summary,
 }
 
 /// Aggregation of one metric over a time range, in fixed steps.
@@ -181,6 +183,11 @@ impl Cell {
         self.count = self.count.saturating_add(1);
     }
 
+    fn add_mean(&mut self, sum: f64, count: u64) {
+        self.value += sum;
+        self.count = self.count.saturating_add(count);
+    }
+
     fn read(&self, aggregation: Aggregation, width_nanos: u64) -> Option<f64> {
         if self.count == 0 {
             return None;
@@ -257,6 +264,12 @@ struct HistCell {
     counts: Vec<u64>,
 }
 
+struct PreviousSummary {
+    start_time: u64,
+    count: u64,
+    sum: f64,
+}
+
 struct PreviousHistogram {
     start_time: u64,
     count: u64,
@@ -302,6 +315,7 @@ struct SeriesState {
     kind: MetricKind,
     previous: Option<Previous>,
     previous_histogram: Option<PreviousHistogram>,
+    previous_summary: Option<PreviousSummary>,
     charged_buckets: usize,
     group: usize,
     last_time: Option<u64>,
@@ -322,6 +336,7 @@ pub struct Aggregator {
     used: usize,
     series: HashMap<u64, SeriesState>,
     groups: Vec<GroupState>,
+    summaries: Option<bool>,
 }
 
 fn size_of_value(value: &AnyValue) -> usize {
@@ -377,6 +392,7 @@ impl Aggregator {
             used: 0,
             series: HashMap::new(),
             groups: Vec::new(),
+            summaries: None,
         })
     }
 
@@ -399,14 +415,16 @@ impl Aggregator {
             return Ok(false);
         }
         match (self.query.aggregation, kind) {
-            (Aggregation::Rate, MetricKind::Sum { .. }) => {}
+            (Aggregation::Rate, MetricKind::Sum { .. } | MetricKind::Summary) => {}
             (Aggregation::Rate, _) => {
-                return Err(QueryError::InvalidQuery("rate needs a sum metric"));
+                return Err(QueryError::InvalidQuery(
+                    "rate needs a sum metric or a summary",
+                ));
             }
-            (a, MetricKind::Histogram { .. }) if a.quantile().is_some() => {}
+            (a, MetricKind::Histogram { .. } | MetricKind::Summary) if a.quantile().is_some() => {}
             (a, _) if a.quantile().is_some() => {
                 return Err(QueryError::InvalidQuery(
-                    "p50, p95 and p99 need a histogram metric",
+                    "p50, p95 and p99 need a histogram metric or a summary",
                 ));
             }
             (_, MetricKind::Histogram { .. }) => {
@@ -414,7 +432,19 @@ impl Aggregator {
                     "histograms support only p50, p95 and p99",
                 ));
             }
+            (Aggregation::Avg, MetricKind::Summary) => {}
+            (_, MetricKind::Summary) => {
+                return Err(QueryError::InvalidQuery(
+                    "summaries support only p50, p95, p99, avg and rate",
+                ));
+            }
             _ => {}
+        }
+        let is_summary = kind == MetricKind::Summary;
+        if *self.summaries.get_or_insert(is_summary) != is_summary {
+            return Err(QueryError::InvalidQuery(
+                "metric mixes summaries with other kinds, add filters",
+            ));
         }
         if self.series.len() >= self.limits.series {
             return Err(QueryError::InvalidQuery(
@@ -489,6 +519,7 @@ impl Aggregator {
                 kind,
                 previous: None,
                 previous_histogram: None,
+                previous_summary: None,
                 charged_buckets: 0,
                 group,
                 last_time: None,
@@ -501,9 +532,9 @@ impl Aggregator {
     /// Whether a point before the range already seeded this series.
     #[must_use]
     pub fn has_baseline(&self, id: u64) -> bool {
-        self.series
-            .get(&id)
-            .is_some_and(|s| s.previous.is_some() || s.previous_histogram.is_some())
+        self.series.get(&id).is_some_and(|s| {
+            s.previous.is_some() || s.previous_histogram.is_some() || s.previous_summary.is_some()
+        })
     }
 
     /// Whether `series` accepted this series id.
@@ -526,6 +557,7 @@ impl Aggregator {
                 MetricKind::Histogram { temporality } => {
                     aggregation.quantile().is_some() && temporality != Temporality::Delta
                 }
+                MetricKind::Summary => matches!(aggregation, Aggregation::Rate | Aggregation::Avg),
                 MetricKind::Gauge => false,
             })
             .map(|(id, _)| *id)
@@ -553,6 +585,9 @@ impl Aggregator {
                     flags,
                     histogram,
                 );
+            }
+            PointValue::Summary(s) => {
+                return self.summary_point(id, start_time_unix_nano, time_unix_nano, flags, &s);
             }
         };
         let v = as_f64(n);
@@ -605,6 +640,85 @@ impl Aggregator {
             state.pending = Some((index, v));
         } else {
             cell.add(query.aggregation, v);
+        }
+        Ok(())
+    }
+
+    fn summary_point(
+        &mut self,
+        id: u64,
+        start_time: u64,
+        time: u64,
+        flags: u32,
+        s: &Summary,
+    ) -> Result<(), QueryError> {
+        let Some(state) = self.series.get_mut(&id) else {
+            return Ok(());
+        };
+        let query = &self.query;
+        let aggregation = query.aggregation;
+        let flagged = flags & 1 != 0;
+        let unusable = flagged || (aggregation == Aggregation::Avg && !s.sum.is_finite());
+        if state.last_time.is_some_and(|t| t >= time) || time >= query.end_unix_nano {
+            return Ok(());
+        }
+        if time < query.start_unix_nano {
+            let seeds = matches!(aggregation, Aggregation::Rate | Aggregation::Avg);
+            if seeds && !unusable && state.previous_summary.is_none() {
+                state.previous_summary = Some(PreviousSummary {
+                    start_time,
+                    count: s.count,
+                    sum: s.sum,
+                });
+                state.last_time = Some(time);
+            }
+            return Ok(());
+        }
+        let index = (time - query.start_unix_nano) / query.step_nanos;
+        let Ok(index) = usize::try_from(index) else {
+            return Ok(());
+        };
+        let Some(cell) = self.groups[state.group].cells.get_mut(index) else {
+            return Ok(());
+        };
+        if let Some(q) = aggregation.quantile() {
+            if flagged {
+                return Ok(());
+            }
+            state.last_time = Some(time);
+            let Some((_, v)) = s.quantiles.iter().find(|(k, _)| k.total_cmp(&q).is_eq()) else {
+                return Err(QueryError::MissingQuantile {
+                    wanted: q,
+                    available: s.quantiles.iter().map(|(k, _)| *k).collect(),
+                });
+            };
+            if v.is_finite() {
+                cell.add(Aggregation::Max, *v);
+            }
+            return Ok(());
+        }
+        state.last_time = Some(time);
+        if unusable {
+            return Ok(());
+        }
+        let previous = state.previous_summary.replace(PreviousSummary {
+            start_time,
+            count: s.count,
+            sum: s.sum,
+        });
+        let Some(p) = previous else {
+            return Ok(());
+        };
+        let reset = !continues(p.start_time, start_time) || s.count < p.count;
+        let (dcount, dsum) = if reset {
+            (s.count, s.sum)
+        } else {
+            (s.count - p.count, s.sum - p.sum)
+        };
+        if aggregation == Aggregation::Rate {
+            cell.add(Aggregation::Rate, dcount as f64);
+        } else if dcount != 0 && dsum.is_finite() {
+            cell.add_mean(dsum, dcount);
         }
         Ok(())
     }
@@ -748,12 +862,18 @@ impl Aggregator {
             }
         }
         let aggregation = self.query.aggregation;
+        let summaries = self.summaries;
         let groups = self
             .groups
             .into_iter()
             .map(|g| MetricGroup {
                 labels: g.labels,
                 values: match aggregation.quantile() {
+                    Some(_) if summaries == Some(true) => g
+                        .cells
+                        .iter()
+                        .map(|c| c.read(Aggregation::Max, 0))
+                        .collect(),
                     Some(q) => g
                         .histograms
                         .iter()
@@ -1711,5 +1831,201 @@ mod tests {
         rate_put(&mut a, 1, 1, 95, p(9_007_199_254_740_993));
         rate_put(&mut a, 1, 1, 105, p(9_007_199_254_740_995));
         assert_eq!(rate_of(a)[0], Some(0.2));
+    }
+
+    const SUMMARY: MetricKind = MetricKind::Summary;
+
+    fn summary(count: u64, sum: f64, quantiles: &[(f64, f64)]) -> PointValue {
+        PointValue::Summary(Summary {
+            count,
+            sum,
+            quantiles: quantiles.to_vec(),
+        })
+    }
+
+    fn quantile_summary(p50: f64, p95: f64, p99: f64) -> PointValue {
+        summary(1, 1.0, &[(0.5, p50), (0.95, p95), (0.99, p99)])
+    }
+
+    fn summary_agg(aggregation: Aggregation, q: &MetricQuery) -> Aggregator {
+        let q = MetricQuery {
+            aggregation,
+            ..q.clone()
+        };
+        let mut a = agg(&q);
+        assert!(a.series(1, SUMMARY, &[], &[]).unwrap());
+        a
+    }
+
+    #[test]
+    fn summary_quantiles_return_the_stored_value() {
+        for (aggregation, expected) in [
+            (Aggregation::P50, 1.0),
+            (Aggregation::P95, 2.0),
+            (Aggregation::P99, 3.0),
+        ] {
+            let mut a = summary_agg(aggregation, &query(aggregation));
+            put(&mut a, 1, 105, quantile_summary(1.0, 2.0, 3.0));
+            assert_eq!(values(&a.finish()), vec![vec![Some(expected), None, None]]);
+        }
+    }
+
+    #[test]
+    fn summary_quantile_is_the_largest_across_points_and_series() {
+        let mut a = summary_agg(Aggregation::P95, &query(Aggregation::P95));
+        assert!(a.series(2, SUMMARY, &[], &[]).unwrap());
+        put(&mut a, 1, 101, quantile_summary(0.0, 4.0, 0.0));
+        put(&mut a, 1, 102, quantile_summary(0.0, 2.0, 0.0));
+        put(&mut a, 2, 103, quantile_summary(0.0, 9.0, 0.0));
+        put(&mut a, 2, 104, quantile_summary(0.0, 1.0, 0.0));
+        assert_eq!(values(&a.finish()), vec![vec![Some(9.0), None, None]]);
+    }
+
+    #[test]
+    fn summaries_reject_other_aggregations() {
+        for aggregation in [
+            Aggregation::Max,
+            Aggregation::Sum,
+            Aggregation::Min,
+            Aggregation::Last,
+        ] {
+            let mut a = agg(&query(aggregation));
+            let err = a.series(1, SUMMARY, &[], &[]).unwrap_err();
+            assert!(err.to_string().contains("support only p50"));
+        }
+    }
+
+    #[test]
+    fn missing_quantile_names_the_ones_present() {
+        let mut a = summary_agg(Aggregation::P95, &query(Aggregation::P95));
+        let err = a
+            .point(1, 0, 105, 0, summary(1, 1.0, &[(0.5, 1.0), (0.99, 2.0)]))
+            .unwrap_err();
+        assert!(matches!(err, QueryError::MissingQuantile { .. }));
+        assert_eq!(
+            err.to_string(),
+            "summary has no 0.95 quantile, it has 0.5, 0.99"
+        );
+        let err = a.point(1, 0, 106, 0, summary(1, 1.0, &[])).unwrap_err();
+        assert_eq!(err.to_string(), "summary has no 0.95 quantile, it has none");
+    }
+
+    #[test]
+    fn non_finite_summary_quantile_is_skipped() {
+        let mut a = summary_agg(Aggregation::P50, &query(Aggregation::P50));
+        put(&mut a, 1, 105, quantile_summary(f64::NAN, 0.0, 0.0));
+        put(&mut a, 1, 115, quantile_summary(f64::INFINITY, 0.0, 0.0));
+        put(&mut a, 1, 125, quantile_summary(4.0, 0.0, 0.0));
+        assert_eq!(values(&a.finish()), vec![vec![None, None, Some(4.0)]]);
+    }
+
+    #[test]
+    fn summary_cannot_mix_with_other_kinds() {
+        let hist = MetricKind::Histogram {
+            temporality: Temporality::Cumulative,
+        };
+        for (aggregation, first, second) in [
+            (Aggregation::Avg, SUMMARY, GAUGE),
+            (Aggregation::Avg, GAUGE, SUMMARY),
+            (Aggregation::P50, SUMMARY, hist),
+            (Aggregation::P50, hist, SUMMARY),
+        ] {
+            let mut a = agg(&query(aggregation));
+            assert!(a.series(1, first, &[], &[]).unwrap());
+            let err = a.series(2, second, &[], &[]).unwrap_err();
+            assert!(err.to_string().contains("mixes summaries"));
+        }
+    }
+
+    #[test]
+    fn filtered_out_summary_does_not_mix() {
+        let q = MetricQuery {
+            attributes: vec![("host".into(), s("a"))],
+            ..query(Aggregation::Avg)
+        };
+        let mut a = agg(&q);
+        assert!(a.series(1, GAUGE, &[], &[kv("host", s("a"))]).unwrap());
+        assert!(!a.series(2, SUMMARY, &[], &[kv("host", s("b"))]).unwrap());
+    }
+
+    #[test]
+    fn summary_avg_is_change_in_sum_over_change_in_count() {
+        let mut a = summary_agg(Aggregation::Avg, &query(Aggregation::Avg));
+        put(&mut a, 1, 101, summary(2, 10.0, &[]));
+        put(&mut a, 1, 105, summary(4, 30.0, &[]));
+        put(&mut a, 1, 115, summary(4, 30.0, &[]));
+        put(&mut a, 1, 125, summary(8, 50.0, &[]));
+        assert_eq!(values(&a.finish()), vec![vec![Some(10.0), None, Some(5.0)]]);
+    }
+
+    #[test]
+    fn summary_avg_leaves_out_a_non_finite_sum() {
+        let mut a = summary_agg(Aggregation::Avg, &query(Aggregation::Avg));
+        put(&mut a, 1, 101, summary(2, 10.0, &[]));
+        put(&mut a, 1, 105, summary(3, f64::NAN, &[]));
+        put(&mut a, 1, 115, summary(4, 14.0, &[]));
+        assert_eq!(values(&a.finish()), vec![vec![None, Some(2.0), None]]);
+    }
+
+    #[test]
+    fn summary_rate_is_change_in_count_per_second() {
+        let mut a = summary_agg(Aggregation::Rate, &rate_query());
+        rate_put(&mut a, 1, 1, 101, summary(10, 0.0, &[]));
+        rate_put(&mut a, 1, 1, 105, summary(60, 0.0, &[]));
+        rate_put(&mut a, 1, 1, 115, summary(60, 0.0, &[]));
+        rate_put(&mut a, 1, 1, 125, summary(80, 0.0, &[]));
+        assert_eq!(rate_of(a), vec![Some(5.0), Some(0.0), Some(2.0)]);
+    }
+
+    #[test]
+    fn summary_rate_credits_the_new_count_on_a_reset() {
+        let mut a = summary_agg(Aggregation::Rate, &rate_query());
+        rate_put(&mut a, 1, 1, 101, summary(100, 0.0, &[]));
+        rate_put(&mut a, 1, 1, 105, summary(10, 0.0, &[]));
+        rate_put(&mut a, 1, 2, 115, summary(30, 0.0, &[]));
+        assert_eq!(rate_of(a), vec![Some(1.0), Some(3.0), None]);
+    }
+
+    #[test]
+    fn summary_rate_uses_the_real_width_of_a_short_last_step() {
+        let q = MetricQuery {
+            end_unix_nano: 125 * SEC,
+            ..rate_query()
+        };
+        let mut a = summary_agg(Aggregation::Rate, &q);
+        rate_put(&mut a, 1, 1, 115, summary(0, 0.0, &[]));
+        rate_put(&mut a, 1, 1, 124, summary(10, 0.0, &[]));
+        assert_eq!(rate_of(a), vec![None, None, Some(2.0)]);
+    }
+
+    #[test]
+    fn summary_baseline_before_the_range_seeds_the_first_step() {
+        let mut a = summary_agg(Aggregation::Rate, &rate_query());
+        rate_put(&mut a, 1, 1, 95, summary(100, 0.0, &[]));
+        rate_put(&mut a, 1, 1, 105, summary(150, 0.0, &[]));
+        assert_eq!(rate_of(a), vec![Some(5.0), None, None]);
+    }
+
+    #[test]
+    fn unusable_summary_baseline_leaves_the_series_unseeded() {
+        let mut a = summary_agg(Aggregation::Rate, &rate_query());
+        a.point(1, 1, 95 * SEC, 1, summary(999, 0.0, &[])).unwrap();
+        assert!(!a.has_baseline(1));
+        rate_put(&mut a, 1, 1, 90, summary(100, 0.0, &[]));
+        assert!(a.has_baseline(1));
+        rate_put(&mut a, 1, 1, 105, summary(150, 0.0, &[]));
+        assert_eq!(rate_of(a), vec![Some(5.0), None, None]);
+    }
+
+    #[test]
+    fn baseline_series_includes_summaries_for_rate_and_avg_only() {
+        for (aggregation, expected) in [
+            (Aggregation::Rate, vec![1]),
+            (Aggregation::Avg, vec![1]),
+            (Aggregation::P95, Vec::new()),
+        ] {
+            let a = summary_agg(aggregation, &query(aggregation));
+            assert_eq!(a.baseline_series(), expected);
+        }
     }
 }

@@ -28,7 +28,7 @@ The page needs the metric kind to offer only the aggregations that work, and the
 }
 ```
 
-- `kind` is `gauge`, `counter` (monotonic Sum), `updowncounter` (Sum that is not monotonic) or `histogram`. Temporality is not exposed: the page does not need it.
+- `kind` is `gauge`, `counter` (monotonic Sum), `updowncounter` (Sum that is not monotonic), `histogram` or `summary`. Temporality is not exposed: the page does not need it.
 - One entry per distinct (name, kind, unit), sorted by name. A name stored with two kinds or units appears twice. The 1000 cap counts entries.
 - This replaces `names`. The only consumers are this page and `docs/install.md`, both changed in this story. See open decision 1.
 
@@ -171,6 +171,7 @@ There is no separate Service field: `attributes` matches resource attributes, so
 | `counter` | Rate per second, Last value |
 | `updowncounter` | Last value, Average, Min, Max, Sum, Rate per second |
 | `histogram` | p95, p50 (median), p99 |
+| `summary` | p95, p50 (median), p99, Average, Rate per second |
 | unknown (typed name not in the list, or one name with several kinds) | all nine, default Average |
 
 Option values are the API names (`avg`, `min`, `max`, `last`, `sum`, `rate`, `p50`, `p95`, `p99`).
@@ -208,7 +209,7 @@ Option values are the API names (`avg`, `min`, `max`, `last`, `sum`, `rate`, `p5
 ### Units
 
 - `unit` from `/names`. Empty or `1` shows no unit. A curly-brace annotation like `{requests}` shows as `requests`. Anything else shows as is (`s`, `ms`, `By`).
-- With `rate`, `/s` is appended: `requests/s`, `By/s`, or `per second` when there is no unit.
+- With `rate`, `/s` is appended: `requests/s`, `By/s`, or `per second` when there is no unit. A summary rate counts observations, so it always shows `per second`, never `s/s`.
 - Values in the legend, readout and table: 3 significant digits, with `k`, `M`, `G` above 10,000, then the unit: `1.18 s`, `12.4 k requests/s`.
 
 ### Groups, colours and the 8-line cap
@@ -312,7 +313,7 @@ Server `400` messages mapped to a field (match by substring of `error`):
 
 | `error` contains | Field | Message |
 |---|---|---|
-| `needs a sum metric`, `need a histogram metric`, `support only p50` | Aggregation | "Error: This metric can't use this aggregation (server said: {error}). Pick another one." |
+| `needs a sum metric`, `need a histogram metric`, `support only p50`, `quantile, it has`, `mixes summaries` | Aggregation | "Error: This metric can't use this aggregation (server said: {error}). Pick another one." |
 | `too many steps` | Step | "Error: Too many points. Pick a larger step." |
 | `too many groups` | Group by | "Error: More than 100 groups. Remove a key or add an attribute filter." |
 

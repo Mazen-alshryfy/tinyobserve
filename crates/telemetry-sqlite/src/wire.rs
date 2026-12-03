@@ -65,6 +65,25 @@ pub struct Histogram {
     pub max: Option<f64>,
 }
 
+// Tags follow OTLP SummaryDataPoint.
+#[derive(Clone, PartialEq, Message)]
+pub struct Summary {
+    #[prost(fixed64, tag = "4")]
+    pub count: u64,
+    #[prost(double, tag = "5")]
+    pub sum: f64,
+    #[prost(message, repeated, tag = "6")]
+    pub quantile_values: Vec<ValueAtQuantile>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ValueAtQuantile {
+    #[prost(double, tag = "1")]
+    pub quantile: f64,
+    #[prost(double, tag = "2")]
+    pub value: f64,
+}
+
 // Events and Links use the tags they have in OTLP Span, so each blob is a partial Span.
 #[derive(Clone, PartialEq, Message)]
 pub struct Event {
