@@ -1,0 +1,33 @@
+import { expect, test } from "@playwright/test";
+import { signIn } from "./sign-in.js";
+
+test("open a Dashboard and switch its Variable", async ({ page }) => {
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Checkout/ }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Checkout" })).toBeVisible();
+
+  const series = page.getByRole("region", { name: "Checkout latency", exact: true });
+  const value = page.getByRole("region", { name: "Checkout latency, whole range" });
+  const errors = page.getByRole("region", { name: "Checkout errors" });
+  const lines = errors.getByRole("list", { name: "Log lines, newest first" });
+
+  await expect(
+    series.getByRole("img", { name: /Chart of checkout\.latency, Average, by http\.route/ }),
+  ).toBeVisible();
+  await expect(series.getByRole("checkbox", { name: /http\.route=\/pay/ })).toBeVisible();
+  await expect(value.getByRole("listitem")).toContainText("OK");
+  await expect(value.getByRole("listitem")).toContainText("0.2");
+  await expect(lines).toContainText("payment declined (production)");
+  await expect(lines).not.toContainText("(staging)");
+
+  await page.getByLabel("deployment.environment").selectOption({ label: "staging" });
+  await expect(page).toHaveURL(/var=staging/);
+
+  await expect(series.getByRole("checkbox", { name: /http\.route=\/cart/ })).toBeVisible();
+  await expect(series.getByRole("checkbox", { name: /\/pay/ })).toHaveCount(0);
+  await expect(value.getByRole("listitem")).toContainText("Warning");
+  await expect(value.getByRole("listitem")).toContainText("0.8");
+  await expect(page.getByRole("status")).toContainText("1 warning");
+  await expect(lines).toContainText("payment declined (staging)");
+  await expect(lines).not.toContainText("(production)");
+});
