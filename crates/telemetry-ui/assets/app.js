@@ -500,7 +500,7 @@ function render(data, body, more) {
   const hasMore = state.cursor !== null && !capped;
   const hadFocus = document.activeElement === $("load-button");
   $("more").hidden = !state.count && state.cursor === null;
-  $("load-button").hidden = !hasMore;
+  $("load-buton").hidden = !hasMore;
   $("load-button").textContent = "Load older logs";
   $("more-error-panel").hidden = true;
   $("end-note").hidden = hasMore;
