@@ -33,7 +33,7 @@ sudo apt install "./$DEB"
 
 `sha256sum` must print `<package>: OK`. Stop if it does not.
 
-The package installs `/usr/bin/tinyobserve`, the systemd unit, and the example config as `/etc/tinyobserve/config.toml` (mode 0600, in a 0700 directory). It enables and starts the service. On the first install, it replaces the two placeholder tokens in the config with two different random 64-character hex tokens, so the service starts with private tokens.
+The package installs `/usr/bin/tinyobserve`, the systemd unit, and the example config as `/etc/tinyobserve/config.toml`. It creates the `tinyobserve` system user, makes the config `root:tinyobserve` mode 0640 in a `root:tinyobserve` 0750 directory, and creates `/etc/tinyobserve/dashboards` at 0750. It enables and starts the service. On the first install, it replaces the two placeholder tokens in the config with two different random 64-character hex tokens, so the service starts with private tokens.
 
 Read the tokens. The first `tokens` line is the ingest token and the second is the API token:
 
@@ -47,7 +47,7 @@ echo "api:    $API_TOKEN"
 
 Keep both values. The collector needs the ingest token, and the UI and query API need the API token. To edit the config, run `sudo $EDITOR /etc/tinyobserve/config.toml`, then `sudo systemctl restart tinyobserve`. Continue with section 3.
 
-The unit runs under a dynamic user and stores data in `/var/lib/private/tinyobserve`, also reachable as `/var/lib/tinyobserve`. At start and on reload, root copies `/etc/tinyobserve/config.toml` into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the file in `/etc` stays unreadable to other users.
+The unit runs as the `tinyobserve` user and stores data in `/var/lib/tinyobserve`. The service reads `/etc/tinyobserve/config.toml` directly and can only read it, because root owns the file.
 
 ## 2. Other Linux hosts: manual install
 
@@ -71,13 +71,15 @@ sudo install -m0755 "$ASSET" /usr/bin/tinyobserve
 
 ### Write the config
 
-The unit reads `/etc/tinyobserve/config.toml` as a root-owned file.
+The unit runs as the `tinyobserve` user and reads `/etc/tinyobserve/config.toml`, a file that root owns.
 
 ```sh
+sudo useradd --system --user-group --home-dir /var/lib/tinyobserve --no-create-home \
+  --shell /usr/sbin/nologin --comment tinyobserve tinyobserve
 RAW="https://raw.githubusercontent.com/jdrouet/tinyobserve/$VERSION"
 curl -fsSLO "$RAW/deploy/config.example.toml"
-sudo install -d -m0700 /etc/tinyobserve
-sudo install -m0600 config.example.toml /etc/tinyobserve/config.toml
+sudo install -d -o root -g tinyobserve -m0750 /etc/tinyobserve
+sudo install -o root -g tinyobserve -m0640 config.example.toml /etc/tinyobserve/config.toml
 INGEST_TOKEN="$(openssl rand -hex 32)"
 API_TOKEN="$(openssl rand -hex 32)"
 sudo sed -i \
@@ -99,7 +101,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tinyobserve
 ```
 
-The unit runs under a dynamic user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). At start and on reload, root copies `/etc/tinyobserve/config.toml` and the `/etc/tinyobserve/dashboards` directory, if it exists, read-only into a private runtime directory (`/run/tinyobserve`, mode 0700) that only the service user and root can reach, so the files in `/etc` stay unreadable to other users.
+The unit runs as the `tinyobserve` user and stores data in `/var/lib/tinyobserve` (`StateDirectory`). The service reads `/etc/tinyobserve/config.toml` directly and can only read it, because root owns the file.
 
 ## 3. Verify
 
@@ -837,11 +839,9 @@ Run:
 sudo systemctl reload tinyobserve
 ```
 
-This copies the config and the dashboards directory again and sends SIGHUP, and tinyobserve applies the new `[alerting]` section and the new Dashboards. The config file and every Dashboard file are checked, so an error in any section or file fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
+This sends SIGHUP, and tinyobserve rereads `/etc/tinyobserve/config.toml` and the dashboards directory and applies the new `[alerting]` section and the new Dashboards. The config file and every Dashboard file are checked, so an error in any section or file fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
 
 Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
-
-On a manual install, fetch the new unit file from the release when you upgrade, and run `sudo systemctl daemon-reload`. Without it, `reload` does not copy the config. A unit from an older release does not copy the dashboards directory either, so refresh the unit before you use it.
 
 ### Dashboards
 
@@ -909,7 +909,7 @@ A `value` Panel can also set `thresholds`. The keys are `warn` and `critical` (s
 
 #### Dashboards in their own files
 
-Instead of `[[dashboards]]` in the config file, you can keep each Dashboard in its own file in the `dashboards` directory next to `config.toml`. Create it with `sudo install -d -m0700 /etc/tinyobserve/dashboards` and keep the files owned by root. A file such as `/etc/tinyobserve/dashboards/timonier.toml` holds the same settings as one `[[dashboards]]` entry, at the top level:
+Instead of `[[dashboards]]` in the config file, you can keep each Dashboard in its own file in the `dashboards` directory next to `config.toml`. The package creates it. On a manual install, run `sudo install -d -o root -g tinyobserve -m0750 /etc/tinyobserve/dashboards`. Root owns the files, the `tinyobserve` group can read them and nobody else can change them, so create each one with `sudo install -o root -g tinyobserve -m0640 timonier.toml /etc/tinyobserve/dashboards/timonier.toml`. A file such as `/etc/tinyobserve/dashboards/timonier.toml` holds the same settings as one `[[dashboards]]` entry, at the top level:
 
 ```toml
 title = "timonier overview"
@@ -931,7 +931,7 @@ by = ["http.route"]
 
 The name of the Dashboard is the file name without `.toml`, here `timonier`. A file has no `name` and no `[[dashboards]]` wrapper, and tinyobserve refuses either. Only files that end in `.toml` are read. Other files, files whose name starts with a dot and subdirectories are ignored. The Dashboards of `config.toml` come first, then the files in order of file name. A name used in both places is refused, and the message names both.
 
-With the systemd unit, tinyobserve reads the copy in `/run/tinyobserve/dashboards`, so an error names that path. Fix the file with the same name in `/etc/tinyobserve/dashboards`.
+The service must be able to read each file, and the target of a symlink as well. A file it cannot read stops startup, and a reload keeps the previous Dashboards. A symlink into a directory that the service cannot enter is skipped without an error.
 
 An invalid Dashboard, in the config file or in a file, stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field` or, for a file, `panels[0] unknown field`. An invalid Dashboard in a reload keeps the previous Dashboards and logs the same message. To apply a change to a Dashboard, run `sudo systemctl reload tinyobserve`.
 
@@ -945,7 +945,37 @@ sudo apt install "./$DEB"
 
 The upgrade keeps your config and restarts the service. dpkg asks what to do if you and the package both changed the config. Config changes in the package do not reach a config that you edited.
 
+This applies to upgrades from versions that already run as the `tinyobserve` user. Versions before that, 0.6.0 and earlier, run under a dynamic user and have no automatic upgrade.
+
 A config without `[telemetry]` uses the defaults, so the first start after upgrading deletes logs older than 7 days.
+
+### Upgrading from 0.6.0 or earlier
+
+Do a clean reinstall. The stored data (metrics, logs, spans and alert state) is not carried over, because purge deletes it.
+
+1. Back up the config and the dashboards:
+
+   ```sh
+   mkdir tinyobserve-backup
+   sudo cp /etc/tinyobserve/config.toml tinyobserve-backup/
+   sudo cp -r /etc/tinyobserve/dashboards tinyobserve-backup/
+   ```
+
+   The second `cp` fails if you have no `dashboards` directory. Skip it then.
+2. Purge the old package: `sudo apt purge tinyobserve`.
+3. Install the new `.deb` as in section 1.
+4. Restore the config and the dashboards with the new owner and modes:
+
+   ```sh
+   sudo install -o root -g tinyobserve -m0640 tinyobserve-backup/config.toml /etc/tinyobserve/config.toml
+   sudo install -o root -g tinyobserve -m0640 tinyobserve-backup/dashboards/*.toml /etc/tinyobserve/dashboards/
+   ```
+
+   Skip the second `install` line if you had no dashboards.
+
+5. Run `sudo systemctl restart tinyobserve`.
+
+For a manual install, run `sudo systemctl disable --now tinyobserve`, then delete `/etc/systemd/system/tinyobserve.service`, `/var/lib/tinyobserve` (a symlink to `private/tinyobserve`) and `/var/lib/private/tinyobserve`, for example `sudo rm -rf /var/lib/tinyobserve /var/lib/private/tinyobserve`, and follow section 2 again. Keep your config and dashboards, and restore them with the modes from section 2.
 
 ## 9. Remove
 
@@ -953,9 +983,9 @@ A config without `[telemetry]` uses the defaults, so the first start after upgra
 sudo apt remove tinyobserve
 ```
 
-This stops and disables the service. It keeps the config and the data. To delete `/etc/tinyobserve` and the data as well, run `sudo apt purge tinyobserve`.
+This stops and disables the service. It keeps the config and the data. To delete `/etc/tinyobserve` and the data as well, run `sudo apt purge tinyobserve`. Purge keeps the `tinyobserve` system user.
 
-For a manual install, run `sudo systemctl disable --now tinyobserve`, then delete `/usr/bin/tinyobserve`, `/etc/systemd/system/tinyobserve.service`, `/etc/tinyobserve` and `/var/lib/private/tinyobserve`.
+For a manual install, run `sudo systemctl disable --now tinyobserve`, then delete `/usr/bin/tinyobserve`, `/etc/systemd/system/tinyobserve.service`, `/etc/tinyobserve` and `/var/lib/tinyobserve`. To remove the system user as well, run `sudo userdel tinyobserve`.
 
 ## 10. Run as a container
 

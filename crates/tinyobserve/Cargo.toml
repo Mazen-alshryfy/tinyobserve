@@ -13,7 +13,7 @@ maintainer = "Jeremie Drouet <jdrouet@users.noreply.github.com>"
 revision = "1"
 section = "net"
 priority = "optional"
-depends = "systemd (>= 247)"
+depends = "systemd (>= 247), procps, passwd"
 assets = [
   ["target/release/tinyobserve", "usr/bin/", "755"],
   ["../../deploy/config.example.toml", "etc/tinyobserve/config.toml", "600"],

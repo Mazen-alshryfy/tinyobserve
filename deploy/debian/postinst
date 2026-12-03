@@ -2,7 +2,7 @@
 set -e
 
 if [ "$1" = configure ]; then
-    chmod 0700 /etc/tinyobserve
+    getent passwd tinyobserve >/dev/null || useradd --system --user-group --home-dir /var/lib/tinyobserve --no-create-home --shell /usr/sbin/nologin --comment tinyobserve tinyobserve
     conf=/etc/tinyobserve/config.toml
     # Only a fresh install still has the placeholders, upgraded configs are left alone.
     if grep -q replace-with-ingest-token "$conf" && grep -q replace-with-api-token "$conf"; then
@@ -10,6 +10,11 @@ if [ "$1" = configure ]; then
         api=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
         sed -i "s/replace-with-ingest-token/$ingest/; s/replace-with-api-token/$api/" "$conf"
     fi
+    # dpkg can reinstall an unmodified conffile as root-only, so this runs on every configure.
+    chown root:tinyobserve /etc/tinyobserve "$conf"
+    chmod 0750 /etc/tinyobserve
+    chmod 0640 "$conf"
+    install -d -o root -g tinyobserve -m 0750 /etc/tinyobserve/dashboards
 fi
 
 #DEBHELPER#

@@ -73,11 +73,13 @@ jobs:
           bin="target/$TARGET/release/tinyobserve"
           sudo install -m0755 "$bin" /usr/bin/tinyobserve
           systemd-analyze verify deploy/tinyobserve.service
-          sudo install -d -m0700 /etc/tinyobserve
+          sudo useradd --system --user-group --home-dir /var/lib/tinyobserve --no-create-home \
+            --shell /usr/sbin/nologin --comment tinyobserve tinyobserve
+          sudo install -d -o root -g tinyobserve -m0750 /etc/tinyobserve
           ingest="$(openssl rand -hex 32)"
           api="$(openssl rand -hex 32)"
           sed -e "s/replace-with-ingest-token/$ingest/" -e "s/replace-with-api-token/$api/" \
-            deploy/config.example.toml | sudo install -m0600 /dev/stdin /etc/tinyobserve/config.toml
+            deploy/config.example.toml | sudo install -o root -g tinyobserve -m0640 /dev/stdin /etc/tinyobserve/config.toml
           sudo install -m0644 deploy/tinyobserve.service /etc/systemd/system/
           sudo systemctl daemon-reload
           sudo systemctl start tinyobserve
@@ -98,8 +100,17 @@ jobs:
 
           printf '\x0a\x04\x12\x02\x12\x00' > rec.bin
           wait_ready
+          pid="$(systemctl show -p MainPID --value tinyobserve)"
+          test "$(awk '$1 == "Uid:" {print $3}' "/proc/$pid/status")" = "$(id -u tinyobserve)"
+          test "$(awk '$1 == "Gid:" {print $3}' "/proc/$pid/status")" = "$(id -g tinyobserve)"
+          for cmd in ': >> /etc/tinyobserve/config.toml' 'touch /etc/tinyobserve/new' 'chmod 0666 /etc/tinyobserve/config.toml'; do
+            if sudo -u tinyobserve sh -c "$cmd" 2>/dev/null; then
+              echo "the service user could run: $cmd" >&2
+              exit 1
+            fi
+          done
           post_record
-          test -n "$(sudo find /var/lib/private/tinyobserve -name '*.sqlite')"
+          test -n "$(sudo find /var/lib/tinyobserve -name '*.sqlite')"
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/)" = 200
 
           sudo systemctl kill -s KILL tinyobserve
@@ -133,21 +144,18 @@ jobs:
             return 1
           }
           smoke='[.dashboards[] | select(.name == "smoke")]'
-          sudo install -d -m0700 /etc/tinyobserve/dashboards
-          printf 'title = "Smoke"\nrange = "1h"\n' | sudo install -m0600 /dev/stdin /etc/tinyobserve/dashboards/smoke.toml
+          sudo install -d -o root -g tinyobserve -m0750 /etc/tinyobserve/dashboards
+          printf 'title = "Smoke"\nrange = "1h"\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin /etc/tinyobserve/dashboards/smoke.toml
           sudo systemctl reload tinyobserve
           wait_dashboards "$smoke"' | map(.title) == ["Smoke"]'
-          test "$(sudo stat -c %a /run/tinyobserve/dashboards/smoke.toml)" = 444
-          test "$(sudo stat -c %a /run/tinyobserve/dashboards)" = 555
 
-          printf 'title = "Smoke 2"\nrange = "1h"\n' | sudo install -m0600 /dev/stdin /etc/tinyobserve/dashboards/smoke.toml
+          printf 'title = "Smoke 2"\nrange = "1h"\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin /etc/tinyobserve/dashboards/smoke.toml
           sudo systemctl reload tinyobserve
           wait_dashboards "$smoke"' | map(.title) == ["Smoke 2"]'
 
           sudo rm /etc/tinyobserve/dashboards/smoke.toml
           sudo systemctl reload tinyobserve
           wait_dashboards "$smoke"' | length == 0'
-          test ! -e /run/tinyobserve/dashboards/smoke.toml
         env:
           TARGET: ${{ matrix.target }}
       - name: Service log
@@ -204,6 +212,7 @@ jobs:
             test "$(dpkg-deb -I "$deb" conffiles)" = /etc/tinyobserve/config.toml
             dpkg-deb --fsys-tarfile "$deb" | tar -xO ./usr/bin/tinyobserve | cmp - "target/$triple/release/tinyobserve"
             dpkg-deb -c "$deb" | grep -E -- '^-rw------- .* \./etc/tinyobserve/config\.toml$'
+            dpkg-deb -f "$deb" Depends | grep -qw passwd
             dpkg-deb -c "$deb" | grep -E -- '\./(usr/)?lib/systemd/system/tinyobserve\.service$'
           }
           check amd64 x86_64-unknown-linux-musl
@@ -250,6 +259,7 @@ jobs:
           set -eu
           export DEBIAN_FRONTEND=noninteractive
           conf=/etc/tinyobserve/config.toml
+          dash=/etc/tinyobserve/dashboards
 
           wait_ready() {
             curl --silent --show-error --fail --output /dev/null \
@@ -264,22 +274,84 @@ jobs:
               --data-binary @rec.bin \
               http://127.0.0.1:4318/v1/logs
           }
+          dashboards() {
+            curl --silent --show-error --fail --request POST \
+              --header "Authorization: Bearer $api" \
+              --header 'Content-Type: application/json' \
+              http://127.0.0.1:8080/api/dashboards
+          }
+          wait_dashboards() {
+            for _ in $(seq 20); do
+              if dashboards | jq -e "$1" >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            dashboards
+            return 1
+          }
           one_deb() {
             set -- "$1"/tinyobserve_*_"$ARCH".deb
             test $# -eq 1
             echo "$1"
           }
+          refused() {
+            if sudo -u tinyobserve sh -c "$1" 2>/dev/null; then
+              echo "the service user could run: $1" >&2
+              exit 1
+            fi
+          }
+          exec_cmds() {
+            systemctl show -p "$1" --value tinyobserve | grep -o 'argv\[\][^;]*; flags=[^;]*;'
+          }
+          check_identity() {
+            uid="$(awk -F: '$1 == "tinyobserve" {print $3}' /etc/passwd)"
+            gid="$(awk -F: '$1 == "tinyobserve" {print $3}' /etc/group)"
+            test -n "$uid"
+            test -n "$gid"
+            test "$uid" -lt 1000
+            wait_ready
+            pid="$(systemctl show -p MainPID --value tinyobserve)"
+            test "$(awk '$1 == "Uid:" {print $3}' "/proc/$pid/status")" = "$uid"
+            test "$(awk '$1 == "Gid:" {print $3}' "/proc/$pid/status")" = "$gid"
+            test "$(systemctl show -p DynamicUser --value tinyobserve)" = no
+            test "$(systemctl show -p PrivateTmp --value tinyobserve)" = yes
+            test "$(systemctl show -p RemoveIPC --value tinyobserve)" = yes
+            test "$(exec_cmds ExecStartEx)" = 'argv[]=/usr/bin/tinyobserve --config /etc/tinyobserve/config.toml ; flags= ;'
+            # shellcheck disable=SC2016
+            test "$(exec_cmds ExecReloadEx)" = 'argv[]=/bin/kill -HUP $MAINPID ; flags= ;'
+            test -z "$(systemctl show -p ExecStartPre -p ExecStartPost -p ExecStop -p ExecStopPost --value tinyobserve)"
+          }
           check_modes() {
-            test "$(sudo stat -c %a /etc/tinyobserve)" = 700
-            test "$(sudo stat -c %a "$conf")" = 600
+            test "$(stat -c '%U:%G %a' /etc/tinyobserve)" = 'root:tinyobserve 750'
+            test "$(sudo stat -c '%U:%G %a' "$conf")" = 'root:tinyobserve 640'
+            test "$(sudo stat -c '%U:%G %a' "$dash")" = 'root:tinyobserve 750'
+            sudo -u tinyobserve test -r "$conf"
+            refused ": >> $conf"
+            refused 'touch /etc/tinyobserve/new'
+            refused "chmod 0666 $conf"
+            refused "touch $dash/new.toml"
+          }
+          check_dashboard_modes() {
+            test "$(sudo stat -c '%U:%G %a' "$dash/$1")" = 'root:tinyobserve 640'
+            refused ": >> $dash/$1"
+            refused "printf x > /tmp/swap && mv -f /tmp/swap $dash/$1"
+            refused "rm -f $dash/$1"
+          }
+          check_state() {
+            test ! -L /var/lib/tinyobserve
+            test "$(sudo stat -c '%U:%G %a' /var/lib/tinyobserve)" = 'tinyobserve:tinyobserve 700'
+            test -n "$(sudo find /var/lib/tinyobserve -name '*.sqlite')"
           }
           printf '\x0a\x04\x12\x02\x12\x00' > rec.bin
 
-          # Install
+          # Install: the package starts the service by itself
           sudo apt-get install -y "./$(one_deb debs)"
+          test "$(dpkg-query -W -f '${Status}' tinyobserve)" = 'install ok installed'
           systemd-analyze verify /usr/lib/systemd/system/tinyobserve.service
           test "$(systemctl is-enabled tinyobserve)" = enabled
           test "$(systemctl is-active tinyobserve)" = active
+          check_identity
           check_modes
           tokens="$(sudo awk -F'"' '/^tokens = /{print $2}' "$conf")"
           ingest="$(echo "$tokens" | sed -n 1p)"
@@ -288,9 +360,8 @@ jobs:
           test -n "$api"
           test "$ingest" != "$api"
           case "$ingest$api" in *replace-with*) exit 1 ;; esac
-          wait_ready
           post_record "$ingest"
-          test -n "$(sudo find /var/lib/private/tinyobserve -name '*.sqlite')"
+          check_state
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/)" = 200
           now="$(date +%s)"
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
@@ -298,6 +369,16 @@ jobs:
             --header "Authorization: Bearer $api" \
             --header 'Content-Type: application/json' \
             --data "{\"start_unix_nano\": \"$(( (now - 3600) * 1000000000 ))\", \"end_unix_nano\": \"$(( (now + 60) * 1000000000 ))\", \"limit\": 5}")" = 200
+
+          # A dashboard present at start is loaded, and an edit is reread on reload
+          printf 'title = "Smoke"\nrange = "1h"\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin "$dash/smoke.toml"
+          sudo systemctl restart tinyobserve
+          wait_ready
+          wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke"]'
+          check_dashboard_modes smoke.toml
+          printf 'title = "Smoke 2"\nrange = "1h"\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin "$dash/smoke.toml"
+          sudo systemctl reload tinyobserve
+          wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke 2"]'
 
           # Reload applies [alerting] without a restart
           id="$(systemctl show -p InvocationID --value tinyobserve)"
@@ -326,17 +407,22 @@ jobs:
 
           # Upgrade keeps the edited config and restarts the service
           echo '# local edit' | sudo tee -a "$conf" > /dev/null
+          sum="$(sudo sha256sum "$conf")"
           before="$(systemctl show -p InvocationID --value tinyobserve)"
           sudo apt-get install -y "./$(one_deb ci)"
+          test "$(sudo sha256sum "$conf")" = "$sum"
+          test "$(dpkg-query -W -f '${Status}' tinyobserve)" = 'install ok installed'
           sudo grep -qxF '# local edit' "$conf"
           sudo grep -qF "$ingest" "$conf"
           sudo grep -qF "$api" "$conf"
-          check_modes
           test -z "$(sudo find /etc/tinyobserve -name '*.dpkg-*')"
           case "$(dpkg-query -W -f '${Version}' tinyobserve)" in *-2) ;; *) exit 1 ;; esac
           test "$(systemctl show -p InvocationID --value tinyobserve)" != "$before"
           test "$(systemctl is-active tinyobserve)" = active
-          wait_ready
+          check_identity
+          check_modes
+          check_state
+          check_dashboard_modes smoke.toml
           post_record "$ingest"
 
           # Remove keeps the config and the data
@@ -345,13 +431,15 @@ jobs:
           test "$(systemctl is-enabled tinyobserve || true)" != enabled
           test ! -e /usr/bin/tinyobserve
           sudo grep -qxF '# local edit' "$conf"
-          sudo test -d /var/lib/private/tinyobserve
+          sudo test -d /var/lib/tinyobserve
 
-          # Purge deletes both
+          # Purge deletes both and keeps the user
           sudo apt-get purge -y tinyobserve
           sudo test ! -e /etc/tinyobserve
-          sudo test ! -e /var/lib/private/tinyobserve
+          sudo test ! -L /etc/tinyobserve
           sudo test ! -e /var/lib/tinyobserve
+          sudo test ! -L /var/lib/tinyobserve
+          grep -q '^tinyobserve:' /etc/passwd
           if dpkg-query -W -f '${Status}' tinyobserve 2>/dev/null | grep -qE 'ok (installed|config-files)'; then
             exit 1
           fi
