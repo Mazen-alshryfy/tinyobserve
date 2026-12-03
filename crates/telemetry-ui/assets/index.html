@@ -168,14 +168,14 @@
 </form>
 
 <details class="more-filters metric-list" id="metric-list" hidden>
-<summary></summary>
+<summary id="metric-list-summary"></summary>
 <div class="field">
 <label for="metric-sort">Sort by</label>
 <select id="metric-sort"><option value="name">Name</option><option value="series">Series, most first</option></select>
 </div>
-<p class="hint" hidden>Only the first 1,000 names in name order are listed, so the biggest metric may be missing. Pick a shorter time range to see them all.</p>
-<table class="tag-values metric-counts">
-<caption class="visually-hidden">Metrics in this time range and their Series</caption><thead><tr><th scope="col">Metric</th><th scope="col">Series</th></tr></thead><tbody></tbody></table>
+<p class="hint" id="metric-list-hint" hidden>Only the first 1,000 names in name order are listed, so the biggest metric may be missing. Pick a shorter time range to see them all.</p>
+<table class="tag-values metric-counts" id="metric-table">
+<caption class="visually-hidden">Metrics in this time range and their Series</caption><thead><tr><th scope="col" aria-sort="ascending">Metric</th><th scope="col">Series</th></tr></thead><tbody></tbody></table>
 </details>
 
 <p class="status" id="metrics-status" role="status" tabindex="-1"></p>
