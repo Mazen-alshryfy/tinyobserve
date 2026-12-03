@@ -38,3 +38,27 @@ test("a value Panel shows any quantile", async ({ page }) => {
   const panel = page.getByRole("region", { name: "go_gc_duration_seconds, quantile 0.75" });
   await expect(panel.getByRole("listitem")).toContainText("0.003");
 });
+
+test("Open in Logs keeps every attribute filter", async ({ page }) => {
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Checkout/ }).click();
+  await page.getByLabel("deployment.environment").selectOption({ label: "staging" });
+
+  const errors = page.getByRole("region", { name: "Checkout errors" });
+  const lines = errors.getByRole("list", { name: "Log lines, newest first" });
+  await expect(lines).toContainText("payment declined (staging)");
+  await expect(lines).not.toContainText("card expired");
+
+  await errors.getByRole("link", { name: "Open in Logs" }).click();
+  await expect(page.getByRole("status")).toContainText("Showing 3 logs");
+  const logs = page.getByRole("list", { name: "Logs, newest first" });
+  await expect(logs).toContainText("payment declined (staging)");
+  await expect(logs).not.toContainText("card expired");
+  await expect(logs).not.toContainText("(production)");
+  await expect(page.getByLabel("Attributes", { exact: true })).toHaveValue(
+    '"flag=checkout.v2"=" on "\ndeployment.environment=staging',
+  );
+
+  await page.reload();
+  await expect(page.getByRole("status")).toContainText("Showing 3 logs");
+});

@@ -35,16 +35,20 @@ fn main() {
         body: string(&format!("order {i} placed")),
         ..Default::default()
     };
-    let error = |env: &str, n: u64| LogRecord {
+    let error = |env: &str, n: u64, body: &str, flag: &str| LogRecord {
         time_unix_nano: now - (n + 1) * MIN,
         severity_number: 17,
         severity_text: "ERROR".into(),
-        body: string(&format!("payment declined ({env})")),
+        body: string(&format!("{body} ({env})")),
+        attributes: vec![attr("flag=checkout.v2", flag)],
         ..Default::default()
     };
     let logs_for = |env: &str, parity: u64| {
         let mut records: Vec<_> = (1..=150).filter(|i| i % 2 == parity).map(info).collect();
-        records.extend((0..3).map(|n| error(env, n)));
+        records.extend((0..3).map(|n| error(env, n, "payment declined", " on ")));
+        let mut expired = error(env, 3, "card expired", "on");
+        expired.attributes.push(attr("\"tier\"", "gold"));
+        records.push(expired);
         ResourceLogs {
             resource: Some(resource(env)),
             scope_logs: vec![ScopeLogs {

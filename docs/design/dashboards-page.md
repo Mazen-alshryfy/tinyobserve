@@ -615,9 +615,9 @@ The href is `/` plus the logs page URL parameters that `readUrl()` already resto
 | `service` | `service` |
 | `min_severity` | `severity` (same values, `trace` to `fatal`) |
 | `text` | `text` |
-| each attribute | one `attr` per key, `key=value` |
+| each attribute | one `attr` per key, or `qattr` when the line starts with a double quote |
 
-Each `attr` value is written so the logs page reads back the same JSON type (see `typed()`): numbers and booleans as is (`http.status_code=500`, `ok=true`); a string in double quotes when it would otherwise read as a number or boolean, or when it already starts and ends with a quote (`code="500"`); any other string as is (`http.route=/api/orders`). Unset query fields add no parameter.
+Each line is written so the logs page reads back the same key and JSON type (see `typed()`). A key is put in double quotes when it contains `=`, starts or ends with spaces, or starts with `"`. Numbers and booleans as is (`http.status_code=500`, `ok=true`); a string in double quotes when it would otherwise read as a number or boolean, when it already starts and ends with a quote (`code="500"`), or when it has leading or trailing whitespace (`qattr="flag=checkout.v2"=" on "`); any other string as is (`http.route=/api/orders`). Unset query fields add no parameter.
 
 The href is set when the card is built and rewritten on every range change, so it always matches what the Panel shows. It opens in the same tab. Back returns to the Dashboard URL, which restores the range.
 
@@ -685,7 +685,7 @@ Hints for the architect to verify:
 3. Each row looks like a logs page row (time, severity label, service, message) and expands to the same details, with `<h3>` group headings.
 4. With zero matches the card shows "No logs found" and the real range. A failing search shows "Can't load these logs" with Try again, which reruns only this Panel.
 5. The end note shows when `next_cursor` is not `null` and lines are shown; otherwise it does not. There is no load button and no count.
-6. "Open in Logs" opens `/` with `range` (and `from`, `to`), `service`, `severity`, `text` and one `attr` per attribute. The logs page form shows those values and its first results are the Panel's lines. A string attribute that looks like a number keeps its quotes and still matches.
+6. "Open in Logs" opens `/` with `range` (and `from`, `to`), `service`, `severity`, `text` and one `attr` (or `qattr`) per attribute, key and value quoted when needed. The logs page form shows those values and its first results are the Panel's lines. A string attribute that looks like a number keeps its quotes and still matches.
 7. Changing the Dashboard range reloads the Panel and updates the link's range.
 8. Keyboard alone reaches the link, each row and Try again with a visible outline. No horizontal scroll at 320 px or 200% zoom with a 10 KB message.
 9. The asset tests pass: budgets, no `innerHTML`, no inline style, no em dash, no external host.
@@ -697,7 +697,7 @@ Existing: `row()`, `between()`, `failure()`, `errorMessage()`, `rangeParams()`, 
 ### Open questions
 
 1. Not blocking. The limit of 20 is a design default: 20 rows of 44 px fill about one laptop screen. Change it if the operator wants more.
-2. Not blocking. An attribute key that contains `=`, or a string value with leading or trailing spaces, cannot round-trip through the logs page `attr` format. The Panel itself still filters on it; only its link loses that filter. Fix it in `readUrl()` if it ever matters.
+2. Resolved by #196. An attribute key that contains `=`, or a string value with leading or trailing spaces, now round-trips: the link quotes it and sends the line as `qattr`.
 
 ## Variable
 
@@ -780,7 +780,7 @@ None new. The field uses the existing `.field` and `.field select` rules (`--spa
 
 ### "Open in Logs"
 
-The logs Panel link carries the Variable as one more `attr`, built from the same filtered Query, so `logsParams()` quotes it the same way: `/?range=6h&service=timonier&attr=deployment.environment=production`. `reload()` already rewrites the link hrefs, so a Variable change updates them. The header nav links (Logs, Metrics, Traces) carry the range only, as today.
+The logs Panel link carries the Variable as one more `attr` (or `qattr`), built from the same filtered Query, so `logsParams()` quotes it the same way: `/?range=6h&service=timonier&attr=deployment.environment=production`. `reload()` already rewrites the link hrefs, so a Variable change updates them. The header nav links (Logs, Metrics, Traces) carry the range only, as today.
 
 ### Byte budget
 
@@ -803,7 +803,7 @@ Hints for the architect to verify:
 4. A `var` that is not in the list selects the first value and the URL is rewritten to it, with no error.
 5. With one value, the select shows that one option and the filter applies.
 6. A Dashboard without a Variable shows no field; opening one after the other never leaves a stale field.
-7. "Open in Logs" carries `attr=<attribute>=<value>` and the logs page shows the same lines as the Panel.
+7. "Open in Logs" carries one `attr` (or `qattr`) per attribute, key and value quoted when needed, including keys that contain `=` and values with leading or trailing whitespace. The logs page shows the same lines as the Panel.
 8. Keyboard alone reaches the select with a visible outline; a screen reader reads the attribute name as its label.
 9. No horizontal scroll at 320 px or 200% zoom, even with a 40 character attribute name.
 10. The asset tests pass: `dashboards.js` with `dashboards.css` under 24 KiB, no `innerHTML`, no inline style, no em dash, no external host.

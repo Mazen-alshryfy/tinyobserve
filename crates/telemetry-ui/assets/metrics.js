@@ -212,7 +212,7 @@ window.routeMetrics = (() => {
     if (agg === "quantile") url.set("quantile", text);
     if (manual) url.set("step", manual);
     if (by.length) url.set("by", by.join(","));
-    for (const line of attrLines()) url.append("attr", line);
+    for (const line of attrLines()) addAttr(url, line);
     state.last = [start, end];
     const label = (id) => $(id).selectedOptions[0].textContent;
     const when = $("range").value === "custom" ? null : label("range").toLowerCase();
@@ -281,7 +281,7 @@ window.routeMetrics = (() => {
       const row = el("tr");
       const text = typeof value === "string" ? value : JSON.stringify(value);
       const cell = el("td", "", text);
-      const line = `${tag.key}=${typeof value === "string" ? `"${value}"` : text}`;
+      const line = `${keyText(tag.key)}=${typeof value === "string" ? `"${value}"` : text}`;
       const parsed = parseAttrs(line).attrs;
       const safe = typeof value !== "number" || !Number.isInteger(value) || Number.isSafeInteger(value);
       const keys = parsed && Object.keys(parsed);
@@ -424,7 +424,7 @@ window.routeMetrics = (() => {
     const button = event.target.closest(".tag-value");
     if (!button) return;
     const { key, line } = button.dataset;
-    const keep = $("attributes").value.split("\n").filter((row) => row.trim() && (!row.includes("=") || row.slice(0, row.indexOf("=")).trim() !== key));
+    const keep = $("attributes").value.split("\n").filter((row) => row.trim() && !Object.hasOwn(parseAttrs(row).attrs ?? {}, key));
     if (parseAttrs($("attributes").value).attrs?.[key] !== parseAttrs(line).attrs[key]) keep.push(line);
     $("attributes").value = keep.join("\n");
     $("more-filters").open = true;

@@ -146,9 +146,7 @@ window.routeDashboards = (() => {
     for (const [key, value] of [["service", q.service], ["severity", q.min_severity], ["text", q.text]]) {
       if (value) params.set(key, value);
     }
-    for (const [key, v] of Object.entries(q.attributes ?? {})) {
-      params.append("attr", `${key}=${typeof v === "string" && typed(v) !== v ? `"${v}"` : v}`);
-    }
+    for (const [key, v] of Object.entries(q.attributes ?? {})) addAttr(params, attrLine(key, v));
     return params;
   }
 

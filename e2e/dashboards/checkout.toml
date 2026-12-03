@@ -33,3 +33,6 @@ title = "Checkout errors"
 [panels.query]
 service = "checkout"
 min_severity = "error"
+
+[panels.query.attributes]
+"flag=checkout.v2" = " on "
