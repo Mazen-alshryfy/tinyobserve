@@ -325,7 +325,7 @@ jobs:
           check_modes() {
             test "$(stat -c '%U:%G %a' /etc/tinyobserve)" = 'root:tinyobserve 750'
             test "$(sudo stat -c '%U:%G %a' "$conf")" = 'root:tinyobserve 640'
-            test "$(stat -c '%U:%G %a' "$dash")" = 'root:tinyobserve 750'
+            test "$(sudo stat -c '%U:%G %a' "$dash")" = 'root:tinyobserve 750'
             sudo -u tinyobserve test -r "$conf"
             refused ": >> $conf"
             refused 'touch /etc/tinyobserve/new'
