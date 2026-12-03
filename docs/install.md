@@ -785,7 +785,7 @@ On a manual install, fetch the new unit file from the release when you upgrade, 
 
 ### Dashboards
 
-A Dashboard is a named list of Panels that you define in the config file. Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. For now the only `kind` is `timeseries`. The query has a `metric` and an `aggregation` (the values of a metric Monitor), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
+A Dashboard is a named list of Panels that you define in the config file. Each `[[dashboards]]` entry has a unique `name`, a `title` and a `range`, which is one of `15m`, `1h`, `6h`, `24h`, `7d` or `31d`. Each Panel has a required `kind`, an optional `title` and a `query`. The `kind` is `timeseries` (a chart) or `value` (one number per Group over the whole range, with the metric's unit). The query has a `metric` and an `aggregation` (the values of a metric Monitor), and optional `by` labels and `attributes`. It has no step: the browser picks it from the time range.
 
 ```toml
 [[dashboards]]
@@ -801,7 +801,17 @@ title = "Latency p95"
 metric = "http.server.request.duration"
 aggregation = "p95"
 by = ["http.route"]
+
+[[dashboards.panels]]
+kind = "value"
+title = "Latency p95, whole range"
+
+[dashboards.panels.query]
+metric = "http.server.request.duration"
+aggregation = "p95"
 ```
+
+A `value` Panel takes the same fields as a `timeseries` Panel. Its number follows the aggregation: `rate` is the average per second over the range, and `sum` is the total.
 
 An invalid Dashboard stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field`. An invalid Dashboard in a reload keeps the previous Dashboards and logs the same setting. To apply a change to a Dashboard, run `sudo systemctl reload tinyobserve`.
 

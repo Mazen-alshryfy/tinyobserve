@@ -51,9 +51,11 @@ pub enum TimeRange {
 pub enum Panel {
     /// A metric drawn as lines over time.
     Timeseries(TimeseriesPanel),
+    /// One number per Group over the whole time range.
+    Value(TimeseriesPanel),
 }
 
-/// A metric drawn as lines over time.
+/// The title and metric Query of a metric Panel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimeseriesPanel {
@@ -112,7 +114,7 @@ pub fn validate_dashboards(dashboards: &[Dashboard]) -> Result<(), DashboardErro
             return Err(refuse("title".into(), "must not be empty"));
         }
         for (j, panel) in dashboard.panels.iter().enumerate() {
-            let Panel::Timeseries(panel) = panel;
+            let (Panel::Timeseries(panel) | Panel::Value(panel)) = panel;
             if panel.title.as_deref() == Some("") {
                 return Err(refuse(format!("panels[{j}].title"), "must not be empty"));
             }
@@ -219,7 +221,9 @@ mod tests {
         let found = parse(&text).unwrap();
         assert_eq!(found.len(), 2);
         assert!(found[1].panels.is_empty());
-        let Panel::Timeseries(panel) = &found[0].panels[0];
+        let Panel::Timeseries(panel) = &found[0].panels[0] else {
+            panic!("timeseries")
+        };
         assert_eq!(panel.title.as_deref(), Some("Rate"));
         assert_eq!(panel.query.aggregation, Aggregation::P95);
         assert_eq!(panel.query.by, ["route"]);
@@ -312,7 +316,9 @@ mod tests {
         d.title.clear();
         assert_eq!(refusal(&[d]), "dashboards[0].title must not be empty");
         let mut d = dashboard("a", Some(query()));
-        let Panel::Timeseries(p) = &mut d.panels[0];
+        let Panel::Timeseries(p) = &mut d.panels[0] else {
+            panic!("timeseries")
+        };
         p.title = Some(String::new());
         assert_eq!(
             refusal(&[d]),
@@ -340,6 +346,48 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&dashboard("a", Some(q))).unwrap(),
             r#"{"name":"a","title":"T","range":"1h","panels":[{"kind":"timeseries","title":null,"query":{"metric":"m","aggregation":"sum","by":["route"],"attributes":{"ok":true}}}]}"#
+        );
+    }
+
+    #[test]
+    fn a_value_panel_parses() {
+        let found = parse(&format!("{HEAD}{}", PANEL.replace("timeseries", "value"))).unwrap();
+        let Panel::Value(panel) = &found[0].panels[0] else {
+            panic!("value")
+        };
+        assert_eq!(panel.query.metric, "m");
+        assert_eq!(panel.query.aggregation, Aggregation::Rate);
+        assert_eq!(validate_dashboards(&found), Ok(()));
+    }
+
+    #[test]
+    fn a_value_panel_is_validated_and_serialized() {
+        let mut q = query();
+        q.metric.clear();
+        let mut d = dashboard("a", None);
+        d.panels.push(Panel::Value(TimeseriesPanel {
+            title: None,
+            query: q,
+        }));
+        assert_eq!(
+            refusal(&[d]),
+            "dashboards[0].panels[0].query.metric must not be empty"
+        );
+        let panel = Panel::Value(TimeseriesPanel {
+            title: None,
+            query: query(),
+        });
+        assert_eq!(
+            serde_json::to_string(&panel).unwrap(),
+            r#"{"kind":"value","title":null,"query":{"metric":"m","aggregation":"sum","by":[],"attributes":{}}}"#
+        );
+    }
+
+    #[test]
+    fn a_value_panel_refuses_unknown_fields() {
+        rejected(
+            &format!("{}bogus = 1\n", PANEL.replace("timeseries", "value")),
+            "dashboards[0].panels[0] unknown field",
         );
     }
 }

@@ -68,6 +68,7 @@ Every text pair passes 4.5:1 and every component pair passes 3:1 in both themes.
 | `--text-base` | `1rem` (body, inputs, buttons) |
 | `--text-small` | `0.875rem` (hints, timestamps, attribute tables, badges) |
 | `--text-title` | `1.25rem` (page and dialog headings) |
+| `--text-value` | `2rem` (the number of a Dashboard value tile) |
 | `--leading` | `1.45` |
 | `--weight-bold` | `600` |
 
