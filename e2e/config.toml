@@ -1,0 +1,13 @@
+[ingest]
+listen = "127.0.0.1:14318"
+tokens = ["e2e-ingest-token"]
+
+[api]
+listen = "127.0.0.1:18080"
+tokens = ["e2e-api-token"]
+
+[storage]
+data_dir = ".data"
+
+[telemetry]
+disk_cap_percent = 99

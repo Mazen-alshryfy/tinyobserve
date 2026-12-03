@@ -1,0 +1,23 @@
+import { expect, test } from "@playwright/test";
+import { signIn } from "./sign-in.js";
+
+test("search, expand and page logs", async ({ page }) => {
+  await signIn(page, "/");
+  await page.getByLabel("Message contains").fill("order");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+
+  const logs = page.getByRole("list", { name: "Logs, newest first" });
+  await expect(page.getByRole("status")).toContainText("Showing 100 logs, newest first");
+  await expect(logs.getByRole("listitem")).toHaveCount(100);
+
+  const newest = logs.getByRole("listitem").filter({ hasText: "order 150 placed" });
+  await newest.click();
+  await expect(page.getByRole("heading", { name: "Resource attributes" })).toBeVisible();
+  await expect(newest).toContainText("deployment.environment");
+
+  await page.getByRole("button", { name: "Load older logs" }).click();
+  await expect(page.getByRole("status")).toContainText("Showing 150 logs");
+  await expect(logs.getByRole("listitem")).toHaveCount(150);
+  await expect(page.getByText("No older logs in this range.")).toBeVisible();
+  await expect(logs.getByRole("listitem").filter({ hasText: "order 1 placed" })).toBeVisible();
+});
