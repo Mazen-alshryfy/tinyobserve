@@ -50,22 +50,41 @@ fn fault_panic(task: &str) {
 #[cfg(not(all(feature = "fault-injection", debug_assertions)))]
 fn fault_panic(_task: &str) {}
 
+fn parse_config_path<I>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let raw: Vec<std::ffi::OsString> = args.into_iter().collect();
+    let [_, flag, path] = raw.as_slice() else {
+        return None;
+    };
+    let flag = flag.to_str()?;
+    let path = path.to_str()?;
+    if flag != "--config" || path.is_empty() || path.starts_with('-') {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let result = match args.as_slice() {
-        [_, flag, path] if flag == "--config" => {
-            Config::load(Path::new(path)).and_then(|config| run(path, config))
-        }
-        [_, check, flag, path] if check == "--check" && flag == "--config" => {
-            Config::load(Path::new(path)).map(|config| {
-                eprintln!(
-                    "config ok ({}, dashboards: {})",
-                    counts(&config.alerting),
-                    config.dashboards.len()
-                );
-            })
-        }
-        _ => return usage(),
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let check = args.get(1).is_some_and(|arg| arg == "--check");
+    if check {
+        args.remove(1);
+    }
+    let Some(path) = parse_config_path(args) else {
+        return usage();
+    };
+    let result = if check {
+        Config::load(Path::new(&path)).map(|config| {
+            eprintln!(
+                "config ok ({}, dashboards: {})",
+                counts(&config.alerting),
+                config.dashboards.len()
+            );
+        })
+    } else {
+        Config::load(Path::new(&path)).and_then(|config| run(&path, config))
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -372,4 +391,46 @@ fn assets() -> Option<tinyobserve_telemetry_api::Assets> {
 fn usage() -> ExitCode {
     eprintln!("usage: tinyobserve [--check] --config <path>");
     ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_config_path;
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn parse_config_path_accepts_valid_config_flag() {
+        let args = [
+            OsString::from("tinyobserve"),
+            OsString::from("--config"),
+            OsString::from("/etc/tinyobserve/config.toml"),
+        ];
+        assert_eq!(
+            parse_config_path(args).as_deref(),
+            Some("/etc/tinyobserve/config.toml")
+        );
+    }
+
+    #[test]
+    fn parse_config_path_rejects_flag_as_path() {
+        let args = [
+            OsString::from("tinyobserve"),
+            OsString::from("--config"),
+            OsString::from("--check"),
+        ];
+        assert_eq!(parse_config_path(args), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_config_path_rejects_non_utf8_without_panicking() {
+        let args = [
+            OsString::from("tinyobserve"),
+            OsString::from("--config"),
+            OsString::from_vec(vec![0xff, 0xfe]),
+        ];
+        assert_eq!(parse_config_path(args), None);
+    }
 }
