@@ -797,6 +797,10 @@ name = "timonier"
 title = "timonier overview"
 range = "6h"
 
+[dashboards.variable]
+attribute = "deployment.environment"
+values = ["production", "staging"]
+
 [[dashboards.panels]]
 kind = "timeseries"
 title = "Latency p95"
@@ -822,6 +826,8 @@ title = "timonier errors"
 service = "timonier"
 min_severity = "error"
 ```
+
+The `[dashboards.variable]` table is optional. It has one `attribute` and a non-empty list of `values`, and the first value is the default. The page shows the values in a dropdown and keeps the choice in the URL as `var`. Every Panel, and its "Open in Logs" link, gets the filter. Startup is refused for an empty attribute, empty or repeated values, and a Panel whose `query.attributes` already sets the Variable's attribute; the message names the Panel.
 
 A `value` Panel takes the same fields as a `timeseries` Panel. Its number follows the aggregation: `rate` is the average per second over the range, and `sum` is the total.
 
