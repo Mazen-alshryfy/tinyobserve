@@ -11,7 +11,7 @@ It is made for a small machine: a 1 GB VM or a Raspberry Pi. In the one-hour tes
 - It has no TLS. It speaks plain HTTP, so keep both listeners on loopback and reach the UI through an SSH tunnel.
 - There is no 32-bit build. It runs on 64-bit Linux (amd64 or arm64).
 - Monitors, Connectors and Dashboards come from the config file, and Dashboards can also come from files in a `dashboards` directory next to it. You do not create them in the UI.
-- It accepts OTLP/HTTP with protobuf only, not gRPC or JSON. It stores gauges, sums and explicit-bucket histograms, not exponential histograms or summaries.
+- It accepts OTLP/HTTP with protobuf only, not gRPC or JSON. It stores gauges, sums, explicit-bucket histograms and summaries, not exponential histograms.
 
 ## Quick start
 
