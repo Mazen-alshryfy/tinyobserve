@@ -2,6 +2,8 @@
 
 Amends point 4 of ADR 0023 and reverses its considered option "A validate step before reload" (story #259).
 
+Note: the `--check` line now also counts Dashboards: `config ok (monitors: N, connectors: M, dashboards: K)`.
+
 `systemctl reload tinyobserve` fails when the new config is invalid, and the service keeps its old config.
 
 1. **Two commands.** The unit has two `ExecReload` lines, in this order: `/usr/bin/tinyobserve --check --config /etc/tinyobserve/config.toml`, then `/bin/kill -HUP $MAINPID`. systemd stops at the first command that fails, so a bad config fails the reload job and no SIGHUP is sent.
