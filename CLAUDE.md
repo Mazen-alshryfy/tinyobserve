@@ -51,12 +51,14 @@ The last two lines run the shellcheck job and lint the workflows in their upstre
 - Retention deletes whole day files (0011).
 - Reload applies only `[alerting]` and `[[dashboards]]`. An invalid file keeps the running config (0002, 0024).
 - A new decision is the next numbered ADR. Amend an old one with a line "Amended by ADR NNNN: ..." under its title.
+- A fact that drifted with no new decision, such as a quoted log line, gets a line "Note: ..." under the title, as ADR 0024 does.
 
 ## Web UI
 
 - crates/telemetry-ui holds static HTML, CSS and JS: no build step, no third-party host.
 - `assets_stay_within_budget` enforces size caps and `assets_use_no_inline_style` forbids `style=`. Run them with `cargo test -p tinyobserve-telemetry-ui`.
 - uplot.js is vendored with hashes in crates/telemetry-ui/VENDORED.md. Leave it unedited.
+- A design review drives the running app through the Playwright browser tools, which run in a container with host networking, so the app must be reachable on localhost.
 
 ## Commits
 
