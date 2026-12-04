@@ -147,8 +147,8 @@ The input is `type="password"`, `name="token"`, `autocomplete="current-password"
 |                              |
 | Showing 100 logs, newest...  |
 |                              |
-| 14:03:27.512 ERROR api       |   row line 1
-| connection refused to        |   row line 2: message, up to 3 lines
+| > 14:03:27.512 ERROR api     |   row line 1
+| connection refused to        |   message, up to 3 lines
 | db:5432 after 3 attempts…    |
 |------------------------------|
 | ...                          |
@@ -158,11 +158,31 @@ The input is `type="password"`, `name="token"`, `autocomplete="current-password"
 
 - Fields stack, full width, gap `--space-3`. Search becomes full width at the end of the form.
 - "From" and "To" stack under the time range when it is "Custom".
-- Each row has two lines. Line 1: time, severity, service, gap `--space-2`; the service is cut with an ellipsis. Line 2: the message, wrapped, cut after 3 lines (`line-clamp: 3`, with the `-webkit-` prefixed form).
+- Each row is a wrapping flex row (see "Narrow row and large text"). At 100% text, line 1 holds chevron, time, severity and service; a service too long for line 1 moves to its own line and is cut with an ellipsis only when wider than that line. The message always starts a new line, wrapped and cut after 3 lines (`line-clamp: 3`, with the `-webkit-` prefixed form).
 - In the narrow layout line 1 shows the time without the date (`14:03:27.512`) when the log is from today in local time, and `11-28 14:03:27.512` otherwise. The full date and time is always in the expanded details and in the `datetime` attribute.
 - Load older logs is full width.
 
 Nothing in either layout scrolls sideways. Long words, URLs, IDs and JSON use `overflow-wrap: anywhere`.
+
+### Narrow row and large text
+
+Fix for #301. Below 48rem the logs page row uses the rule that #197 made for logs Panel rows: "Narrow row and large text" in `dashboards-page.md`. Read that section for the per-field behaviour; it is not repeated here. The only change for #301 is where the rule lives:
+
+- Move the four rules in the `@media (max-width: 47.99rem)` block of `dashboards.css` (`.panel .logs summary`, `.panel .logs .chev`, `.panel .logs time`, `.panel .logs .msg`) to a new `@media (max-width: 47.99rem)` block in `app.css`, with the selectors `.logs summary`, `.logs .chev`, `.logs time`, `.logs .msg` and the same declarations. Keep the `:has(.panel) > #dashboards-status` rule in `dashboards.css`. Both lists are `<ol class="logs">` with rows built by `row(log)` in `app.js`, so one rule covers both.
+- In `app.css`, keep the base `.logs summary` `grid-template-columns` line. It keeps the grid for widths between 47.99rem and 48rem, where neither media query applies. Keep the base `display: grid` and everything else too. The `.msg` `grid-column` rules stay; they are harmless in a flex row.
+- 48rem and up: unchanged on both pages. `rowTime()` and the #189 time format are unchanged.
+- No new tokens, no new colour pair, no inline style, no JavaScript change.
+
+Expected result on the logs page at 320 px (main padding `--space-4` and row padding `--space-3`, no card, so rows are about 48 px wider than in a Panel at 200%):
+
+| Text size | Summary content width | Collapsed row |
+|---|---|---|
+| 100% | about 264 px | `> time ERROR service` (a 60-character service on its own line), then message up to 3 lines: under 140 px |
+| 200% | about 208 px (about 12 mono characters) | `> time` (2 lines; 3 for `MM-DD HH:MM:SS.mmm`), `ERROR`, service, message up to 3 lines: under 360 px today, under 400 px for an earlier day |
+
+The time still breaks inside the number at 200% text. Where it should break is #302, which this rule does not settle.
+
+Accessibility: WCAG 1.4.4 and 1.4.10, as in the #197 section. At 320 px and any text size up to 200%, time and service are never 0 px wide and the time is never clipped; only the service ellipsis and the message clamp cut text, and the open row shows it in full. No horizontal scroll. The summary stays one focus stop, at least `--target` high, read in DOM order.
 
 ### Filters
 
@@ -339,6 +359,8 @@ Layout and accessibility:
 
 15. At 320 px wide and at 200% zoom on a 1280 px window, no page shows a horizontal scrollbar, including with a 10 KB single-line message and a 64-character trace ID open.
 16. In the narrow layout, messages wrap and stop after 3 lines in the row, and show in full when expanded.
+16a. At 320 x 640 with the root font size at 100% and then 200%, with a today row holding a 60-character service and a 10 KB one-line message and a row from two days ago: every `#logs summary` has `time` wider than 0, `.svc` wider than twice the row font size, and `time.scrollWidth <= time.clientWidth`; the today row is under 140 px (100%) and under 360 px (200%) high; the earlier-day row is under 140 px (100%) and under 400 px (200%); the 10 KB message is 2.5 to 3.2 line heights; `document.documentElement.scrollWidth <= innerWidth`. Opening the 10 KB row shows the full body in `.detail pre` with no horizontal scroll (#301).
+16b. At 1280 px, logs page rows and logs Panel rows look as before #301; logs Panel rows at 320 px keep the #197 results.
 17. Every severity shows its text label. Switching the OS theme changes the colors, and every pair in the `README.md` contrast table still passes.
 18. The whole flow (sign in, filter, search, expand, load older, sign out) works with the keyboard alone, with a visible focus outline on every stop, in the focus order above.
 19. A screen reader announces "Searching…" and then the result count, and announces error panels when they appear.
