@@ -675,7 +675,8 @@ Narrow (below 48rem):
 | timonier errors              |
 | Open in Logs                 |
 | ---------------------------- |
-| > 14:03:27.512 ERROR timonier|
+| > 14:03:27.512 ERROR         |
+| timonier                     |
 | connection refused to        |
 | db:5432 after 3 attempts…    |
 | ---------------------------- |
@@ -687,7 +688,7 @@ Narrow (below 48rem):
 
 - Card header: a flex row that wraps, `align-items: baseline`, `gap: var(--space-1) var(--space-3)`. The `<h2>` takes `flex: 1 1 auto` with `min-width: 0`. The link follows it, at the right edge in the wide layout, and wraps under the title when there is no room.
 - The link "Open in Logs": a plain `<a>` styled like "All dashboards" (`--color-accent`, `--text-small`, underline on hover, `min-height: var(--target)`, `inline-flex`, `align-items: center`). It shows in every Panel state, so an empty or failed Panel still leads to the logs page.
-- The list: `<ol class="logs">` as on the logs page. Inside the card the card padding (`--space-3`) is its only inset. Rows keep the logs page grid, wrapping and clamping in both layouts. The list gets a 1 px `--color-border` top line so it reads as separate from the header.
+- The list: `<ol class="logs">` as on the logs page. Inside the card the card padding (`--space-3`) is its only inset. Rows keep the logs page grid at 48rem and up; below it they wrap as in "Narrow row and large text". The list gets a 1 px `--color-border` top line so it reads as separate from the header.
 - The end note: `<p class="muted">`, `--text-small`, shown only when `next_cursor` is not `null` and at least one line is shown.
 
 ### Line row anatomy
@@ -698,11 +699,41 @@ One row per log, built by `row(log)` from `app.js`, with the logs page look and 
 2. Time, `<time datetime>` in local time: `YYYY-MM-DD HH:MM:SS.mmm` wide; `HH:MM:SS.mmm` narrow for today, `MM-DD HH:MM:SS.mmm` otherwise. The switch is at `48rem`, the page breakpoint, and follows the viewport live: crossing it rewrites every rendered time, on the logs page and in every Logs Panel, without a reload. `--font-mono`, `--text-small`, `--color-text-muted`.
 3. Severity badge from `README.md`, text label always present.
 4. Service, `--font-sans`, ellipsis; "(no service)" muted when absent.
-5. Message, `--font-mono`, `--text-small`: one line with ellipsis wide, 3 lines clamped narrow; "(no message)" muted for a `null` body; compact JSON for other bodies.
+5. Message, `--font-mono`, `--text-small`: one line with ellipsis wide, 3 lines clamped narrow (see "Narrow row and large text"); "(no message)" muted for a `null` body; compact JSON for other bodies.
 
 The row is a `<summary>` in a `<details>`. Enter, Space or a click expands it to the full message and the three attribute groups. "Open trace" works when the line has a trace ID and carries the Dashboard range (it reads the same range field). One change for the Panel: the detail group headings ("Log attributes", "Resource attributes", "Details") are `<h3>` inside a Panel, because the Panel title is the `<h2>`. On the logs page they stay `<h2>`.
 
 Lines come newest first, as the API returns them, 20 at most. There is no "Load older logs" button and no line count.
+
+### Narrow row and large text
+
+Fix for #197. Below 48rem the Panel row is a wrapping flex row instead of the logs page grid, so each field keeps its own width and moves to the next line when it does not fit. The rules live in `dashboards.css`. They are scoped to `.panel .logs`, so the logs page and `app.css` do not change.
+
+- `summary`: `display: flex; flex-wrap: wrap; row-gap: var(--space-1)`. The base `gap: var(--space-2)`, `align-items: baseline`, padding, `min-height: var(--target)` and fonts from `app.css` still apply.
+- Chevron: `width: 1ch`.
+- Time: `max-width: calc(100% - 1ch - var(--space-2))`, `white-space: normal`. It always stays on the first line next to the chevron. When it is wider than that line it wraps, first at its space (`MM-DD` / `HH:MM:SS.mmm`), then anywhere (`overflow-wrap: anywhere` from `body`).
+- Severity badge: unchanged, never wraps inside.
+- Service: unchanged. `.svc` already has `overflow: hidden` and an ellipsis, so it shrinks to the line. It sits on the first line when its full name fits, otherwise on its own line, cut with an ellipsis only when it is longer than the whole line.
+- Message: `flex-basis: 100%`, always on its own line(s), 3 lines then ellipsis (the existing `.msg` clamp). Check that the clamp still works as a flex item.
+- Open row: the summary stays clamped; the `.detail` `<pre>` below shows the full message, wrapped (`pre-wrap`, `overflow-wrap: anywhere`), with no inner or page scroll.
+- 48rem and up: unchanged (the logs page five-column grid, one-line message). The #189 time format switch is unchanged.
+
+Expected result, summary content width at 320 px:
+
+| Text size | Width | Lines in a collapsed row |
+|---|---|---|
+| 100% | about 238 px | `> time ERROR` + service (or all on one line for a short name), then message up to 3: 5 lines at most, about 125 px |
+| 200% | about 158 px (about 9 mono characters) | `> time` (time on 2 lines), `ERROR`, service, message up to 3: 7 lines at most, under 360 px (a previous-day row, `MM-DD HH:MM:SS.mmm`, under 400 px) |
+
+Accessibility: WCAG 1.4.4 and 1.4.10. At 320 px and at any text size up to 200%, no field is 0 px wide or clipped except the service ellipsis and the message clamp, whose full text is one Enter away in the open row. No horizontal scroll. The summary stays one focus stop with the README outline and at least `--target` high; reading order (chevron, time, severity, service, message) matches the DOM. No new tokens and no new colour pair.
+
+Verify in Playwright with the "Checkout errors" Panel of the Checkout Dashboard, its response replaced by a today row with a 60-character service name and a 10 KB one-line message, and a row from two days ago:
+
+1. Viewport 320 x 640, then set the root font size with `page.evaluate(() => (document.documentElement.style.fontSize = "200%"))`; the CSP blocks injected style tags (rem doubles, the 48rem media query still reads 768 px, so the narrow layout applies). Repeat at 100%.
+2. For every `.panel .logs summary`: `time` and `.svc` have a width over 0, `time.scrollWidth <= time.clientWidth`, the row height is under 360 px at 200% (under 140 px at 100%) and under 400 px for the previous-day row, and `.msg` is at most 3 lines high.
+3. `document.documentElement.scrollWidth <= innerWidth`.
+4. Open the 10 KB row: the `.detail pre` holds the full text and `pre.scrollWidth <= pre.clientWidth`; the page still has no horizontal scroll.
+5. At 1280 px, a Panel row and a logs page row look the same as before the change (screenshot compare); the logs page at 320 px is unchanged.
 
 ### Link to the logs page
 
