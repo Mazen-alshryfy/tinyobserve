@@ -600,7 +600,10 @@ fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
             "{config}\n[[alerting.monitors]]\nname = \"quiet\"\ninterval_secs = 1\ncondition = {{ comparison = \">\", threshold = 50 }}\nquery = {{ metric = \"silent\", aggregation = \"max\", step_secs = 5 }}\n"
         )
     });
-    assert_eq!(line, "config reloaded (monitors: 2, connectors: 1)");
+    assert_eq!(
+        line,
+        "config reloaded (monitors: 2, connectors: 1, dashboards: 0)"
+    );
 
     let judged = server.wait_for(common::TIMEOUT, |line| {
         line.starts_with("alert quiet ").then(|| line.to_string())
@@ -631,7 +634,10 @@ fn a_query_changed_on_sighup_forgets_the_firing_alert() {
     assert_eq!(body["monitors"][0]["alerts"][0]["state"], "firing");
 
     let line = server.reload(|c| c.replace("metric = \"temp\"", "metric = \"temp2\""));
-    assert_eq!(line, "config reloaded (monitors: 1, connectors: 1)");
+    assert_eq!(
+        line,
+        "config reloaded (monitors: 1, connectors: 1, dashboards: 0)"
+    );
 
     eventually(|| {
         let (status, body) = server.alerts(&reader);
@@ -657,7 +663,10 @@ fn a_dashboard_edited_on_sighup_is_served_and_a_broken_one_keeps_the_old() {
     let line = server.reload(|config| {
         format!("{config}\n[[dashboards]]\nname = \"a\"\ntitle = \"A\"\nrange = \"1h\"\n{panel}")
     });
-    assert_eq!(line, "config reloaded (monitors: 1, connectors: 1)");
+    assert_eq!(
+        line,
+        "config reloaded (monitors: 1, connectors: 1, dashboards: 1)"
+    );
     let (status, body) = server.dashboards();
     assert_eq!(status, 200);
     assert_eq!(body["dashboards"][0]["name"], "a");
@@ -696,7 +705,7 @@ fn dashboard_files_are_added_changed_and_removed_on_sighup() {
     fs::write(files.join("a.toml"), file("A", "m")).unwrap();
     assert_eq!(
         server.signal(),
-        "config reloaded (monitors: 1, connectors: 1)"
+        "config reloaded (monitors: 1, connectors: 1, dashboards: 1)"
     );
     let (status, body) = server.dashboards();
     assert_eq!(status, 200);
@@ -721,7 +730,10 @@ fn dashboard_files_are_added_changed_and_removed_on_sighup() {
 
     fs::remove_file(files.join("b.toml")).unwrap();
     fs::remove_file(files.join("a.toml")).unwrap();
-    assert!(server.signal().starts_with("config reloaded ("));
+    assert_eq!(
+        server.signal(),
+        "config reloaded (monitors: 1, connectors: 1, dashboards: 0)"
+    );
     assert_eq!(server.dashboards(), none);
 }
 

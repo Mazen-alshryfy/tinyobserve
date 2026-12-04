@@ -446,7 +446,7 @@ jobs:
           reloaded=
           for _ in $(seq 10); do
             if sudo journalctl -u tinyobserve --since "$since" --no-pager \
-              | grep -qF 'config reloaded (monitors: 1, connectors: 0)'; then
+              | grep -qF 'config reloaded (monitors: 1, connectors: 0, dashboards: 1)'; then
               reloaded=yes
               break
             fi
