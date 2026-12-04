@@ -1870,6 +1870,81 @@ fn attribute_order_does_not_split_a_series() {
 }
 
 #[test]
+fn read_back_metric_attributes_are_sorted_by_key() {
+    let dir = temp_dir("metric_attr_sorted");
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let resource: Arc<[KeyValue]> = vec![
+        kv("z", None),
+        kv("service.name", Some(AnyValue::String("svc".into()))),
+        kv("a", None),
+    ]
+    .into();
+    let mut point = gauge("m", 10, &resource);
+    point.attributes = vec![
+        kv("c", Some(AnyValue::Int(3))),
+        kv("a", Some(AnyValue::Int(1))),
+        kv("b", Some(AnyValue::Int(2))),
+    ];
+    write_points(&store, vec![point]);
+    let points = read_points(&dir, 100);
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        points[0].attributes,
+        [
+            kv("a", Some(AnyValue::Int(1))),
+            kv("b", Some(AnyValue::Int(2))),
+            kv("c", Some(AnyValue::Int(3))),
+        ]
+    );
+    assert_eq!(
+        *points[0].resource_attributes,
+        [
+            kv("a", None),
+            kv("service.name", Some(AnyValue::String("svc".into()))),
+            kv("z", None),
+        ]
+    );
+}
+
+#[test]
+fn corrupt_histogram_buckets_fail_the_read() {
+    let point = metric(
+        "m",
+        10,
+        &attrs("svc"),
+        PointValue::Histogram {
+            histogram: telemetry::Histogram {
+                count: 3,
+                sum: None,
+                min: None,
+                max: None,
+                bucket_counts: vec![1, 2, 0],
+                explicit_bounds: vec![0.5, 1.5],
+            },
+            temporality: Temporality::Delta,
+        },
+    );
+    let dir = stored("metric_hist_corrupt", vec![point]);
+    // The blob declares a 3-byte packed bucket_counts, which cannot hold one fixed64 count.
+    let changed = Connection::open(dir.join("metrics").join("1970-01-01.sqlite"))
+        .unwrap()
+        .execute("UPDATE points SET value = x'3203010203'", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+    let err = SqliteStore::open(&dir)
+        .unwrap()
+        .scan_metrics(0..100)
+        .unwrap_err();
+    assert!(matches!(err, Error::Decode(_)));
+    assert!(err.to_string().contains("bucket_counts"));
+    let query = metric_query(0, 100, 100, telemetry::Aggregation::P95);
+    assert!(matches!(
+        aggregate(&dir, &query, 100).unwrap_err(),
+        Error::Decode(_)
+    ));
+}
+
+#[test]
 fn batch_across_midnight_writes_a_series_in_each_day() {
     let dir = temp_dir("metric_midnight");
     let store = SqliteLogStore::start(&dir).unwrap();
