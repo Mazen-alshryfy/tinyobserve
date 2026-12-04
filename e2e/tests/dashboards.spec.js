@@ -173,6 +173,20 @@ test("logs Panel times follow a resize", async ({ page }) => {
   await expect(time).toHaveText(/^\d{4}-/);
 });
 
+test("the status line keeps the cards still at 320 px", async ({ page }) => {
+  const gate = await gated(page);
+  await page.setViewportSize({ width: 320, height: 720 });
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Checkout/ }).click();
+  const series = page.getByRole("region", { name: "Checkout latency", exact: true });
+  await page.getByLabel("deployment.environment").selectOption({ label: "staging" });
+  await expect(series.getByText("Loading chart…")).toBeVisible();
+  const before = (await series.boundingBox()).y;
+  gate.release();
+  await expect(page.getByRole("status")).toContainText("1 warning");
+  expect((await series.boundingBox()).y).toBeCloseTo(before, 0);
+});
+
 test("a Dashboard with no Panels shows no range form", async ({ page }) => {
   await signIn(page, "/dashboards");
   await page.getByRole("link", { name: /Empty/ }).click();

@@ -474,18 +474,20 @@ Design for #189, "Keep the Dashboard page steady while it loads". A card keeps i
 
 ### Reserved body height
 
-Each card has one body under its title (or its logs header). Exactly one of these is visible in it: the loading line, the "No data" notice, the error panel, or the content (chart region, tiles, log list). Whichever is visible gets `min-height: var(--panel-reserve)`. `--panel-reserve` is a local property set in `dashboards.css` on `.panel`, built only from existing tokens:
+Each card has one body under its title (or its logs header). Exactly one of these is visible in it: the loading line, the "No data" notice, the error panel, or the content (chart region, tiles, log list). Whichever is visible gets `min-height: var(--reserve)`. `--reserve` is a local property set in `dashboards.css` on `.panel`, built only from existing tokens:
 
-| Kind | `--panel-reserve` | What it equals |
+| Kind | `--reserve` | What it equals |
 |---|---|---|
 | `timeseries` | `calc(var(--chart-height) + 2 * var(--text-small) * var(--leading) + 2 * var(--target) + 4 * var(--space-3))` | A one-line chart with a unit: unit hint, chart, "Latest values", one legend row, "Show data as a table", and the four `--space-3` gaps between them. Follows `--chart-height` (15rem narrow, 20rem wide). |
-| `value` | `calc(var(--text-value) * var(--leading) + 2 * var(--space-2))`, plus `calc(var(--text-small) * var(--leading) + var(--space-1))` when the Panel has `by`, and the same again when it has `thresholds` | One tile as it will look: number line, group label line, level line. The card knows `by` and `thresholds` when it is built, so it gets a class for each (for example `panel-by`, `panel-levels`). |
+| `value` | `calc(var(--text-value) * var(--leading) + 2 * var(--space-2))`, plus `calc(var(--text-small) * var(--leading) + var(--space-1))` when the Panel has `by`, and the same again when it has `thresholds` | One tile as it will look: number line, group label line, level line. The card knows `by` and `thresholds` when it is built, so it gets a class `lines-N` with N the number of those two it has (0, 1 or 2). |
 | `logs` | `var(--chart-height)` | Room for the empty notice or the error panel. |
 
 - The loading line is the `.status` text at the top of the reserved body, `--color-text-muted`, no box or skeleton. The rest of the body is empty `--color-bg`.
 - On timeseries and logs cards the notice and the error panel fit inside the reserve. On a value card they are taller than one tile, so a value Panel whose first result is empty or failed grows once.
 - Range or Variable change: the previous content stays in place at `opacity: 0.6` and the loading line does not show, so nothing is added above it. `aria-busy="true"` and the page status line ("Loading 3 panels…") carry the loading state. When the previous state was empty or failed, the notice or error panel stays, dimmed, until the new result.
 - Grid rows already stretch both cards of a row to the taller one; this is unchanged.
+- Below 48rem the page status line reserves two lines while a Dashboard has Panels, so the summary replacing "Loading N panels…" does not move the cards. A third line, for example a long time zone name, can still grow once.
+- Try again announces "Loading 1 panel…" in the page status line. The summary replaces it when the Panel finishes.
 
 What can still grow, once, when content first arrives: a chart with more than one line (one legend row each, up to 8, plus "N more lines"), wrapped legend or readout text at 320 px, more than one tile row, a logs list longer than the reserve, a value card whose first result is No data or an error. Cards below fill in later in config order, so they are usually still loading when this happens. A later reload keeps the old height and does not move.
 
