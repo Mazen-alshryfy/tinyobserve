@@ -296,7 +296,11 @@ window.routeTraces = (() => {
         showSignin(flag() ? SESSION_ENDED : "");
         return;
       }
-      if (!response.ok) return fail(await failure(response), more);
+      if (!response.ok) {
+        const sentence = await failure(response);
+        if (!controller.signal.aborted) fail(sentence, more);
+        return;
+      }
       const data = await response.json();
       if (!more) {
         query = body;
@@ -717,7 +721,11 @@ window.routeTraces = (() => {
         showSignin(flag() ? SESSION_ENDED : "");
         return;
       }
-      if (!response.ok) return traceFail(await traceFailure(response), response.status !== 404);
+      if (!response.ok) {
+        const sentence = await traceFailure(response);
+        if (!mine.signal.aborted) traceFail(sentence, response.status !== 404);
+        return;
+      }
       draw(await response.json());
     } catch (err) {
       if (!mine.signal.aborted) traceFail(NETWORK_ERROR, true);

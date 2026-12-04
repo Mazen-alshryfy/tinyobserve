@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { parkFirstJson } from "./park.js";
 import { signIn } from "./sign-in.js";
 
 test("show a metric's tags", async ({ page }) => {
@@ -250,4 +251,30 @@ test("a Tag key that contains = is written quoted and filters the chart", async 
   await on.click();
   await expect(page.getByLabel("Attributes")).toHaveValue("");
   await expect(status).toContainText("2 lines,");
+});
+
+test("a chart and tags load replaced by a newer one shows no stale error", async ({ page }) => {
+  await parkFirstJson(page, "/api/metrics/query", "/api/metrics/tags");
+  const calls = { query: 0, tags: 0 };
+  for (const path of ["query", "tags"]) {
+    await page.route(`**/api/metrics/${path}`, (route) =>
+      calls[path]++ === 0 ? route.fulfill({ status: 500, json: { error: "boom" } }) : route.continue(),
+    );
+  }
+  await signIn(page, "/metrics");
+  await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
+  await page.getByRole("button", { name: "Show chart" }).click();
+  await page.waitForFunction(() => window.parked.length === 2);
+  await page.getByRole("button", { name: "Show chart" }).click();
+
+  const tags = page.getByRole("region", { name: "Tags" });
+  const steps = page.getByRole("status").filter({ hasText: /steps? of/ });
+  await expect(tags).toContainText("Series of checkout.latency");
+  await expect(steps).toBeVisible();
+
+  await page.evaluate(() => (window.release(), Promise.allSettled(window.parked)));
+  await expect(page.getByRole("heading", { name: "Can't load the chart" })).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Can't load the tags" })).toBeHidden();
+  await expect(tags).toContainText("Series of checkout.latency");
+  await expect(steps).toBeVisible();
 });

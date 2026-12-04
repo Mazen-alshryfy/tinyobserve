@@ -227,9 +227,10 @@ window.routeMetrics = (() => {
     $("metrics-error-heading").focus();
   }
 
-  async function queryFailure(response) {
+  async function queryFailure(response, signal) {
     if (response.status === 400) {
       const message = await errorMessage(response.clone());
+      if (signal.aborted) return;
       const hit = FIELD_ERRORS.find(([needle]) => message.includes(needle));
       if (hit) {
         fieldError($(hit[1]), $(hit[1] + "-error"), hit[2].replace("{}", () => message));
@@ -238,7 +239,8 @@ window.routeMetrics = (() => {
         return;
       }
     }
-    showPanel(await failure(response, "query"));
+    const sentence = await failure(response, "query");
+    if (!signal.aborted) showPanel(sentence);
   }
 
   let chart = null;
@@ -386,7 +388,7 @@ window.routeMetrics = (() => {
         showSignin(flag() ? SESSION_ENDED : "");
         return;
       }
-      if (!response.ok) return await queryFailure(response);
+      if (!response.ok) return await queryFailure(response, controller.signal);
       const data = await response.json();
       if (data.groups.length) await Promise.all([load("/uplot.js", LIB_ERROR), load("/charts.js", LIB_ERROR)]);
       if (controller.signal.aborted) return;
