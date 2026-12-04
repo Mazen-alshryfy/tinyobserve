@@ -263,6 +263,8 @@ window.routeDashboards = (() => {
       await load("/charts.js", LIB_ERROR);
       if (signal.aborted) return "aborted";
       const unit = makeChart.unitLabel(got.unit, q.aggregation, got.kind);
+      const rank = (g) => ["critical", "warn", "ok", ""].indexOf(levelOf(g.values[0], p.panel.thresholds));
+      got.data.groups.sort((a, b) => rank(a) - rank(b));
       const tiles = got.data.groups.map((g) => {
         const v = g.values[0];
         const level = levelOf(v, p.panel.thresholds);

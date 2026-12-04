@@ -1,0 +1,24 @@
+title = "Queues"
+range = "1h"
+
+[[panels]]
+kind = "value"
+title = "Queue depth by level"
+
+[panels.query]
+metric = "queue.depth"
+aggregation = "max"
+by = ["queue"]
+
+[panels.thresholds]
+warn = 4
+critical = 7
+
+[[panels]]
+kind = "value"
+title = "Queue depth"
+
+[panels.query]
+metric = "queue.depth"
+aggregation = "max"
+by = ["queue"]
