@@ -709,6 +709,8 @@ Lines come newest first, as the API returns them, 20 at most. There is no "Load 
 
 Fix for #197. Below 48rem the Panel row is a wrapping flex row instead of the logs page grid, so each field keeps its own width and moves to the next line when it does not fit. The rules live in `dashboards.css`. They are scoped to `.panel .logs`, so the logs page and `app.css` do not change.
 
+Amended by #301: the logs page row uses the same rules, so they move from `dashboards.css` (`.panel .logs ...`) to `app.css` (`.logs ...`) unchanged. See "Narrow row and large text" in `logs-page.md`. Step 5 of the check below no longer applies to the logs page at 320 px.
+
 - `summary`: `display: flex; flex-wrap: wrap; row-gap: var(--space-1)`. The base `gap: var(--space-2)`, `align-items: baseline`, padding, `min-height: var(--target)` and fonts from `app.css` still apply.
 - Chevron: `width: 1ch`.
 - Time: `max-width: calc(100% - 1ch - var(--space-2))`, `white-space: normal`. It always stays on the first line next to the chevron. When it is wider than that line it wraps, first at its space (`MM-DD` / `HH:MM:SS.mmm`), then anywhere (`overflow-wrap: anywhere` from `body`).

@@ -437,6 +437,27 @@ h2 {
   white-space: nowrap;
 }
 
+@media (max-width: 47.99rem) {
+  .logs summary {
+    display: flex;
+    flex-wrap: wrap;
+    row-gap: var(--space-1);
+  }
+
+  .logs .chev {
+    width: 1ch;
+  }
+
+  .logs time {
+    max-width: calc(100% - 1ch - var(--space-2));
+    white-space: normal;
+  }
+
+  .logs .msg {
+    flex-basis: 100%;
+  }
+}
+
 .sev-trace,
 .sev-debug {
   color: var(--color-sev-low);
