@@ -175,7 +175,7 @@ Nothing in either layout scrolls sideways. Long words, URLs, IDs and JSON use `o
 | Message contains | `<input type="search">` | `text` | Empty sends nothing. Not trimmed (spaces can matter). |
 | Attributes (in More filters) | `<textarea rows="3">`, one `key=value` per line | `attributes` | See below. |
 
-Attribute lines: the key is the text before the first `=`, trimmed. A key in double quotes is read up to the closing quote instead: `\"` and `\\` stand for `"` and `\`, and whitespace inside the quotes is kept. Quote a key that contains `=`, starts or ends with spaces, or starts with `"` (`"flag=checkout.v2"=on`). The value is the rest, trimmed, and its type is read this way: `true` and `false` become booleans, a plain number (`200`, `-1`, `1.5`) becomes a number, text in double quotes becomes the string inside the quotes (so `"200"` searches the string `200`), anything else is a string. Blank lines are ignored.
+Attribute lines: the key is the text before the first `=`, trimmed. A key in double quotes is read up to the closing quote instead: `\"` and `\\` stand for `"` and `\`, and whitespace inside the quotes is kept. Quote a key that contains `=`, starts or ends with spaces, or starts with `"` (`"flag=checkout.v2"=on`). The value is the rest, trimmed, and its type is read this way: `true` and `false` become booleans, a whole number (`200`, `-1`) becomes an Int when it fits 64 bits, a decimal (`1.5`, `1.0`) becomes a Double, text in double quotes becomes the string inside the quotes (so `"200"` searches the string `200`), anything else is a string. Blank lines are ignored.
 
 "More filters" opens by itself on page load when the URL holds attribute filters, so active filters are never hidden. Its summary shows the count when filters are set: "More filters (2 active)".
 
@@ -295,7 +295,7 @@ Focus order in the logs view: Skip to results, Sign out, Time range, (From, To),
 | Field labels | Time range, From, To, Service, Min. severity, Message contains, Attributes |
 | Service hint | Exact service.name. Leave empty for all services. |
 | Message hint | Ignores case. Only matches text messages. |
-| Attributes hint | One key=value per line, for example http.status_code=500. Put a value in quotes to match it as text. |
+| Attributes hint | One key=value per line, for example http.status_code=500. Put a value in quotes to match it as text. Quote a key that contains =, for example "flag=checkout.v2"=on. |
 | Time zone hint (under Time range, Custom only) | In your local time zone, Europe/Paris. |
 | Search button | Search |
 | More filters summary | More filters / More filters (2 active) |

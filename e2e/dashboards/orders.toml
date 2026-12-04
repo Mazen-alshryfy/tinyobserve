@@ -1,0 +1,33 @@
+title = "Orders"
+range = "1h"
+
+[variable]
+attribute = "order.id"
+values = [9007199254740993, 9007199254740992]
+
+[[panels]]
+kind = "logs"
+title = "Expired cards"
+
+[panels.query]
+service = "checkout"
+
+[panels.query.attributes]
+ratio = 1.0
+
+[[panels]]
+kind = "logs"
+title = "Orders by id"
+
+[panels.query]
+service = "checkout"
+
+[[panels]]
+kind = "logs"
+title = "Int ratio"
+
+[panels.query]
+service = "checkout"
+
+[panels.query.attributes]
+ratio = 1

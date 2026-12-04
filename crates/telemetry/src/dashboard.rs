@@ -655,13 +655,18 @@ mod tests {
         let d = Dashboard {
             variable: Some(Variable {
                 attribute: "env".into(),
-                values: vec![Scalar::String("production".into()), Scalar::Int(3)],
+                values: vec![
+                    Scalar::String("production".into()),
+                    Scalar::Int(3),
+                    Scalar::Int(9007199254740993),
+                    Scalar::Double(1.0),
+                ],
             }),
             ..dashboard("a", None)
         };
         assert_eq!(
             serde_json::to_string(&d).unwrap(),
-            r#"{"name":"a","title":"T","range":"1h","variable":{"attribute":"env","values":["production",3]},"panels":[]}"#
+            r#"{"name":"a","title":"T","range":"1h","variable":{"attribute":"env","values":["production",3,9007199254740993,1.0]},"panels":[]}"#
         );
     }
 

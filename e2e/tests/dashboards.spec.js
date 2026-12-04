@@ -339,3 +339,55 @@ test("value cards on one line have the same height", async ({ page }) => {
   expect(Math.abs(ra.y - rb.y)).toBeLessThanOrEqual(1);
   expect(Math.abs(ra.height - rb.height)).toBeLessThanOrEqual(1);
 });
+
+test("an Orders Dashboard keeps large integers and Doubles exact", async ({ page }) => {
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Orders/ }).click();
+  const expired = page.getByRole("region", { name: "Expired cards", exact: true });
+  const byId = page.getByRole("region", { name: "Orders by id", exact: true });
+  const lines = (panel) => panel.getByRole("list", { name: "Log lines, newest first" });
+
+  for (const panel of [expired, byId]) {
+    await expect(lines(panel)).toContainText("card expired (production)");
+    await expect(lines(panel)).not.toContainText("(staging)");
+  }
+
+  const intRatio = page.getByRole("region", { name: "Int ratio", exact: true });
+  await expect(intRatio.getByRole("heading", { name: "No logs found" })).toBeVisible();
+  await expect(intRatio).not.toContainText("card expired");
+
+  await page.getByLabel("order.id").selectOption({ label: "9007199254740992" });
+  await expect(page).toHaveURL(/var=9007199254740992/);
+  for (const panel of [expired, byId]) {
+    await expect(lines(panel)).toContainText("card expired (staging)");
+    await expect(lines(panel)).not.toContainText("(production)");
+  }
+
+  await page.reload();
+  await expect(page.getByLabel("order.id")).toHaveValue("1");
+  for (const panel of [expired, byId]) {
+    await expect(lines(panel)).toContainText("card expired (staging)");
+    await expect(lines(panel)).not.toContainText("(production)");
+  }
+
+  await expired.getByRole("link", { name: "Open in Logs" }).click();
+  await expect(page.getByLabel("Attributes", { exact: true })).toHaveValue("ratio=1.0\norder.id=9007199254740992");
+  const logs = page.getByRole("list", { name: "Logs, newest first" });
+  await expect(logs).toContainText("card expired (staging)");
+  await expect(logs).not.toContainText("(production)");
+});
+
+test("without JSON source text a Dashboard Variable keeps today's rounding", async ({ page }) => {
+  await page.addInitScript(() => {
+    const parse = JSON.parse;
+    JSON.parse = function (text, reviver) {
+      return parse.call(this, text, reviver && function (k, v) { return reviver.call(this, k, v); });
+    };
+  });
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Orders/ }).click();
+  const byId = page.getByRole("region", { name: "Orders by id", exact: true });
+  const lines = byId.getByRole("list", { name: "Log lines, newest first" });
+  await expect(lines).toContainText("card expired (staging)");
+  await expect(lines).not.toContainText("(production)");
+});
