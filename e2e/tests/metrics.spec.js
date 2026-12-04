@@ -183,3 +183,23 @@ test("without JSON source text a rounded Tag value is not clickable", async ({ p
   await expect(tags.getByRole("cell", { name: "9007199254740992" }).first()).toBeVisible();
   await expect(tags.getByRole("button", { name: /Show only order\.id/ })).toHaveCount(0);
 });
+
+test("a Tag key that contains = is written quoted and filters the chart", async ({ page }) => {
+  const tags = await showChart(page, "checkout.flagged", "flag=checkout.v2");
+  const status = page.getByRole("status").first();
+  await expect(status).toContainText("2 lines,");
+  await tags.getByText("flag=checkout.v2", { exact: true }).click();
+  const on = tags.getByRole("button", { name: "Show only flag=checkout.v2=on", exact: true });
+
+  await on.click();
+  await expect(page.getByLabel("Attributes")).toHaveValue('"flag=checkout.v2"="on"');
+  await expect.poll(() => new URL(page.url()).searchParams.getAll("qattr")).toEqual(['"flag=checkout.v2"="on"']);
+  await expect(status).toContainText("1 line,");
+  await expect(page.getByRole("checkbox", { name: /flag=checkout\.v2=on/ })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /flag=checkout\.v2=off/ })).toHaveCount(0);
+  await expect(on).toHaveAttribute("aria-pressed", "true");
+
+  await on.click();
+  await expect(page.getByLabel("Attributes")).toHaveValue("");
+  await expect(status).toContainText("2 lines,");
+});
