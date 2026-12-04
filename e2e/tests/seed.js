@@ -28,7 +28,7 @@ function eight(field, write) {
 const fixed64 = (field, value) =>
   value === 0n ? NONE : eight(field, (view) => view.setBigUint64(0, value, true));
 const double = (field, value) => eight(field, (view) => view.setFloat64(0, value, true));
-const int32 = (field, value) => cat([tag(field, 0), varint(value)]);
+const varintField = (field, value) => cat([tag(field, 0), varint(value)]);
 const bytes = (field, payload) => cat([tag(field, 2), varint(payload.length), payload]);
 const string = (field, value) => (value === "" ? NONE : bytes(field, text.encode(value)));
 const message = (field, parts) => bytes(field, cat(parts));
@@ -36,7 +36,7 @@ const message = (field, parts) => bytes(field, cat(parts));
 // A oneof member is written even when it holds the default value.
 function anyValue(value) {
   if (typeof value === "string") return bytes(1, text.encode(value));
-  if (typeof value === "bigint") return int32(3, value);
+  if (typeof value === "bigint") return varintField(3, value);
   return double(4, value.double);
 }
 
@@ -59,7 +59,7 @@ const resourceEntry = (env) => (items) =>
 const logRecord = (time, severity, severityText, body, attrs) =>
   cat([
     fixed64(1, time),
-    int32(2, severity),
+    varintField(2, severity),
     string(3, severityText),
     message(5, [anyValue(body)]),
     ...attributes(6, attrs),
