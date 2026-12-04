@@ -375,3 +375,26 @@ test("changing the Step or Group by clears its error", async ({ page }) => {
     "Attribute keys separated by commas, for example http.route, service.name. The chart draws one line per combination of values.",
   );
 });
+
+test("a Group by error that arrives after the Attributes changed is not shown", async ({ page }) => {
+  await parkFirstJson(page, "/api/metrics/query");
+  await page.route("**/api/metrics/query", (route) =>
+    route.fulfill({ status: 400, json: { error: "query produces too many groups, add filters or fewer by labels" } }),
+  );
+  await signIn(page, "/metrics");
+  await expect(page.getByText(/metrics in this time range/)).toBeVisible();
+  await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
+  const by = page.getByLabel("Group by");
+  await by.fill("http.route");
+  await page.getByRole("button", { name: "Show chart" }).click();
+  await page.waitForFunction(() => window.parked.length === 1);
+  await page.getByText("More filters").click();
+  const attributes = page.getByLabel("Attributes");
+  await attributes.fill("deployment.environment=production");
+
+  await page.evaluate(() => (window.release(), Promise.allSettled(window.parked)));
+  await expect(page.getByRole("status").filter({ hasText: "The chart did not load." })).toBeVisible();
+  await expect(page.getByText("More than 100 groups")).toBeHidden();
+  await expect(by).not.toHaveAttribute("aria-invalid");
+  await expect(attributes).toBeFocused();
+});
