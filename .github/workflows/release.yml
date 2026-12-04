@@ -642,6 +642,15 @@ jobs:
           pattern: tinyobserve-*
           path: dist
           merge-multiple: true
+      - name: Render the release notes
+        run: |
+          tarball="git-cliff-${GIT_CLIFF_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSLO "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/$tarball"
+          echo "24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4  $tarball" | sha256sum -c
+          tar -xzf "$tarball" --strip-components=1 "git-cliff-${GIT_CLIFF_VERSION}/git-cliff"
+          ./git-cliff --current --strip header --output release-notes.md
+        env:
+          GIT_CLIFF_VERSION: 2.14.2
       # Runs before the release so a failed push leaves no release behind.
       - name: Publish the image
         run: |
@@ -663,12 +672,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Checksums
         run: cd dist && sha256sum tinyobserve* > SHA256SUMS
-      - name: Render the release notes
-        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
-        with:
-          args: --current --strip header
-        env:
-          OUTPUT: release-notes.md
       - name: Create the release
         run: gh release create "$TAG" --repo "$REPO" --verify-tag --notes-file release-notes.md dist/*
         env:
