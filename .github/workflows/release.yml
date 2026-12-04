@@ -128,7 +128,7 @@ jobs:
           post_record
 
           dashboards() {
-            curl --silent --show-error --fail --request POST \
+            curl --silent --show-error --fail --max-time 5 --request POST \
               --header "Authorization: Bearer $api" \
               --header 'Content-Type: application/json' \
               http://127.0.0.1:8080/api/dashboards
@@ -275,7 +275,7 @@ jobs:
               http://127.0.0.1:4318/v1/logs
           }
           dashboards() {
-            curl --silent --show-error --fail --request POST \
+            curl --silent --show-error --fail --max-time 5 --request POST \
               --header "Authorization: Bearer $api" \
               --header 'Content-Type: application/json' \
               http://127.0.0.1:8080/api/dashboards
