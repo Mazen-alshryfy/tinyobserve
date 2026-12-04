@@ -545,13 +545,11 @@ fn an_abandoned_search_on_a_locked_day_frees_the_reader() {
     use std::time::Instant;
 
     let dir = temp_dir("scan_abandoned_locked");
-    let seed = SqliteLogStore::start(&dir).unwrap();
-    block_on(telemetry::LogStore::append(
-        &seed,
-        vec![record(10, &attrs("svc")), record(DAY + 10, &attrs("svc"))],
-    ))
-    .unwrap();
-    drop(seed);
+    let mut writer = SqliteStore::open(&dir).unwrap();
+    writer
+        .append(&[record(10, &attrs("svc")), record(DAY + 10, &attrs("svc"))])
+        .unwrap();
+    drop(writer);
 
     let day0 = dir.join("logs/1970-01-01.sqlite");
     // A WAL writer never blocks readers; a rollback-journal exclusive lock does.
@@ -586,9 +584,13 @@ fn an_abandoned_search_on_a_locked_day_frees_the_reader() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    let seen = Instant::now();
     std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        abandoned.as_mut().poll(&mut cx).is_pending(),
+        "the locked search finished before it was abandoned"
+    );
     drop(abandoned);
-    let abandoned_at = Instant::now();
 
     let mut next = Box::pin(telemetry::LogStore::scan(
         &store,
@@ -599,7 +601,7 @@ fn an_abandoned_search_on_a_locked_day_frees_the_reader() {
     let page = loop {
         let polled = next.as_mut().poll(&mut cx);
         assert!(
-            abandoned_at.elapsed() < Duration::from_secs(2),
+            seen.elapsed() < Duration::from_secs(2),
             "the reader is still held"
         );
         if let std::task::Poll::Ready(page) = polled {
