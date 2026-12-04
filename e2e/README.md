@@ -24,7 +24,7 @@ The `collector` service runs a pinned OpenTelemetry Collector (contrib). It read
 - The fixture has no timestamps on purpose: tinyobserve stamps the receive time.
 - To test a newer Collector, bump the image tag in compose.yaml.
 
-tests/mcp.spec.js runs the pinned MCP Inspector CLI from the `playwright` service against /mcp. It checks each tool's input schema with the pinned Ajv (JSON Schema 2020-12), then lists and calls every tool on the seeded data. Each test is named after its tool.
+tests/mcp.spec.js runs the pinned MCP Inspector CLI from the `playwright` service against /mcp. It checks each tool's input schema and each call's arguments against it with the pinned Ajv (JSON Schema 2020-12), then lists and calls every tool on the seeded data. Each test is named after its tool.
 
 - To bump the Inspector or Ajv, change the exact versions in package.json and regenerate package-lock.json in the Playwright image.
 - config.toml declares one Monitor, `e2e-quiet`, with no Connector, so list_monitors has something to return.

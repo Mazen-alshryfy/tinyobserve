@@ -27,6 +27,13 @@ async function inspector(...args) {
 }
 
 async function call(tool, args = {}) {
+  const found = tools.find((t) => t.name === tool);
+  expect(found, `${tool} listed`).toBeTruthy();
+  let validate;
+  expect(() => {
+    validate = ajv.compile(found.inputSchema);
+  }, `${tool} inputSchema`).not.toThrow();
+  expect(validate(args), `${tool} arguments: ${ajv.errorsText(validate.errors)}`).toBe(true);
   const pairs = Object.entries(args).map(
     ([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`,
   );
@@ -38,7 +45,7 @@ async function call(tool, args = {}) {
     ...(pairs.length ? ["--tool-arg", ...pairs] : []),
   );
   expect(result.isError, `${tool} isError`).toBe(false);
-  expect(Array.isArray(result.content), `${tool} content`).toBe(true);
+  expect(result.content, `${tool} content`).toHaveLength(1);
   return JSON.parse(result.content[0].text);
 }
 
@@ -67,18 +74,11 @@ test.beforeAll(async () => {
   ({ tools } = await inspector("--method", "tools/list"));
 });
 
-function checkSchema(name) {
-  const tool = tools.find((t) => t.name === name);
-  expect(tool, `${name} listed`).toBeTruthy();
-  expect(() => ajv.compile(tool.inputSchema), `${name} inputSchema`).not.toThrow();
-}
-
 test("tools/list", () => {
   expect(tools.map((tool) => tool.name).sort(), "tools/list names").toEqual(TOOLS);
 });
 
 test("search_logs", async () => {
-  checkSchema("search_logs");
   const { logs } = await call("search_logs", {
     ...lastHour(),
     service: "checkout",
@@ -93,7 +93,6 @@ test("search_logs", async () => {
 });
 
 test("search_traces", async () => {
-  checkSchema("search_traces");
   const { traces } = await call("search_traces", {
     ...lastHour(),
     service: "checkout",
@@ -104,27 +103,23 @@ test("search_traces", async () => {
 });
 
 test("get_trace", async () => {
-  checkSchema("get_trace");
   const trace = await call("get_trace", { trace_id: SEEDED_TRACE_ID });
   expect(trace.trace_id).toBe(SEEDED_TRACE_ID);
   expect(trace.spans.map((span) => span.name)).toEqual(["seeded span"]);
 });
 
 test("list_metric_names", async () => {
-  checkSchema("list_metric_names");
   const { metrics } = await call("list_metric_names", lastHour());
   expect(metrics.map((metric) => metric.name)).toContain("checkout.latency");
 });
 
 test("get_metric_tags", async () => {
-  checkSchema("get_metric_tags");
   const { tags } = await call("get_metric_tags", { name: "checkout.latency", ...lastHour() });
   const route = tags.find((tag) => tag.key === "http.route");
   expect(route.values.map((v) => v.value).sort()).toEqual(["/cart", "/pay"]);
 });
 
 test("query_metrics", async () => {
-  checkSchema("query_metrics");
   const { groups } = await call("query_metrics", {
     name: "checkout.latency",
     ...lastHour(),
@@ -140,13 +135,11 @@ test("query_metrics", async () => {
 });
 
 test("list_monitors", async () => {
-  checkSchema("list_monitors");
   const { monitors } = await call("list_monitors");
   expect(monitors.map((monitor) => monitor.name)).toEqual(["e2e-quiet"]);
 });
 
 test("list_dashboards", async () => {
-  checkSchema("list_dashboards");
   const { dashboards } = await call("list_dashboards");
   expect(dashboards.map((dashboard) => dashboard.title)).toContain("Checkout");
 });
