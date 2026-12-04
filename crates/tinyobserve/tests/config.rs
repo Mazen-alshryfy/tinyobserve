@@ -2,8 +2,6 @@ use std::ffi::OsStr;
 use std::fs;
 use std::net::TcpListener;
 use std::ops::Deref;
-#[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -547,6 +545,7 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
 #[cfg(unix)]
 #[test]
 fn check_reports_an_unreadable_dashboard_and_passes() {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let dir = tmp("config_check_unreadable");
@@ -564,12 +563,10 @@ fn check_reports_an_unreadable_dashboard_and_passes() {
     symlink(dashboards.join("missing"), &gone).unwrap();
     let link = dashboards.join("locked.toml");
     symlink(locked.join("x.toml"), &link).unwrap();
-    #[cfg(target_os = "linux")]
     let odd = dashboards.join(OsStr::from_bytes(b"\xfe.toml"));
-    #[cfg(target_os = "linux")]
-    symlink(dashboards.join("missing"), &odd).unwrap();
-    #[cfg(target_os = "linux")]
-    let odd_err = fs::File::open(&odd).unwrap_err();
+    let odd_err = symlink(dashboards.join("missing"), &odd)
+        .ok()
+        .map(|()| fs::File::open(&odd).unwrap_err());
     let gone_err = fs::read_to_string(&gone).unwrap_err();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     let denied = fs::read(&link).err();
@@ -591,8 +588,9 @@ fn check_reports_an_unreadable_dashboard_and_passes() {
     if let Some(err) = denied {
         has(&link, &err);
     }
-    #[cfg(target_os = "linux")]
-    has(&odd, &odd_err);
+    if let Some(err) = odd_err {
+        has(&odd, &err);
+    }
     assert!(out.stderr.contains("config ok ("), "{}", out.stderr);
 }
 
