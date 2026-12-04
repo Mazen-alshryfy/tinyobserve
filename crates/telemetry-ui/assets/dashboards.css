@@ -137,25 +137,6 @@
   :has(.panel) > #dashboards-status {
     min-height: calc(2 * var(--text-base) * var(--leading));
   }
-
-  .panel .logs summary {
-    display: flex;
-    flex-wrap: wrap;
-    row-gap: var(--space-1);
-  }
-
-  .panel .logs .chev {
-    width: 1ch;
-  }
-
-  .panel .logs time {
-    max-width: calc(100% - 1ch - var(--space-2));
-    white-space: normal;
-  }
-
-  .panel .logs .msg {
-    flex-basis: 100%;
-  }
 }
 
 .panel .logs:empty {
