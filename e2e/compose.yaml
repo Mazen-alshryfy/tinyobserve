@@ -1,7 +1,7 @@
 name: tinyobserve-e2e
 
-# Later services (Collector, MCP Inspector) join the default network and
-# reach tinyobserve by its service name.
+# The Collector and later services (MCP Inspector) join the default network
+# and reach tinyobserve by its service name.
 services:
   tinyobserve:
     build: ..
@@ -10,6 +10,13 @@ services:
       - ./dashboards:/etc/tinyobserve/dashboards:ro
     tmpfs:
       - /var/lib/tinyobserve:uid=10001,gid=10001,mode=0700
+
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.165.0
+    volumes:
+      - ./collector:/etc/otelcol-contrib:ro
+    depends_on:
+      - tinyobserve
 
   playwright:
     image: mcr.microsoft.com/playwright:v1.65.2-noble

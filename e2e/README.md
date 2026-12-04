@@ -16,4 +16,10 @@ Clean up with the same prefix, because Compose reads `E2E_USER` for every comman
 
 To run stacks from several worktrees at once, add `-p <name>` after `docker compose`, for example `-p e2e-$(basename "$PWD")`. Nothing is published on the host, so the stacks do not collide on ports.
 
-tinyobserve is reachable only on the Compose network, at http://tinyobserve:18080. Its data directory is a tmpfs, so each run starts empty. The first test seeds it over OTLP.
+tinyobserve is reachable only on the Compose network, at http://tinyobserve:18080. Its data directory is a tmpfs, so each run starts empty. The first test seeds it over OTLP, and the Collector sends its Batches at startup.
+
+The `collector` service runs a pinned OpenTelemetry Collector (contrib). It reads collector/batches.json, one OTLP JSON request per line, and exports it over OTLP/HTTP protobuf with gzip. tests/collector.spec.js reads each signal back through the query API, filtered on service.name `collector`.
+
+- It is its own Playwright project and does not depend on the seed, so an ingest break still names the failing signal.
+- The fixture has no timestamps on purpose: tinyobserve stamps the receive time.
+- To test a newer Collector, bump the image tag in compose.yaml.
