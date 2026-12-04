@@ -4,7 +4,7 @@ Domain words are defined in CONTEXT.md. Use its capitalised terms in code, docs 
 
 ## Gate
 
-These are the `check` job of .github/workflows/ci.yml, in order, plus the `shellcheck` job. ci.yml is the authority if they drift. Run all of them before handing off.
+These are the `check` job of .github/workflows/ci.yml, in order, plus the `shellcheck` and `coverage` jobs. ci.yml is the authority if they drift. Run all of them before handing off.
 
 ```
 cargo fmt --all --check
@@ -19,9 +19,12 @@ cargo test -p tinyobserve --features fault-injection --locked --test ingest --te
 cargo build -p tinyobserve --release --features fault-injection --locked
 docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.12.0 scripts/*.sh
 docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12
+scripts/coverage.sh
 ```
 
-The last two lines run the shellcheck job and lint the workflows in their upstream images, so neither tool needs installing.
+The two `docker run` lines run the shellcheck job and lint the workflows in their upstream images, so neither tool needs installing.
+
+The `coverage` job fails when workspace line coverage drops below `floor` in scripts/coverage.sh, and prints both values. The floor only goes up: raise it when coverage rises, never lower it to let a change pass. One-time local setup: `rustup component add llvm-tools` and `cargo install --locked cargo-llvm-cov@0.9.0`; the script also needs `jq`.
 
 `ui` is the default feature and serves the web UI. Cfg-gated code must pass with default features, `--no-default-features` and `fault-injection`.
 
