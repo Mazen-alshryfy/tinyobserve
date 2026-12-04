@@ -1458,6 +1458,28 @@ fn oversized_span_names_page_trace_search_under_the_response_cap() {
         server.ingest_traces("svc", vec![trace_span(id, 1, 0, &big, start, start + 1)]);
     }
 
+    let first = json!({
+        "start_unix_nano": base.to_string(),
+        "end_unix_nano": (base + DAY).to_string(),
+        "limit": 10,
+    });
+    let rest = server.api_post("/api/traces/search", &[READER_AUTH], &first);
+    assert_eq!(rest.status, 200, "{}", rest.text());
+    let params = json!({"name": "search_traces", "arguments": first});
+    let response = server.mcp_with(&[READER_AUTH], &rpc(1, "tools/call", &params));
+    assert!(
+        response.body.len() <= 2 * tinyobserve_telemetry_api::MAX_RESPONSE_BYTES + 1024,
+        "{}",
+        response.body.len()
+    );
+    let (is_error, text) = tool_text(&response);
+    assert!(!is_error);
+    assert_eq!(text.as_bytes(), rest.body);
+    let page: Value = serde_json::from_str(&text).unwrap();
+    let count = page["traces"].as_array().unwrap().len();
+    assert!((1..6).contains(&count), "{count} traces");
+    assert!(!page["next_cursor"].is_null());
+
     // Each summary alone is under the cap, so the first-item exception does not apply.
     let mut seen = Vec::new();
     let mut cursor: Option<String> = None;
@@ -1663,14 +1685,14 @@ fn mcp_metric_tools_match_the_metrics_api() {
     );
     assert_eq!(
         required("get_metric_tags"),
-        json!(["name", "start_unix_nano", "end_unix_nano"])
+        json!(["start_unix_nano", "end_unix_nano", "name"])
     );
     assert_eq!(
         required("query_metrics"),
         json!([
-            "name",
             "start_unix_nano",
             "end_unix_nano",
+            "name",
             "step_nanos",
             "aggregation"
         ])

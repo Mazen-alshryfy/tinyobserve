@@ -1,7 +1,7 @@
 name: tinyobserve-e2e
 
-# The Collector and later services (MCP Inspector) join the default network
-# and reach tinyobserve by its service name.
+# The Collector joins the default network and reaches tinyobserve by its
+# service name.
 services:
   tinyobserve:
     build: ..

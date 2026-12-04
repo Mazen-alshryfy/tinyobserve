@@ -1472,6 +1472,131 @@ fn tools_list_has_read_only_monitor_and_dashboard_tools() {
     }
 }
 
+#[test]
+fn tools_list_describes_every_query_tool_input() {
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    let addr = start(LONG_TIMEOUT_SECS, LONG_TIMEOUT_SECS);
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let listed = post_to("/mcp", addr, &[AUTH, JSON], body).json();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let input = |name: &str| -> (Value, BTreeSet<String>) {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        let mut schema = tool["inputSchema"].clone();
+        let required = schema.as_object_mut().unwrap().remove("required").unwrap();
+        let required = required.as_array().unwrap();
+        let required = required.iter().map(|v| v.as_str().unwrap().to_owned());
+        (schema, required.collect())
+    };
+    let object = |properties: Value| json!({"type": "object", "additionalProperties": false, "properties": properties});
+    let set = |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| (*n).into()).collect() };
+
+    let nanos = json!({"oneOf": [
+        {"type": "integer", "minimum": 0},
+        {"type": "string", "pattern": "^[0-9]+$"},
+    ]});
+    let attributes = json!({
+        "type": "object",
+        "additionalProperties": {"type": ["string", "number", "boolean"]},
+    });
+    let limit = json!({"type": ["integer", "null"], "minimum": 1});
+    let cursor = json!({"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$"});
+    let string_or_null = json!({"type": ["string", "null"]});
+
+    assert_eq!(
+        input("search_logs"),
+        (
+            object(json!({
+                "start_unix_nano": nanos,
+                "end_unix_nano": nanos,
+                "service": string_or_null,
+                "text": string_or_null,
+                "min_severity": {"enum": ["trace", "debug", "info", "warn", "error", "fatal", null]},
+                "attributes": attributes,
+                "limit": limit,
+                "cursor": cursor,
+            })),
+            set(&["start_unix_nano", "end_unix_nano"]),
+        )
+    );
+    assert_eq!(
+        input("search_traces"),
+        (
+            object(json!({
+                "start_unix_nano": nanos,
+                "end_unix_nano": nanos,
+                "service": string_or_null,
+                "operation": string_or_null,
+                "min_duration_nanos": {"oneOf": [
+                    {"type": "integer", "minimum": 0},
+                    {"type": "string", "pattern": "^[0-9]+$"},
+                    {"type": "null"},
+                ]},
+                "attributes": attributes,
+                "errors_only": {"type": "boolean"},
+                "limit": limit,
+                "cursor": cursor,
+            })),
+            set(&["start_unix_nano", "end_unix_nano"]),
+        )
+    );
+    assert_eq!(
+        input("get_trace"),
+        (
+            object(json!({"trace_id": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"}})),
+            set(&["trace_id"]),
+        )
+    );
+    assert_eq!(
+        input("list_metric_names"),
+        (
+            object(json!({"start_unix_nano": nanos, "end_unix_nano": nanos})),
+            set(&["start_unix_nano", "end_unix_nano"]),
+        )
+    );
+    assert_eq!(
+        input("get_metric_tags"),
+        (
+            object(json!({
+                "name": {"type": "string"},
+                "start_unix_nano": nanos,
+                "end_unix_nano": nanos,
+            })),
+            set(&["name", "start_unix_nano", "end_unix_nano"]),
+        )
+    );
+    assert_eq!(
+        input("query_metrics"),
+        (
+            object(json!({
+                "name": {"type": "string"},
+                "start_unix_nano": nanos,
+                "end_unix_nano": nanos,
+                "step_nanos": nanos,
+                "aggregation": {"anyOf": [
+                    {"enum": ["sum", "avg", "min", "max", "last", "rate", "p50", "p95", "p99"]},
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["quantile"],
+                        "properties": {"quantile": {"type": "number", "minimum": 0, "maximum": 1}},
+                    },
+                ]},
+                "attributes": attributes,
+                "by": {"type": "array", "items": {"type": "string"}},
+            })),
+            set(&[
+                "name",
+                "start_unix_nano",
+                "end_unix_nano",
+                "step_nanos",
+                "aggregation"
+            ]),
+        )
+    );
+}
+
 const DASHBOARDS: &str = "/api/dashboards";
 const NO_DASHBOARDS: &[u8] = br#"{"dashboards":[]}"#;
 

@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { logsBatch, metricsBatch } from "./seed.js";
+import { logsBatch, metricsBatch, tracesBatch } from "./seed.js";
 
 const ingest = "http://tinyobserve:14318";
 const headers = {
@@ -18,6 +18,7 @@ test("seed the server", async ({ request }) => {
   for (const [path, batch] of [
     ["/v1/logs", logsBatch(now)],
     ["/v1/metrics", metricsBatch(now)],
+    ["/v1/traces", tracesBatch(now)],
   ]) {
     const res = await request.post(ingest + path, { headers, data: Buffer.from(batch) });
     expect(res.status(), path).toBe(200);

@@ -4,6 +4,8 @@ Amends points 1 and 3 of ADR 0020. The browser tests no longer run against host-
 
 Note: the stack now has a third service, `collector`, a pinned OpenTelemetry Collector that sends logs, metrics and traces to tinyobserve for e2e/tests/collector.spec.js (story #337). It joins as point 3 describes and keeps the one command.
 
+Note: the MCP Inspector named in point 3 is not a service. A one-shot container would abort `up --exit-code-from` for the reason point 2 gives, so e2e/tests/mcp.spec.js runs the pinned Inspector CLI inside `playwright` against /mcp (story #338).
+
 One command runs the suite locally and in CI: `E2E_USER="$(id -u):$(id -g)" docker compose -f e2e/compose.yaml up --build --exit-code-from playwright`.
 
 1. **One stack.** `e2e/compose.yaml` holds two services. `tinyobserve` is built from the release Dockerfile, on its builder path. It is a build from source, not the bytes of the release job. `playwright` runs Playwright Test in the official image. The image tag is pinned to the `@playwright/test` version, and CI checks that they match.

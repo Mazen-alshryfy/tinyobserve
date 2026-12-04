@@ -277,63 +277,65 @@ fn nanos_schema() -> Value {
     ]})
 }
 
+/// Input schema whose start and end times are required nanosecond values, listed first.
+fn ranged_input(required: &[&str], properties: Value) -> Value {
+    let mut schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start_unix_nano", "end_unix_nano"],
+        "properties": properties,
+    });
+    schema["required"]
+        .as_array_mut()
+        .expect("required is an array")
+        .extend(required.iter().map(|name| json!(name)));
+    for key in ["start_unix_nano", "end_unix_nano"] {
+        schema["properties"][key] = nanos_schema();
+    }
+    schema
+}
+
 fn tool() -> Value {
-    let nanos = nanos_schema();
     json!({
         "name": TOOL,
         "description": "Search logs, newest first. Takes the same fields and returns the same response as POST /api/logs/search. Times are nanoseconds since the Unix epoch, as integers or decimal strings. Pass next_cursor back as cursor to read the next page. Models do not know the current time, so compute it.",
         "annotations": {"readOnlyHint": true},
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["start_unix_nano", "end_unix_nano"],
-            "properties": {
-                "start_unix_nano": nanos,
-                "end_unix_nano": nanos,
-                "service": {"type": ["string", "null"]},
-                "text": {"type": ["string", "null"]},
-                "min_severity": {"enum": ["trace", "debug", "info", "warn", "error", "fatal", null]},
-                "attributes": {
-                    "type": "object",
-                    "additionalProperties": {"type": ["string", "number", "boolean"]},
-                },
-                "limit": {"type": ["integer", "null"], "minimum": 1},
-                "cursor": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$"},
+        "inputSchema": ranged_input(&[], json!({
+            "service": {"type": ["string", "null"]},
+            "text": {"type": ["string", "null"]},
+            "min_severity": {"enum": ["trace", "debug", "info", "warn", "error", "fatal", null]},
+            "attributes": {
+                "type": "object",
+                "additionalProperties": {"type": ["string", "number", "boolean"]},
             },
-        },
+            "limit": {"type": ["integer", "null"], "minimum": 1},
+            "cursor": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$"},
+        })),
     })
 }
 
 fn traces_tool() -> Value {
-    let nanos = nanos_schema();
-    let optional_nanos = json!({"oneOf": [
-        {"type": "integer", "minimum": 0},
-        {"type": "string", "pattern": "^[0-9]+$"},
-        {"type": "null"},
-    ]});
+    let mut optional_nanos = nanos_schema();
+    optional_nanos["oneOf"]
+        .as_array_mut()
+        .expect("oneOf is an array")
+        .push(json!({"type": "null"}));
     json!({
         "name": "search_traces",
         "description": "Search traces, newest first. Takes the same fields and returns the same response as POST /api/traces/search. Times are nanoseconds since the Unix epoch, as integers or decimal strings. operation is the span name. Pass next_cursor back as cursor to read the next page. Models do not know the current time, so compute it.",
         "annotations": {"readOnlyHint": true},
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["start_unix_nano", "end_unix_nano"],
-            "properties": {
-                "start_unix_nano": nanos,
-                "end_unix_nano": nanos,
-                "service": {"type": ["string", "null"]},
-                "operation": {"type": ["string", "null"]},
-                "min_duration_nanos": optional_nanos,
-                "attributes": {
-                    "type": "object",
-                    "additionalProperties": {"type": ["string", "number", "boolean"]},
-                },
-                "errors_only": {"type": "boolean"},
-                "limit": {"type": ["integer", "null"], "minimum": 1},
-                "cursor": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$"},
+        "inputSchema": ranged_input(&[], json!({
+            "service": {"type": ["string", "null"]},
+            "operation": {"type": ["string", "null"]},
+            "min_duration_nanos": optional_nanos,
+            "attributes": {
+                "type": "object",
+                "additionalProperties": {"type": ["string", "number", "boolean"]},
             },
-        },
+            "errors_only": {"type": "boolean"},
+            "limit": {"type": ["integer", "null"], "minimum": 1},
+            "cursor": {"type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$"},
+        })),
     })
 }
 
@@ -354,70 +356,46 @@ fn trace_tool() -> Value {
 }
 
 fn metric_names_tool() -> Value {
-    let nanos = nanos_schema();
     json!({
         "name": METRIC_NAMES,
         "description": "List the metric names seen in a time range. Takes the same fields and returns the same response as POST /api/metrics/names. Times are nanoseconds since the Unix epoch, as integers or decimal strings. Models do not know the current time, so compute it.",
         "annotations": {"readOnlyHint": true},
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["start_unix_nano", "end_unix_nano"],
-            "properties": {"start_unix_nano": nanos, "end_unix_nano": nanos},
-        },
+        "inputSchema": ranged_input(&[], json!({})),
     })
 }
 
 fn metric_tags_tool() -> Value {
-    let nanos = nanos_schema();
     json!({
         "name": METRIC_TAGS,
         "description": "List the tags of one metric in a time range. Takes the same fields and returns the same response as POST /api/metrics/tags. Times are nanoseconds since the Unix epoch, as integers or decimal strings. Models do not know the current time, so compute it.",
         "annotations": {"readOnlyHint": true},
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["name", "start_unix_nano", "end_unix_nano"],
-            "properties": {
-                "name": {"type": "string"},
-                "start_unix_nano": nanos,
-                "end_unix_nano": nanos,
-            },
-        },
+        "inputSchema": ranged_input(&["name"], json!({"name": {"type": "string"}})),
     })
 }
 
 fn metric_query_tool() -> Value {
-    let nanos = nanos_schema();
     json!({
         "name": METRIC_QUERY,
         "description": "Query one metric as a time series. Takes the same fields and returns the same response as POST /api/metrics/query. Times and step_nanos are nanoseconds, as integers or decimal strings. Aggregation is a name such as p95, or {\"quantile\": 0.75} for any quantile from 0 to 1. Models do not know the current time, so compute it.",
         "annotations": {"readOnlyHint": true},
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["name", "start_unix_nano", "end_unix_nano", "step_nanos", "aggregation"],
-            "properties": {
-                "name": {"type": "string"},
-                "start_unix_nano": nanos,
-                "end_unix_nano": nanos,
-                "step_nanos": nanos,
-                "aggregation": {"anyOf": [
-                    {"enum": ["sum", "avg", "min", "max", "last", "rate", "p50", "p95", "p99"]},
-                    {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["quantile"],
-                        "properties": {"quantile": {"type": "number", "minimum": 0, "maximum": 1}},
-                    },
-                ]},
-                "attributes": {
+        "inputSchema": ranged_input(&["name", "step_nanos", "aggregation"], json!({
+            "name": {"type": "string"},
+            "step_nanos": nanos_schema(),
+            "aggregation": {"anyOf": [
+                {"enum": ["sum", "avg", "min", "max", "last", "rate", "p50", "p95", "p99"]},
+                {
                     "type": "object",
-                    "additionalProperties": {"type": ["string", "number", "boolean"]},
+                    "additionalProperties": false,
+                    "required": ["quantile"],
+                    "properties": {"quantile": {"type": "number", "minimum": 0, "maximum": 1}},
                 },
-                "by": {"type": "array", "items": {"type": "string"}},
+            ]},
+            "attributes": {
+                "type": "object",
+                "additionalProperties": {"type": ["string", "number", "boolean"]},
             },
-        },
+            "by": {"type": "array", "items": {"type": "string"}},
+        })),
     })
 }
 
