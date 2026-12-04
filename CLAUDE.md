@@ -57,6 +57,7 @@ The last two lines run the shellcheck job and lint the workflows in their upstre
 - crates/telemetry-ui holds static HTML, CSS and JS: no build step, no third-party host.
 - `assets_stay_within_budget` enforces size caps and `assets_use_no_inline_style` forbids `style=`. Run them with `cargo test -p tinyobserve-telemetry-ui`.
 - uplot.js is vendored with hashes in crates/telemetry-ui/VENDORED.md. Leave it unedited.
+- A design review drives the running app through the Playwright browser tools, which run in a container with host networking, so the app must be reachable on localhost.
 
 ## Commits
 
