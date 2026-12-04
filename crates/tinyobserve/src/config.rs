@@ -81,6 +81,13 @@ fn dashboard_files(
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            if let Err(err) = fs::metadata(&path) {
+                eprintln!(
+                    "error: cannot read dashboard {}, skipping it: {err}",
+                    path.display()
+                );
+                continue;
+            }
             anyhow::bail!("{}: file name is not valid UTF-8", path.display());
         };
         if !name.starts_with('.') {
@@ -831,6 +838,21 @@ mod tests {
         let name = std::ffi::OsStr::from_bytes(b"\xff.bak");
         // macOS refuses such names, so the test only checks anything on Linux.
         if fs::write(path.with_file_name("dashboards").join(name), "junk").is_err() {
+            return;
+        }
+        assert_eq!(Config::load(&path).unwrap().dashboards.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_non_utf8_link_is_skipped() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = setup("dash-non-utf8-link", &[]);
+        let name = std::ffi::OsStr::from_bytes(b"\xff.toml");
+        let link = path.with_file_name("dashboards").join(name);
+        // macOS refuses such names, so the test only checks anything on Linux.
+        if std::os::unix::fs::symlink("missing-target", link).is_err() {
             return;
         }
         assert_eq!(Config::load(&path).unwrap().dashboards.len(), 1);
