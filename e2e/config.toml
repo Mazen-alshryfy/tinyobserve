@@ -11,3 +11,13 @@ data_dir = ".data"
 
 [telemetry]
 disk_cap_percent = 99
+
+[[alerting.monitors]]
+name = "e2e-quiet"
+interval_secs = 60
+condition = { comparison = ">=", threshold = 1 }
+
+[alerting.monitors.query]
+signal = "logs"
+service = "e2e-no-such-service"
+step_secs = 60

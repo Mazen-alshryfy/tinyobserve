@@ -93,6 +93,23 @@ export function logsBatch(now) {
   return cat([logsFor(now, "production", 1), logsFor(now, "staging", 0)]);
 }
 
+export const SEEDED_TRACE_ID = "5eed".repeat(8);
+const hexBytes = (hex) => Uint8Array.from(hex.match(/../g), (h) => parseInt(h, 16));
+
+// One server span, so the MCP trace tools read a known trace.
+export function tracesBatch(now) {
+  const start = now - 2n * MIN;
+  const span = cat([
+    bytes(1, hexBytes(SEEDED_TRACE_ID)),
+    bytes(2, hexBytes("5eed".repeat(4))),
+    string(5, "seeded span"),
+    varintField(6, 2),
+    fixed64(7, start),
+    fixed64(8, start + SEC),
+  ]);
+  return resourceEntry("production")([span]);
+}
+
 const point = (time, attrs, value) =>
   cat([fixed64(3, time), double(4, value), ...attributes(7, attrs)]);
 
