@@ -320,7 +320,23 @@ mod tests {
 
     use super::*;
 
-    fn temp_file() -> PathBuf {
+    /// Database path whose per-test folder is removed on drop.
+    struct TempFile(PathBuf);
+
+    impl std::ops::Deref for TempFile {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    fn temp_file() -> TempFile {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
             "tinyobserve-alerting-sqlite-{}-{}",
@@ -328,7 +344,7 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("alerting.sqlite")
+        TempFile(dir.join("alerting.sqlite"))
     }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
@@ -370,7 +386,8 @@ mod tests {
 
     #[test]
     fn a_store_failure_keeps_the_sqlite_error() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         store
             .0
             .lock()
@@ -382,7 +399,8 @@ mod tests {
 
     #[test]
     fn an_outbox_failure_keeps_the_sqlite_error() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         store
             .0
             .lock()
@@ -424,7 +442,8 @@ mod tests {
 
     #[test]
     fn a_negative_stored_since_is_a_store_error() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         block_on(store.record(vec![change("a", None, State::Firing, 5)])).unwrap();
         store
             .0
@@ -529,7 +548,7 @@ mod tests {
         let ids: Vec<i64> = changes(&path).iter().map(|c| c.0).collect();
         assert_eq!(ids.len(), 3);
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
-        let version: i64 = Connection::open(&path)
+        let version: i64 = Connection::open(&*path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
@@ -548,7 +567,8 @@ mod tests {
 
     #[test]
     fn a_firing_change_queues_one_row_per_connector() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         let firing = with_connectors(change("a", None, State::Firing, 5), &["a", "b"]);
         block_on(store.record(vec![firing])).unwrap();
         let rows = pending(&store, 10);
@@ -560,7 +580,8 @@ mod tests {
 
     #[test]
     fn a_new_ok_alert_and_a_stale_change_queue_nothing() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         block_on(store.record(vec![with_connectors(
             change("a", None, State::Ok, 5),
             &["a"],
@@ -587,7 +608,8 @@ mod tests {
 
     #[test]
     fn a_row_keeps_its_group_and_the_state_it_came_from() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         block_on(store.record(vec![with_connectors(
             change("a", None, State::Firing, 5),
             &["a"],
@@ -603,7 +625,8 @@ mod tests {
 
     #[test]
     fn a_no_data_recovery_queues_a_row_to_ok() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         block_on(store.record(vec![change("a", None, State::NoData, 5)])).unwrap();
         let back = with_connectors(change("a", Some(State::NoData), State::Ok, 9), &["a"]);
         block_on(store.record(vec![back])).unwrap();
@@ -624,7 +647,8 @@ mod tests {
 
     #[test]
     fn a_recovery_queues_a_row_to_ok() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         block_on(store.record(vec![change("a", None, State::Firing, 5)])).unwrap();
         let back = with_connectors(change("a", Some(State::Firing), State::Ok, 9), &["a"]);
         block_on(store.record(vec![back])).unwrap();
@@ -666,7 +690,7 @@ mod tests {
         let left: Vec<i64> = pending(&store, 10).iter().map(|n| n.id).collect();
         assert_eq!(left, [ids[1], ids[3]]);
         assert_eq!(changes(&path).len(), 1);
-        let failed: i64 = Connection::open(&path)
+        let failed: i64 = Connection::open(&*path)
             .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM notifications WHERE failed = 1",
@@ -689,7 +713,8 @@ mod tests {
 
     #[test]
     fn an_alert_is_flagged_only_when_its_latest_notification_failed() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         let fire =
             |group: &str, at| with_connectors(change(group, None, State::Firing, at), &["a"]);
         block_on(store.record(vec![fire("a", 5), fire("b", 6), fire("c", 7)])).unwrap();
@@ -724,7 +749,8 @@ mod tests {
 
     #[test]
     fn pending_limits_each_connector_separately() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         let a = with_connectors(change("a", None, State::Firing, 5), &["a", "a", "a"]);
         let b = with_connectors(change("b", None, State::Firing, 6), &["b"]);
         block_on(store.record(vec![a, b])).unwrap();
@@ -735,7 +761,8 @@ mod tests {
 
     #[test]
     fn pending_respects_the_limit() {
-        let store = SqliteAlertStore::open(&temp_file()).unwrap();
+        let path = temp_file();
+        let store = SqliteAlertStore::open(&path).unwrap();
         let firing = with_connectors(change("a", None, State::Firing, 5), &["a", "a", "a"]);
         block_on(store.record(vec![firing])).unwrap();
         assert_eq!(pending(&store, 2).len(), 2);
@@ -752,7 +779,7 @@ mod tests {
     fn a_version_one_file_gets_the_notifications_table() {
         let path = temp_file();
         {
-            let conn = Connection::open(&path).unwrap();
+            let conn = Connection::open(&*path).unwrap();
             conn.execute_batch(
                 "CREATE TABLE alerts (monitor TEXT NOT NULL, group_labels TEXT NOT NULL, \
                  state TEXT NOT NULL, since INTEGER NOT NULL, \
@@ -769,7 +796,7 @@ mod tests {
     fn a_version_two_file_backfills_from_state_from_its_changes() {
         let path = temp_file();
         {
-            let conn = Connection::open(&path).unwrap();
+            let conn = Connection::open(&*path).unwrap();
             conn.execute_batch(
                 "CREATE TABLE changes (id INTEGER PRIMARY KEY AUTOINCREMENT, \
                  monitor TEXT NOT NULL, group_labels TEXT NOT NULL, \
