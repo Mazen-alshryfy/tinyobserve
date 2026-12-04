@@ -323,7 +323,7 @@ function encode(body) {
   const { attributes, ...rest } = body;
   const json = JSON.stringify(rest);
   if (!attributes) return json;
-  const text = (v) => (typeof v === "string" || typeof v === "boolean" ? JSON.stringify(v) : scalarText(v));
+  const text = (v) => (typeof v === "bigint" || Number.isFinite(v) ? scalarText(v) : JSON.stringify(v));
   const members = Object.entries(attributes).map(([k, v]) => `${JSON.stringify(k)}:${text(v)}`);
   return `${json.slice(0, -1)}${json === "{}" ? "" : ","}"attributes":{${members.join(",")}}}`;
 }
@@ -347,7 +347,10 @@ function exact(holder, key) {
   if (typeof n !== "number") return;
   const source = SOURCES.get(holder)?.get(key);
   if (source) holder[key] = BigInt(source);
-  else if (!SOURCE_TEXT && Number.isInteger(n)) holder[key] = BigInt(n);
+  else if (!SOURCE_TEXT) {
+    const t = typed(String(n));
+    if (typeof t === "bigint") holder[key] = t;
+  }
 }
 
 // `attr` keeps the plain key=value rule for saved URLs; quoted-key lines go to `qattr`.

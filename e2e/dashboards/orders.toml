@@ -21,3 +21,13 @@ title = "Orders by id"
 
 [panels.query]
 service = "checkout"
+
+[[panels]]
+kind = "logs"
+title = "Int ratio"
+
+[panels.query]
+service = "checkout"
+
+[panels.query.attributes]
+ratio = 1
