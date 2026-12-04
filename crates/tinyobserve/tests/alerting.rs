@@ -31,7 +31,7 @@ struct Server {
     ingest: SocketAddr,
     api: SocketAddr,
     lines: Receiver<String>,
-    // Last, so the folder is removed only after the process is killed.
+    // Last, so the folder is removed only after the process has stopped.
     dir: common::Tree,
 }
 

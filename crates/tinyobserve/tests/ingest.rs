@@ -42,7 +42,7 @@ struct Server {
     data_dir: PathBuf,
     #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     lines: Receiver<String>,
-    // Last, so the folder is removed only after the process is killed.
+    // Last, so the folder is removed only after the process has stopped.
     _dir: common::Tree,
 }
 
