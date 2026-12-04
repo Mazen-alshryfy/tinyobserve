@@ -34,6 +34,7 @@ The `docker compose` line builds tinyobserve from the release Dockerfile and run
 ## CI-only jobs
 
 - ci.yml `e2e` runs Playwright in the official image against tinyobserve built from the release Dockerfile. Locally and in CI it is the compose command in the Gate (ADR 0020, ADR 0026). Tests live in e2e/tests/.
+- A change to OTLP ingestion must keep e2e/tests/collector.spec.js passing. In the e2e stack a pinned OpenTelemetry Collector sends logs, metrics and traces to tinyobserve, and the spec reads each back through the query API. Run it with the `docker compose` line of the Gate.
 - To update a PR that is behind main, run `gh pr update-branch <number>`. GitHub signs that merge commit, so it meets the signed-commit rule. It cannot resolve conflicts: then rebase the branch on origin/main, keep every commit signed, and push with `git push --force-with-lease=<branch>:<expected sha>`, so the history stays linear.
 - release.yml jobs run on pull requests that touch Dockerfile, deploy/, crates/, Cargo files or the workflow itself. They cannot run locally: `build` step "Smoke test under systemd", `smoke-deb` step "Install, upgrade, remove and purge", `image` step "Smoke test the container and the Compose example".
 
