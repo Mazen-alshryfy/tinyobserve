@@ -229,6 +229,66 @@ test("logs Panel times follow a resize", async ({ page }) => {
   await expect(times.filter({ hasNotText: /^\d{4}-/ })).toHaveCount(0);
 });
 
+test("logs Panel rows stay readable at 320 px with 200% text", async ({ page }) => {
+  const body = "x".repeat(10000);
+  const service = "s".repeat(60);
+  await page.route("**/api/logs/search", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const now = BigInt(Date.now()) * 1000000n;
+    const make = (nanos, svc, text) => {
+      const log = structuredClone(json.logs[0]);
+      log.time_unix_nano = String(nanos);
+      log.resource_attributes["service.name"] = svc;
+      log.body = text;
+      return log;
+    };
+    json.logs = [make(now, service, body), make(now - 2n * 86400n * 1000000000n, "checkout", "older line")];
+    await route.fulfill({ response, json });
+  });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Checkout/ }).click();
+  const lines = page.getByRole("region", { name: "Checkout errors" }).getByRole("list", { name: "Log lines, newest first" });
+  await expect(lines.getByRole("listitem")).toHaveCount(2);
+  await expect(lines).toContainText(service);
+
+  const measure = () =>
+    lines.evaluate((ol) => ({
+      page: document.documentElement.scrollWidth <= innerWidth,
+      rows: [...ol.querySelectorAll("summary")].map((summary) => {
+        const time = summary.querySelector("time");
+        const msg = summary.querySelector(".msg");
+        return {
+          time: [time.getBoundingClientRect().width, time.scrollWidth - time.clientWidth],
+          svc: summary.querySelector(".svc").getBoundingClientRect().width,
+          height: summary.getBoundingClientRect().height,
+          lines: msg.getBoundingClientRect().height / parseFloat(getComputedStyle(msg).lineHeight),
+        };
+      }),
+    }));
+  for (const [size, today] of [["100%", 140], ["200%", 360]]) {
+    if (size === "200%") await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+    const { page: fits, rows } = await measure();
+    expect(fits).toBe(true);
+    for (const row of rows) {
+      expect(row.time[0]).toBeGreaterThan(0);
+      expect(row.time[1]).toBeLessThanOrEqual(0);
+      expect(row.svc).toBeGreaterThan(0);
+    }
+    expect(rows[0].height).toBeLessThan(today);
+    expect(rows[1].height).toBeLessThan(size === "200%" ? 400 : 140);
+    expect(rows[0].lines).toBeGreaterThan(2.5);
+    expect(rows[0].lines).toBeLessThan(3.2);
+  }
+
+  await lines.getByRole("listitem").first().locator("summary").click();
+  const pre = lines.locator(".detail > pre:visible");
+  await expect(pre).toHaveText(body);
+  expect(await pre.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect((await measure()).page).toBe(true);
+});
+
 test("the status line keeps the cards still at 320 px", async ({ page }) => {
   const gate = await gated(page);
   await page.setViewportSize({ width: 320, height: 720 });
