@@ -248,6 +248,7 @@ fn parse_error(text: &str, err: toml::de::Error) -> anyhow::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Deref;
     use std::path::PathBuf;
 
     use super::*;
@@ -750,17 +751,34 @@ mod tests {
 
     const FILE: &str = "title = \"A\"\nrange = \"1h\"\n[[panels]]\nkind = \"timeseries\"\n[panels.query]\nmetric = \"m\"\naggregation = \"sum\"\n";
 
+    struct Tree(PathBuf);
+
+    impl Deref for Tree {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            // Removes the whole test tree, not just the config file.
+            let _ = fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
     /// Writes `<temp>/<test>-<pid>/config.toml` with a Dashboard named `cfg`, and `files` in the `dashboards` directory beside it.
-    fn setup(test: &str, files: &[(&str, &str)]) -> PathBuf {
+    /// The tree is removed when the returned value drops.
+    fn setup(test: &str, files: &[(&str, &str)]) -> Tree {
         let root = std::env::temp_dir().join(format!("{test}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
+        let path = Tree(root.join("config.toml"));
         let dir = root.join("dashboards");
         fs::create_dir_all(dir.join("sub.toml")).unwrap();
         for (name, text) in files {
             fs::write(dir.join(name), text).unwrap();
         }
-        let path = root.join("config.toml");
-        fs::write(&path, DASHBOARD.replace("name = \"a\"", "name = \"cfg\"")).unwrap();
+        fs::write(&*path, DASHBOARD.replace("name = \"a\"", "name = \"cfg\"")).unwrap();
         path
     }
 
