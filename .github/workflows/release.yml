@@ -434,6 +434,22 @@ jobs:
           test "$(systemctl show -p InvocationID --value tinyobserve)" = "$id"
           test "$(systemctl is-active tinyobserve)" = active
 
+          # A SIGHUP that bypasses the systemd check logs the failure and keeps the running config
+          printf 'title = "Smoke 4"\nrange = "1h"\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin "$dash/smoke.toml"
+          sudo cp -p "$conf" good.toml
+          echo 'not valid toml' | sudo tee -a "$conf" > /dev/null
+          id="$(systemctl show -p InvocationID --value tinyobserve)"
+          test -n "$id"
+          pid="$(systemctl show -p MainPID --value tinyobserve)"
+          test "$pid" -gt 1
+          mark
+          sudo kill -HUP "$pid"
+          wait_journal 'config reload failed, keeping monitors: 1, connectors: 0, dashboards: 1: '
+          wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke 3"]'
+          test "$(systemctl show -p InvocationID --value tinyobserve)" = "$id"
+          test "$(systemctl is-active tinyobserve)" = active
+          sudo mv good.toml "$conf"
+
           # Upgrade keeps the edited config and restarts the service
           echo '# local edit' | sudo tee -a "$conf" > /dev/null
           sum="$(sudo sha256sum "$conf")"
