@@ -158,7 +158,7 @@ The input is `type="password"`, `name="token"`, `autocomplete="current-password"
 
 - Fields stack, full width, gap `--space-3`. Search becomes full width at the end of the form.
 - "From" and "To" stack under the time range when it is "Custom".
-- Each row is a wrapping flex row (see "Narrow row and large text"). At 100% text, line 1 holds chevron, time, severity and service; a service too long for line 1 takes its own line, cut with an ellipsis. The message always starts a new line, wrapped and cut after 3 lines (`line-clamp: 3`, with the `-webkit-` prefixed form).
+- Each row is a wrapping flex row (see "Narrow row and large text"). At 100% text, line 1 holds chevron, time, severity and service; a service too long for line 1 moves to its own line and is cut with an ellipsis only when wider than that line. The message always starts a new line, wrapped and cut after 3 lines (`line-clamp: 3`, with the `-webkit-` prefixed form).
 - In the narrow layout line 1 shows the time without the date (`14:03:27.512`) when the log is from today in local time, and `11-28 14:03:27.512` otherwise. The full date and time is always in the expanded details and in the `datetime` attribute.
 - Load older logs is full width.
 
@@ -359,7 +359,7 @@ Layout and accessibility:
 
 15. At 320 px wide and at 200% zoom on a 1280 px window, no page shows a horizontal scrollbar, including with a 10 KB single-line message and a 64-character trace ID open.
 16. In the narrow layout, messages wrap and stop after 3 lines in the row, and show in full when expanded.
-16a. At 320 x 640 with the root font size at 100% and then 200%, with a today row holding a 60-character service and a 10 KB one-line message and a row from two days ago: every `#logs summary` has `time` and `.svc` wider than 0 and `time.scrollWidth <= time.clientWidth`; the today row is under 140 px (100%) and under 360 px (200%) high; the earlier-day row is under 140 px (100%) and under 400 px (200%); `.msg` is 2.5 to 3.2 line heights; `document.documentElement.scrollWidth <= innerWidth`. Opening the 10 KB row shows the full body in `.detail pre` with no horizontal scroll (#301).
+16a. At 320 x 640 with the root font size at 100% and then 200%, with a today row holding a 60-character service and a 10 KB one-line message and a row from two days ago: every `#logs summary` has `time` wider than 0, `.svc` wider than twice the row font size, and `time.scrollWidth <= time.clientWidth`; the today row is under 140 px (100%) and under 360 px (200%) high; the earlier-day row is under 140 px (100%) and under 400 px (200%); the 10 KB message is 2.5 to 3.2 line heights; `document.documentElement.scrollWidth <= innerWidth`. Opening the 10 KB row shows the full body in `.detail pre` with no horizontal scroll (#301).
 16b. At 1280 px, logs page rows and logs Panel rows look as before #301; logs Panel rows at 320 px keep the #197 results.
 17. Every severity shows its text label. Switching the OS theme changes the colors, and every pair in the `README.md` contrast table still passes.
 18. The whole flow (sign in, filter, search, expand, load older, sign out) works with the keyboard alone, with a visible focus outline on every stop, in the focus order above.

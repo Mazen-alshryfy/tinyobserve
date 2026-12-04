@@ -709,7 +709,7 @@ Lines come newest first, as the API returns them, 20 at most. There is no "Load 
 
 Fix for #197. Below 48rem the Panel row is a wrapping flex row instead of the logs page grid, so each field keeps its own width and moves to the next line when it does not fit. The rules live in `dashboards.css`. They are scoped to `.panel .logs`, so the logs page and `app.css` do not change.
 
-Amended by #301: the logs page row uses the same rules, so they move from `dashboards.css` (`.panel .logs ...`) to `app.css` (`.logs ...`) unchanged. See "Narrow row and large text" in `logs-page.md`. Step 5 of the check below no longer applies to the logs page at 320 px.
+Amended by #301: the logs page row uses the same rules, so they move from `dashboards.css` (`.panel .logs ...`) to `app.css` (`.logs ...`) unchanged. See "Narrow row and large text" in `logs-page.md`.
 
 - `summary`: `display: flex; flex-wrap: wrap; row-gap: var(--space-1)`. The base `gap: var(--space-2)`, `align-items: baseline`, padding, `min-height: var(--target)` and fonts from `app.css` still apply.
 - Chevron: `width: 1ch`.
@@ -735,7 +735,7 @@ Verify in Playwright with the "Checkout errors" Panel of the Checkout Dashboard,
 2. For every `.panel .logs summary`: `time` and `.svc` have a width over 0, `time.scrollWidth <= time.clientWidth`, the row height is under 360 px at 200% (under 140 px at 100%) and under 400 px for the previous-day row, and `.msg` is at most 3 lines high.
 3. `document.documentElement.scrollWidth <= innerWidth`.
 4. Open the 10 KB row: the `.detail pre` holds the full text and `pre.scrollWidth <= pre.clientWidth`; the page still has no horizontal scroll.
-5. At 1280 px, a Panel row and a logs page row look the same as before the change (screenshot compare); the logs page at 320 px is unchanged.
+5. At 1280 px, a Panel row and a logs page row look the same as before the change (screenshot compare).
 
 ### Link to the logs page
 
