@@ -89,6 +89,12 @@ test("a chart redrawn mid-press leaves no mouseup listener behind", async ({ pag
   await expect.poll(mouseups).toBe(before);
   await page.mouse.up();
   await expect.poll(mouseups).toBe(before);
+
+  await chart.hover({ position: { x: 200, y: 60 } });
+  await page.mouse.down();
+  await expect.poll(mouseups).toBe(before + 1);
+  await page.mouse.up();
+  await expect.poll(mouseups).toBe(before);
 });
 
 test("chart a summary by quantile and rate", async ({ page }) => {
