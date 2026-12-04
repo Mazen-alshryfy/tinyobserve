@@ -1,6 +1,6 @@
 # Browser tests run Playwright from an e2e directory
 
-Amended by ADR 0025: the suite runs in a compose stack against the release image, and seeds over OTLP from the suite.
+Amended by ADR 0026: the suite runs in a compose stack against the release image, and seeds over OTLP from the suite.
 
 The UI is tested in a real browser with Playwright. The tests live in `e2e/`, outside the Cargo workspace, and run in their own CI job.
 

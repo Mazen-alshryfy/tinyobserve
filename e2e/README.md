@@ -1,4 +1,4 @@
-Browser tests for the UI. Test toolchain only, nothing here ships (ADR 0020, ADR 0025).
+Browser tests for the UI. Test toolchain only, nothing here ships (ADR 0020, ADR 0026).
 
 From the repository root, with only Docker installed:
 
