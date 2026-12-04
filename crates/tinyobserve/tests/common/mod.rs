@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const TIMEOUT: Duration = Duration::from_mins(1);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A test folder that is removed when dropped.
 pub struct Tree(pub PathBuf);
@@ -146,7 +147,8 @@ pub fn wait_for_exit(child: &mut Child) -> i32 {
     }
 }
 
-/// Kills and reaps the child on drop, so a failing test leaves no orphan.
+/// Stops the child with SIGTERM so it exits through main and writes its coverage profile,
+/// then SIGKILL after `STOP_TIMEOUT`.
 pub struct KillOnDrop(pub Child);
 
 impl Deref for KillOnDrop {
@@ -165,6 +167,19 @@ impl DerefMut for KillOnDrop {
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            let pid = self.0.id().to_string();
+            let sent = Command::new("kill").args(["-TERM", &pid]).status();
+            if sent.is_ok_and(|status| status.success()) {
+                let end = Instant::now() + STOP_TIMEOUT;
+                while Instant::now() < end {
+                    if let Ok(Some(_)) = self.0.try_wait() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
