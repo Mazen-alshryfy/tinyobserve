@@ -42,12 +42,14 @@ pub fn tmp(test: &str) -> Tree {
 }
 
 /// Spawns `command` with stderr piped to a channel that outlives the receiver.
-pub fn spawn(mut command: Command) -> (Child, Receiver<String>) {
-    let mut child = command
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+pub fn spawn(mut command: Command) -> (KillOnDrop, Receiver<String>) {
+    let mut child = KillOnDrop(
+        command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let (sender, lines) = mpsc::channel();
     let stderr = BufReader::new(child.stderr.take().unwrap());
     thread::spawn(move || {

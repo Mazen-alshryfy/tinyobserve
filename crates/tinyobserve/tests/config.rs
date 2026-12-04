@@ -357,8 +357,7 @@ fn the_quantile_shortcuts_still_load_and_start() {
     let config = write_config(&dir, "127.0.0.1:0", &dir.join("data"), &extra);
     let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
     command.arg("--config").arg(&config);
-    let (child, lines) = common::spawn(command);
-    let _child = common::KillOnDrop(child);
+    let (_child, lines) = common::spawn(command);
     next_line_containing(&lines, "listening on");
 }
 
@@ -389,8 +388,7 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
         .arg(&config)
         .env("TINYOBSERVE_TEST_TOKEN", "t")
         .env_remove("TINYOBSERVE_TEST_UNSET");
-    let (child, lines) = common::spawn(command);
-    let mut child = common::KillOnDrop(child);
+    let (mut child, lines) = common::spawn(command);
     next_line_containing(&lines, "listening on");
     let pid = child.id().to_string();
     let hangup = || {

@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::mpsc::Receiver;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,11 +37,12 @@ const TEST_DISK_CAP_PERCENT: u8 = 99;
 const FAST_TICKS: (&str, &str) = ("TINYOBSERVE_FAULT_TICK_MS", "100");
 
 struct Server {
-    child: Child,
+    child: common::KillOnDrop,
     addr: SocketAddr,
     data_dir: PathBuf,
     #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     lines: Receiver<String>,
+    // Last, so the folder is removed only after the process is killed.
     _dir: common::Tree,
 }
 
@@ -51,21 +52,24 @@ impl Server {
     }
 
     fn start_with_timeout(test: &str, read_timeout_secs: u64) -> Self {
-        let _ = fs::remove_dir_all(common::tmp_path(test));
-        Self::launch(test, read_timeout_secs, TEST_DISK_CAP_PERCENT)
+        Self::launch_with_env(
+            common::tmp(test),
+            read_timeout_secs,
+            TEST_DISK_CAP_PERCENT,
+            &[],
+        )
     }
 
-    fn restart(self, test: &str) -> Self {
-        self.restart_with_cap(test, TEST_DISK_CAP_PERCENT)
+    fn restart(self) -> Self {
+        self.restart_with_cap(TEST_DISK_CAP_PERCENT)
     }
 
-    fn restart_with_cap(mut self, test: &str, disk_cap_percent: u8) -> Self {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        let next = Self::launch(test, LONG_TIMEOUT_SECS, disk_cap_percent);
-        // The relaunched server owns the same folder.
-        std::mem::forget(self);
-        next
+    fn restart_with_cap(self, disk_cap_percent: u8) -> Self {
+        let Self {
+            child, _dir: dir, ..
+        } = self;
+        drop(child);
+        Self::launch_with_env(dir, LONG_TIMEOUT_SECS, disk_cap_percent, &[])
     }
 
     fn day_files(&self, signal: &str) -> Vec<String> {
@@ -78,17 +82,12 @@ impl Server {
         names
     }
 
-    fn launch(test: &str, read_timeout_secs: u64, disk_cap_percent: u8) -> Self {
-        Self::launch_with_env(test, read_timeout_secs, disk_cap_percent, &[])
-    }
-
     fn launch_with_env(
-        test: &str,
+        dir: common::Tree,
         read_timeout_secs: u64,
         disk_cap_percent: u8,
         env: &[(&str, &str)],
     ) -> Self {
-        let dir = common::Tree(common::tmp_path(test));
         fs::create_dir_all(&*dir).unwrap();
         let data_dir = dir.join("data");
         let config = dir.join("config.toml");
@@ -212,13 +211,6 @@ fn fault_batch(severity_text: &str) -> Vec<u8> {
 #[cfg(feature = "fault-injection")]
 fn exit_log(server: &mut Server) -> String {
     server.lines.iter().collect::<Vec<_>>().join("\n")
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 struct Response {
@@ -801,7 +793,7 @@ fn stop_signals_exit_cleanly_and_keep_confirmed_batches() {
         assert!(killed.success());
         assert_eq!(wait_for_exit(&mut server), 0);
 
-        let relaunched = Server::launch(test, LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT);
+        let relaunched = server.restart();
         assert_eq!(correlation_ids(&relaunched.stored()), [id]);
     }
 }
@@ -834,7 +826,7 @@ fn confirmed_logs_survive_kill_and_restart() {
     let after = now_nanos();
     confirmed.push(both_zero.clone());
 
-    let server = server.restart(TEST);
+    let server = server.restart();
     let last = unique_id();
     assert_eq!(server.post_valid(&timonier_batch(&[&last])).status, 200);
     confirmed.push(last);
@@ -859,7 +851,7 @@ fn confirmed_logs_survive_kill_and_restart() {
 #[test]
 fn a_full_disk_refuses_a_batch_before_reading_it() {
     const TEST: &str = "disk_full_early";
-    let server = Server::start(TEST).restart_with_cap(TEST, 1);
+    let server = Server::start(TEST).restart_with_cap(1);
 
     let promised = [AUTH, PROTO, ("content-length", "1000")];
     assert_disk_full(&exchange(server.addr, "POST", "/v1/logs", &promised, &[]));
@@ -870,7 +862,7 @@ fn a_full_disk_refuses_a_batch_before_reading_it() {
 #[test]
 fn a_refused_unread_body_does_not_poison_a_persistent_connection() {
     const TEST: &str = "disk_full_persistent";
-    let server = Server::start(TEST).restart_with_cap(TEST, 1);
+    let server = Server::start(TEST).restart_with_cap(1);
     let mut stream = TcpStream::connect(server.addr).unwrap();
     stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
     let request = "POST /v1/logs HTTP/1.1\r\nhost: tinyobserve\r\nauthorization: Bearer secret\r\n\
@@ -900,7 +892,7 @@ fn disk_above_cap_keeps_today_and_refuses_ingest() {
     assert_eq!(both.len(), 2);
 
     // A cap of 1 relies on the host disk being more than 1% used.
-    let server = server.restart_with_cap(TEST, 1);
+    let server = server.restart_with_cap(1);
     assert_eq!(server.day_files("logs"), [both[1].clone()]);
 
     let refused = server.post_valid(&timonier_batch(&[&refused_id]));
@@ -916,7 +908,7 @@ fn disk_above_cap_keeps_today_and_refuses_ingest() {
         .unwrap();
     assert_eq!(correlation_ids(&records), [today_id]);
 
-    let server = server.restart(TEST);
+    let server = server.restart();
     assert_eq!(server.day_files("logs").len(), 1);
     server.expect_ok();
 }
@@ -949,7 +941,7 @@ fn expired_day_files_are_deleted_at_startup() {
         fs::write(data.join(file), b"x").unwrap();
     }
 
-    let server = server.restart(TEST);
+    let server = server.restart();
 
     for gone in [
         "1970-01-01.sqlite",
@@ -1423,7 +1415,7 @@ fn disk_above_cap_covers_metrics() {
     assert_eq!(both.len(), 2);
 
     // A cap of 1 relies on the host disk being more than 1% used.
-    let server = server.restart_with_cap(TEST, 1);
+    let server = server.restart_with_cap(1);
     assert_eq!(server.day_files("metrics"), [both[1].clone()]);
 
     assert_disk_full(&server.post_metrics(&body(now, 3)));
@@ -1439,7 +1431,7 @@ fn disk_above_cap_covers_metrics() {
 #[test]
 fn all_set_aside_batch_is_refused_when_disk_is_full() {
     const TEST: &str = "metrics_set_aside_full";
-    let server = Server::start(TEST).restart_with_cap(TEST, 1);
+    let server = Server::start(TEST).restart_with_cap(1);
     let kept = export_metrics(vec![resource_metrics(
         "timonier",
         vec![gauge_metric("m", now_nanos(), 1)],
@@ -1465,7 +1457,7 @@ fn expired_metrics_day_files_are_deleted_at_startup() {
         fs::write(data.join("metrics").join(file), b"x").unwrap();
     }
 
-    let server = server.restart(TEST);
+    let server = server.restart();
 
     for gone in ["1970-01-01.sqlite", "1970-01-01.sqlite-wal"] {
         assert!(!data.join("metrics").join(gone).exists(), "{gone}");
@@ -1755,7 +1747,7 @@ fn disk_above_cap_covers_traces() {
     assert_eq!(both.len(), 2);
 
     // A cap of 1 relies on the host disk being more than 1% used.
-    let server = server.restart_with_cap(TEST, 1);
+    let server = server.restart_with_cap(1);
     assert_eq!(server.day_files("traces"), [both[1].clone()]);
 
     assert_disk_full(&server.post_traces(&one_span_batch(3, 1, now)));
@@ -1766,7 +1758,7 @@ fn disk_above_cap_covers_traces() {
 #[test]
 fn all_invalid_span_batch_is_refused_when_disk_is_full() {
     const TEST: &str = "traces_set_aside_full";
-    let server = Server::start(TEST).restart_with_cap(TEST, 1);
+    let server = Server::start(TEST).restart_with_cap(1);
     assert_disk_full(&server.post_traces(&one_span_batch(1, 1, now_nanos())));
 
     let invalid = Span {
@@ -1790,7 +1782,7 @@ fn expired_traces_day_files_are_deleted_at_startup() {
         fs::write(data.join("traces").join(file), b"x").unwrap();
     }
 
-    let server = server.restart(TEST);
+    let server = server.restart();
 
     for gone in ["1970-01-01.sqlite", "1970-01-01.sqlite-wal"] {
         assert!(!data.join("traces").join(gone).exists(), "{gone}");
@@ -1820,7 +1812,7 @@ fn failing_writes_stop_the_writer_process_and_keep_acknowledged_data() {
     assert!(log.contains("storage writer stopped: 6 consecutive write failures"));
     assert!(log.contains("error: storage writer stopped"));
 
-    let relaunched = Server::launch("failing_writes", LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT);
+    let relaunched = server.restart();
     assert_eq!(correlation_ids(&relaunched.stored()), [kept]);
 }
 
@@ -1839,7 +1831,7 @@ fn panicking_writer_stops_the_process() {
     assert_eq!(wait_for_exit(&mut server), 1);
     assert!(exit_log(&mut server).contains("error: storage writer stopped"));
 
-    let relaunched = Server::launch("panicking_writer", LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT);
+    let relaunched = server.restart();
     assert_eq!(correlation_ids(&relaunched.stored()), [kept]);
 }
 
@@ -1847,7 +1839,7 @@ fn panicking_writer_stops_the_process() {
 #[test]
 fn panicking_retention_task_stops_the_process() {
     let mut server = Server::launch_with_env(
-        "panicking_retention_task",
+        common::tmp("panicking_retention_task"),
         LONG_TIMEOUT_SECS,
         TEST_DISK_CAP_PERCENT,
         &[FAST_TICKS, ("TINYOBSERVE_FAULT_PANIC_TASK", "retention")],
@@ -1861,7 +1853,7 @@ fn panicking_retention_task_stops_the_process() {
 #[test]
 fn panicking_disk_cap_task_stops_the_process() {
     let mut server = Server::launch_with_env(
-        "panicking_disk_cap_task",
+        common::tmp("panicking_disk_cap_task"),
         LONG_TIMEOUT_SECS,
         TEST_DISK_CAP_PERCENT,
         &[FAST_TICKS, ("TINYOBSERVE_FAULT_PANIC_TASK", "disk-cap")],
@@ -1883,12 +1875,8 @@ fn expired_day_files_are_deleted_by_the_periodic_retention() {
         "1 99",
     )
     .unwrap();
-    let server = Server::launch_with_env(
-        TEST,
-        LONG_TIMEOUT_SECS,
-        TEST_DISK_CAP_PERCENT,
-        &[FAST_TICKS],
-    );
+    let server =
+        Server::launch_with_env(dir, LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT, &[FAST_TICKS]);
     server.expect_ok();
     let logs = server.data_dir.join("logs");
     let today = server.day_files("logs").pop().unwrap();
@@ -1911,7 +1899,7 @@ fn ingest_resumes_when_disk_space_is_freed() {
     fs::create_dir_all(&data).unwrap();
     let fake = data.join(tinyobserve_telemetry_sqlite::FAKE_DISK_USAGE);
     fs::write(&fake, "99 1").unwrap();
-    let server = Server::launch_with_env(TEST, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
+    let server = Server::launch_with_env(dir, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
 
     let id = unique_id();
     assert_disk_full(&server.post_valid(&timonier_batch(&[&id])));
@@ -1966,9 +1954,8 @@ fn self_metric_maxima(
 
 #[cfg(feature = "fault-injection")]
 fn launch_fast(test: &str) -> Server {
-    let _ = fs::remove_dir_all(common::tmp_path(test));
     Server::launch_with_env(
-        test,
+        common::tmp(test),
         LONG_TIMEOUT_SECS,
         TEST_DISK_CAP_PERCENT,
         &[FAST_TICKS],
@@ -2072,7 +2059,7 @@ fn disk_use_and_stored_size_are_recorded_under_tinyobserve() {
         "30 70",
     )
     .unwrap();
-    let server = Server::launch_with_env(TEST, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
+    let server = Server::launch_with_env(dir, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
     assert_eq!(
         server.post_valid(&timonier_batch(&[&unique_id()])).status,
         200
@@ -2126,7 +2113,7 @@ fn disk_cap_keeps_the_newest_day_when_every_day_is_old() {
         "99 1",
     )
     .unwrap();
-    let server = Server::launch_with_env(TEST, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
+    let server = Server::launch_with_env(dir, LONG_TIMEOUT_SECS, 80, &[FAST_TICKS]);
 
     assert_eq!(server.day_files("logs"), ["1970-01-02.sqlite"]);
     assert_disk_full(&server.post_valid(&timonier_batch(&[&unique_id()])));
@@ -2151,8 +2138,7 @@ fn header_read_timeouts_are_not_logged_as_failures() {
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_tinyobserve"));
     command.arg("--config").arg(&config);
-    let (child, lines) = common::spawn(command);
-    let mut child = common::KillOnDrop(child);
+    let (mut child, lines) = common::spawn(command);
     let (ingest, api) = common::listening(&mut child, &lines, true);
     let addrs = [ingest, api.unwrap()];
 
