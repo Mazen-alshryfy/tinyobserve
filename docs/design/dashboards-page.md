@@ -747,7 +747,7 @@ The href is `/` plus the logs page URL parameters that `readUrl()` already resto
 | `text` | `text` |
 | each attribute | one `attr` per key, or `qattr` when the line starts with a double quote |
 
-Each line is written so the logs page reads back the same key and JSON type (see `typed()`). A key is put in double quotes when it contains `=`, starts or ends with spaces, or starts with `"`. Numbers and booleans as is (`http.status_code=500`, `ok=true`); a string in double quotes when it would otherwise read as a number or boolean, when it already starts and ends with a quote (`code="500"`), or when it has leading or trailing whitespace (`qattr="flag=checkout.v2"=" on "`); any other string as is (`http.route=/api/orders`). Unset query fields add no parameter.
+Each line is written so the logs page reads back the same key and JSON type (see `typed()`). A key is put in double quotes when it contains `=`, starts or ends with spaces, or starts with `"`. Numbers and booleans as is, an Int as exact digits even above 2^53 and a whole Double with `.0` (`http.status_code=500`, `ratio=1.0`, `ok=true`); a string in double quotes when it would otherwise read as a number or boolean, when it already starts and ends with a quote (`code="500"`), or when it has leading or trailing whitespace (`qattr="flag=checkout.v2"=" on "`); any other string as is (`http.route=/api/orders`). Unset query fields add no parameter.
 
 The href is set when the card is built and rewritten on every range change, so it always matches what the Panel shows. It opens in the same tab. Back returns to the Dashboard URL, which restores the range.
 

@@ -33,4 +33,12 @@ test("a saved attr URL keeps its meaning", async ({ page }) => {
   await page.reload();
   await expect(page.getByRole("status")).toContainText("Showing 1 log");
   await expect(page).toHaveURL(/qattr=/);
+  await expect(page.locator("#attributes-hint")).toContainText('Quote a key that contains =, for example "flag=checkout.v2"=on.');
+});
+
+test("an integer attribute above 2^53 matches exactly", async ({ page }) => {
+  await signIn(page, "/?range=1h&attr=order.id%3D9007199254740993");
+  const logs = page.getByRole("list", { name: "Logs, newest first" });
+  await expect(logs).toContainText("card expired (production)");
+  await expect(logs).not.toContainText("(staging)");
 });

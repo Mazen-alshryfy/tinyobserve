@@ -281,7 +281,11 @@ function suggestServices() {
 
 function typed(text) {
   if (text === "true" || text === "false") return text === "true";
-  if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
+  if (/^-?\d+$/.test(text)) {
+    const int = BigInt(text);
+    return BigInt.asIntN(64, int) === int ? int : Number(text);
+  }
+  if (/^-?\d+\.\d+$/.test(text)) return Number(text);
   const quoted = /^"(.*)"$/.exec(text);
   return quoted ? quoted[1] : text;
 }
@@ -305,8 +309,48 @@ function keyText(key) {
   return /^\s|^"|=|\s$/.test(key) ? `"${key.replace(/["\\]/g, "\\$&")}"` : key;
 }
 
+// A BigInt is an Int and a Number is a Double: a whole Double keeps its ".0".
+function scalarText(v) {
+  return typeof v === "number" && /^-?\d+$/.test(String(v)) ? `${v}.0` : String(v);
+}
+
 function attrLine(key, value) {
-  return `${keyText(key)}=${typeof value === "string" && (typed(value) !== value || value.trim() !== value) ? `"${value}"` : value}`;
+  return `${keyText(key)}=${typeof value === "string" ? (typed(value) !== value || value.trim() !== value ? `"${value}"` : value) : scalarText(value)}`;
+}
+
+// JSON.stringify cannot write a BigInt, so the attributes member is written by hand.
+function encode(body) {
+  const { attributes, ...rest } = body;
+  const json = JSON.stringify(rest);
+  if (!attributes) return json;
+  const text = (v) => (typeof v === "bigint" || Number.isFinite(v) ? scalarText(v) : JSON.stringify(v));
+  const members = Object.entries(attributes).map(([k, v]) => `${JSON.stringify(k)}:${text(v)}`);
+  return `${json.slice(0, -1)}${json === "{}" ? "" : ","}"attributes":{${members.join(",")}}}`;
+}
+
+// With reviver source text an integer literal is an Int (BigInt). Without it we keep the Number.
+const SOURCE_TEXT = JSON.parse("1", (k, v, c) => c?.source === "1");
+const SOURCES = new WeakMap();
+
+function parseExact(text) {
+  return JSON.parse(text, function (key, v, c) {
+    if (/^-?\d+$/.test(c?.source ?? "")) {
+      if (!SOURCES.has(this)) SOURCES.set(this, new Map());
+      SOURCES.get(this).set(key, c.source);
+    }
+    return v;
+  });
+}
+
+function exact(holder, key) {
+  const n = holder[key];
+  if (typeof n !== "number") return;
+  const source = SOURCES.get(holder)?.get(key);
+  if (source) holder[key] = BigInt(source);
+  else if (!SOURCE_TEXT) {
+    const t = typed(String(n));
+    if (typeof t === "bigint") holder[key] = t;
+  }
 }
 
 // `attr` keeps the plain key=value rule for saved URLs; quoted-key lines go to `qattr`.
@@ -533,7 +577,7 @@ async function post(url, body, signal) {
       method: "POST",
       headers: JSON_HEADERS,
       credentials: "same-origin",
-      body: JSON.stringify(body),
+      body: encode(body),
       signal,
     });
   const response = await send();
@@ -656,7 +700,7 @@ function moveFields() {
   $("metrics-form").prepend($("range-field"));
   $("show-button").before($("custom-range"), $("more-filters"));
   $("attributes-hint").textContent =
-    "One key=value per line, for example service.name=api. Put a value in quotes to match it as text.";
+    "One key=value per line, for example service.name=api. Put a value in quotes to match it as text. Quote a key that contains =, for example \"flag=checkout.v2\"=on.";
 }
 
 window.matchMedia("(min-width: 48rem)").addEventListener("change", () => {
