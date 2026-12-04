@@ -1,9 +1,9 @@
 [ingest]
-listen = "127.0.0.1:14318"
+listen = "0.0.0.0:14318"
 tokens = ["e2e-ingest-token"]
 
 [api]
-listen = "127.0.0.1:18080"
+listen = "0.0.0.0:18080"
 tokens = ["e2e-api-token"]
 
 [storage]
