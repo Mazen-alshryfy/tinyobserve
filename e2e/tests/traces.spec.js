@@ -8,7 +8,7 @@ test("a Traces search replaced by a newer one shows no stale error", async ({ pa
   await page.route("**/api/traces/search", (route) =>
     calls++ === 1 ? route.fulfill({ status: 500, json: { error: "boom" } }) : route.continue(),
   );
-  await signIn(page, "/traces");
+  await signIn(page, "/traces?service=e2e-no-such-service");
   await page.waitForFunction(() => window.parked.length === 1);
   await page.getByRole("button", { name: "Search", exact: true }).filter({ visible: true }).click();
 

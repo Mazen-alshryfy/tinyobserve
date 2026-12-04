@@ -12,11 +12,12 @@ export default defineConfig({
   },
   projects: [
     { name: "seed", testMatch: "seed.setup.js" },
+    { name: "collector", testMatch: "collector.spec.js" },
     {
       name: "chromium",
       use: { ...devices["Desktop Chrome"] },
       dependencies: ["seed"],
-      testIgnore: "seed.setup.js",
+      testIgnore: ["seed.setup.js", "collector.spec.js"],
     },
   ],
 });
