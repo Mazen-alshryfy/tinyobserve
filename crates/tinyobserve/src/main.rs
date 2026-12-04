@@ -128,8 +128,9 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
                     dashboards.send_replace(new.dashboards);
                 }
                 Err(err) => eprintln!(
-                    "config reload failed, keeping {}: {err}",
-                    counts(&alerting.borrow())
+                    "config reload failed, keeping {}, dashboards: {}: {err}",
+                    counts(&alerting.borrow()),
+                    dashboards.borrow().len()
                 ),
             }
         }
