@@ -419,11 +419,13 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
         let status = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
         assert!(status.success());
     };
+    let kept_1 = "config reload failed, keeping monitors: 1, connectors: 1, dashboards: 0: ";
+    let kept_2 = "config reload failed, keeping monitors: 2, connectors: 1, dashboards: 0: ";
 
     write(monitor("m", "nope"));
     hangup();
     let line = next_line_containing(&lines, "config reload failed");
-    assert!(line.contains("keeping monitors: 1"), "{line}");
+    assert!(line.starts_with(kept_1), "{line}");
     assert!(
         line.contains("alerting.monitors[0].connectors[0]"),
         "{line}"
@@ -432,7 +434,7 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     write(connector("token_env = \"TINYOBSERVE_TEST_UNSET\"") + &monitor("m", "c"));
     hangup();
     let line = next_line_containing(&lines, "config reload failed");
-    assert!(line.contains("keeping monitors: 1"), "{line}");
+    assert!(line.starts_with(kept_1), "{line}");
     assert!(line.contains("alerting.connectors[0].token_env"), "{line}");
 
     write(
@@ -450,10 +452,7 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
         write(connector(bad) + &monitor("m", "c"));
         hangup();
         let line = next_line_containing(&lines, "config reload failed");
-        assert!(
-            line.contains("keeping monitors: 2, connectors: 1"),
-            "{line}"
-        );
+        assert!(line.starts_with(kept_2), "{line}");
         assert!(line.contains("`alerting.connectors[0]`"), "{line}");
         assert!(!line.contains("slack"), "{line}");
     }
@@ -466,20 +465,14 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
         write(webhook + &monitor("m", "c"));
         hangup();
         let line = next_line_containing(&lines, "config reload failed");
-        assert!(
-            line.contains("keeping monitors: 2, connectors: 1"),
-            "{line}"
-        );
+        assert!(line.starts_with(kept_2), "{line}");
         assert!(line.contains("alerting.connectors[0]"), "{line}");
     }
 
     write(monitor("m", "nope"));
     hangup();
     let line = next_line_containing(&lines, "config reload failed");
-    assert!(
-        line.contains("keeping monitors: 2, connectors: 1"),
-        "{line}"
-    );
+    assert!(line.starts_with(kept_2), "{line}");
     assert!(
         line.contains("alerting.monitors[0].connectors[0]"),
         "{line}"
@@ -494,10 +487,7 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     );
     hangup();
     let line = next_line_containing(&lines, "config reload failed");
-    assert!(
-        line.contains("keeping monitors: 2, connectors: 1"),
-        "{line}"
-    );
+    assert!(line.starts_with(kept_2), "{line}");
     assert!(line.contains("alerting.monitors[2]"), "{line}");
 
     let valid = connector("token_env = \"TINYOBSERVE_TEST_TOKEN\"")
@@ -510,15 +500,13 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     .unwrap();
     hangup();
     let line = next_line_containing(&lines, "config reload failed");
-    assert!(
-        line.contains("keeping monitors: 2, connectors: 1"),
-        "{line}"
-    );
+    assert!(line.starts_with(kept_2), "{line}");
     assert!(line.contains("telemetry.logs_retention_days"), "{line}");
 
     fs::write(&config, format!("bogus = 1\n{base}{valid}")).unwrap();
     hangup();
     let line = next_line_containing(&lines, "config reload failed");
+    assert!(line.starts_with(kept_2), "{line}");
     assert!(line.contains("`bogus`"), "{line}");
 
     let no_data_log = "[[alerting.monitors]]\nname = \"l\"\ninterval_secs = 60\nno_data = false\ncondition = { comparison = \">\", threshold = 1 }\nquery = { signal = \"logs\", step_secs = 60 }\n";
@@ -530,10 +518,7 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     );
     hangup();
     let line = next_line_containing(&lines, "config reload failed");
-    assert!(
-        line.contains("keeping monitors: 2, connectors: 1"),
-        "{line}"
-    );
+    assert!(line.starts_with(kept_2), "{line}");
     if !line.contains("no_data does not apply to log Monitors") {
         next_line_containing(&lines, "no_data does not apply to log Monitors");
     }
