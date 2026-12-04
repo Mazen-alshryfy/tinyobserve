@@ -1,6 +1,9 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::net::TcpListener;
+use std::ops::Deref;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -14,10 +17,26 @@ struct Outcome {
     stderr: String,
 }
 
-fn tmp(test: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+struct Tree(PathBuf);
+
+impl Deref for Tree {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tmp(test: &str) -> Tree {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&path);
+    let dir = Tree(path);
+    fs::create_dir_all(&*dir).unwrap();
     dir
 }
 
@@ -541,21 +560,40 @@ fn check_reports_an_unreadable_dashboard_and_passes() {
         "title = \"A\"\nrange = \"1h\"\n[[panels]]\nkind = \"timeseries\"\n[panels.query]\nmetric = \"m\"\naggregation = \"sum\"\n",
     )
     .unwrap();
-    symlink(dashboards.join("missing"), dashboards.join("gone.toml")).unwrap();
+    let gone = dashboards.join("gone.toml");
+    symlink(dashboards.join("missing"), &gone).unwrap();
     let link = dashboards.join("locked.toml");
     symlink(locked.join("x.toml"), &link).unwrap();
+    #[cfg(target_os = "linux")]
+    let odd = dashboards.join(OsStr::from_bytes(b"\xfe.toml"));
+    #[cfg(target_os = "linux")]
+    symlink(dashboards.join("missing"), &odd).unwrap();
+    #[cfg(target_os = "linux")]
+    let odd_err = fs::File::open(&odd).unwrap_err();
+    let gone_err = fs::read_to_string(&gone).unwrap_err();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    let denied = fs::read(&link).is_err();
+    let denied = fs::read(&link).err();
 
-    let out = exec(&["--check".as_ref(), "--config".as_ref(), config.as_os_str()]);
+    let out = std::panic::catch_unwind(|| {
+        exec(&["--check".as_ref(), "--config".as_ref(), config.as_os_str()])
+    });
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = out.unwrap_or_else(|e| std::panic::resume_unwind(e));
     assert_eq!(out.code, Some(0), "{}", out.stderr);
-    assert!(out.stderr.contains("gone.toml"), "{}", out.stderr);
-    assert!(out.stderr.contains("error: "), "{}", out.stderr);
-    assert!(out.stderr.contains("config ok ("), "{}", out.stderr);
-    if denied {
-        assert!(out.stderr.contains("locked.toml"), "{}", out.stderr);
+    let has = |p: &Path, err: &dyn std::fmt::Display| {
+        let want = format!(
+            "error: cannot read dashboard {}, skipping it: {err}",
+            p.display()
+        );
+        assert!(out.stderr.lines().any(|l| l == want), "{}", out.stderr);
+    };
+    has(&gone, &gone_err);
+    if let Some(err) = denied {
+        has(&link, &err);
     }
+    #[cfg(target_os = "linux")]
+    has(&odd, &odd_err);
+    assert!(out.stderr.contains("config ok ("), "{}", out.stderr);
 }
 
 #[test]
