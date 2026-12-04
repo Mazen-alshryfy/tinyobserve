@@ -539,6 +539,79 @@ fn abandoned_scan_does_not_block_a_later_one() {
     assert_eq!(scan_all(&store).unwrap().records.len(), 1);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn an_abandoned_search_on_a_locked_day_frees_the_reader() {
+    use std::time::Instant;
+
+    let dir = temp_dir("scan_abandoned_locked");
+    let seed = SqliteLogStore::start(&dir).unwrap();
+    block_on(telemetry::LogStore::append(
+        &seed,
+        vec![record(10, &attrs("svc")), record(DAY + 10, &attrs("svc"))],
+    ))
+    .unwrap();
+    drop(seed);
+
+    let day0 = dir.join("logs/1970-01-01.sqlite");
+    // A WAL writer never blocks readers; a rollback-journal exclusive lock does.
+    let lock = Connection::open(&day0).unwrap();
+    let mode: String = lock
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let day0 = day0.canonicalize().unwrap();
+    let opened = || {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| *target == day0)
+            .count()
+    };
+    let before = opened();
+
+    let mut abandoned = Box::pin(telemetry::LogStore::scan(&store, query(0, 100), 10, None));
+    assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+    // The reader opens the day file only after its last cancellation check, then blocks
+    // in prepare on the lock, so a new descriptor means it sits in the busy wait.
+    let waiting = Instant::now();
+    while opened() <= before {
+        assert!(
+            waiting.elapsed() < Duration::from_secs(2),
+            "the reader never opened the locked day"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    drop(abandoned);
+    let abandoned_at = Instant::now();
+
+    let mut next = Box::pin(telemetry::LogStore::scan(
+        &store,
+        query(DAY, DAY + 100),
+        10,
+        None,
+    ));
+    let page = loop {
+        let polled = next.as_mut().poll(&mut cx);
+        assert!(
+            abandoned_at.elapsed() < Duration::from_secs(2),
+            "the reader is still held"
+        );
+        if let std::task::Poll::Ready(page) = polled {
+            break page.unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].time_unix_nano, DAY + 10);
+    drop(lock);
+}
+
 #[test]
 fn write_error_is_reported() {
     let dir = temp_dir("write_error");
