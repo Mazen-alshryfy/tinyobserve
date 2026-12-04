@@ -419,7 +419,7 @@ A value just under 10,000 that rounds up must show `10 k`, not `10000`. Today `9
 Contrast numbers are not enough; look at the tiles. Use a config with three value Panels whose limits put one tile in each level, plus one Panel without thresholds. Then:
 
 1. In Playwright, call `page.emulateMedia({ colorScheme: "dark" })` and take a screenshot of the tile row. Repeat with `"light"`.
-2. Call `page.emulateMedia({ forcedColors: "active" })` (Chromium) and check that each level label is still readable, each level tile has the left border bar, and the neutral tile has no bar or border. In both colour schemes, at 320 px and 1280 px.
+2. Call `page.emulateMedia({ forcedColors: "active" })` and check that each level label is still readable, each level tile has the left border bar, and the neutral tile has no bar or border. In both colour schemes, at 320 px and 1280 px.
 3. By hand: Chrome DevTools, Rendering panel, "Emulate CSS media feature prefers-color-scheme" and "Emulate CSS media feature forced-colors".
 
 The `design-reviewer` runs steps 1 and 2 and attaches the screenshots to the PR.

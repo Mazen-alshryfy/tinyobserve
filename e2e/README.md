@@ -4,7 +4,7 @@ From the repository root, with only Docker installed:
 
     E2E_USER="$(id -u):$(id -g)" docker compose -f e2e/compose.yaml up --build --exit-code-from playwright
 
-This builds tinyobserve from the release Dockerfile, starts it, and runs the suite in the official Playwright image. The exit code is the suite's.
+This builds tinyobserve from the release Dockerfile, starts it, and runs the suite in the official Playwright image. The exit code is the suite's. Every browser test runs in Chromium and Firefox. The `collector` and `mcp` projects use no browser and run once (ADR 0028).
 
 - `E2E_USER` keeps node_modules and test-results owned by you. Compose cannot run `id` itself.
 - `--build` rebuilds the image, so an edit to the source or to crates/telemetry-ui/assets is picked up.

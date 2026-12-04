@@ -8,6 +8,7 @@ The web UI is static HTML, CSS and plain JavaScript embedded in the binary. Ther
 - No web fonts, icon fonts, images or CDN. Use the system font stacks below and text labels instead of icons.
 - No animation and no transition. Nothing needs `prefers-reduced-motion` handling as a result.
 - The page works from 320 CSS px wide up to wide desktop screens, and at 200% zoom.
+- The UI supports current Firefox and Chrome. Safari and mobile browser engines are not supported (ADR 0028).
 - Native HTML first: `<form>`, `<details>`/`<summary>`, `<select>`, `<input type="datetime-local">`, `<datalist>`. Use JavaScript only where HTML cannot do the job.
 
 ## Tokens
