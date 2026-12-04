@@ -495,7 +495,11 @@ window.routeDashboards = (() => {
         return;
       }
       showView("dashboards");
-      if (!response.ok) return fatal(await failure(response, "request"));
+      if (!response.ok) {
+        const sentence = await failure(response, "request");
+        if (!mine.signal.aborted) fatal(sentence);
+        return;
+      }
       const data = parseExact(await response.text());
       for (const d of data.dashboards) {
         for (const p of d.panels) for (const k of Object.keys(p.query.attributes ?? {})) exact(p.query.attributes, k);

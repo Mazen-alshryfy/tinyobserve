@@ -391,3 +391,36 @@ test("without JSON source text a Dashboard Variable keeps today's rounding", asy
   await expect(lines).toContainText("card expired (staging)");
   await expect(lines).not.toContainText("(production)");
 });
+
+test("a Dashboards load cut short by signing out shows no error after signing in again", async ({ page }) => {
+  await page.addInitScript(() => {
+    const json = Response.prototype.json;
+    let parked = false;
+    Response.prototype.json = function () {
+      if (parked || !this.url.endsWith("/api/dashboards")) return json.call(this);
+      parked = true;
+      window.staleRead = new Promise((go) => (window.releaseBody = go)).then(() => json.call(this));
+      return window.staleRead;
+    };
+  });
+  let calls = 0;
+  await page.route("**/api/dashboards", (route) =>
+    calls++ === 1 ? route.fulfill({ status: 500, json: { error: "boom" } }) : route.continue(),
+  );
+  await signIn(page, "/dashboards");
+  await expect(page.getByRole("status").filter({ hasText: "Loading dashboards…" })).toBeVisible();
+  await page.waitForFunction(() => !!window.staleRead);
+
+  await page.getByRole("button", { name: "Sign out" }).filter({ visible: true }).click();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  await page.getByLabel("API token").fill("e2e-api-token");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("link", { name: /Checkout/ })).toBeVisible();
+
+  await page.evaluate(() => {
+    window.releaseBody();
+    return window.staleRead.then(() => {}, () => {});
+  });
+  await expect(page.getByRole("heading", { name: "Can't load the dashboards" })).toBeHidden();
+  await expect(page.getByRole("link", { name: /Checkout/ })).toBeVisible();
+});
