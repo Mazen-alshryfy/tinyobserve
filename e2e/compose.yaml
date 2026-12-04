@@ -1,0 +1,27 @@
+name: tinyobserve-e2e
+
+# Later services (Collector, MCP Inspector) join the default network and
+# reach tinyobserve by its service name.
+services:
+  tinyobserve:
+    build: ..
+    volumes:
+      - ./config.toml:/etc/tinyobserve/config.toml:ro
+      - ./dashboards:/etc/tinyobserve/dashboards:ro
+    tmpfs:
+      - /var/lib/tinyobserve:uid=10001,gid=10001,mode=0700
+
+  playwright:
+    image: mcr.microsoft.com/playwright:v1.65.2-noble
+    init: true
+    ipc: host
+    user: ${E2E_USER:?set E2E_USER to "$$(id -u):$$(id -g)"}
+    environment:
+      HOME: /tmp
+      CI: "true"
+    depends_on:
+      - tinyobserve
+    volumes:
+      - .:/work
+    working_dir: /work
+    command: sh -c "npm ci && exec npx playwright test"
