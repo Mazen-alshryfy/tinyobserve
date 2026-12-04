@@ -383,7 +383,8 @@ With `forced-colors: active` (Windows high contrast), the browser drops the norm
 - The rule comes after the normal bar rule in `dashboards.css`, so it wins at equal specificity over `.tile`'s padding.
 - The padding loses exactly the border width, so the content of a level tile starts `--space-3` from the tile edge, like a neutral tile. Numbers stay aligned and nothing shifts.
 - `CanvasText` is the system text colour, so the bar has the text contrast against `Canvas`. Do not use `Highlight`: it means selection. Every level gets the same bar. The bar says "this tile has a status"; the label text says which one.
-- The level label needs nothing extra. The browser paints it in `CanvasText`, and `--weight-bold` keeps it apart from the group label.
+- The level label needs nothing extra. The browser paints it in `CanvasText`, and it stays apart from the group label by its font (sans, where the group label is mono) and its own line.
+- The border follows the tile's rounded corners, so the forced-colours bar curves at its ends, unlike the clipped normal bar. This is expected.
 - Neutral tiles get no border, in every mode.
 - Do not set `forced-color-adjust: none` on tiles or on a pseudo-element. The border is shorter and lets the user's palette decide the colour.
 

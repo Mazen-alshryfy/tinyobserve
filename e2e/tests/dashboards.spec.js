@@ -90,14 +90,16 @@ test("value tiles show their status bar in forced colours", async ({ page }) => 
   const valueOffset = (tile) =>
     tile.evaluate((t) => t.querySelector(".tile-value").getBoundingClientRect().left - t.getBoundingClientRect().left);
 
+  const panel = (title) => page.getByRole("region", { name: title, exact: true });
+
   await signIn(page, "/dashboards");
+  await expect(page.getByRole("link", { name: /Queues/ })).toBeVisible();
   for (const colorScheme of ["light", "dark"]) {
     for (const width of [320, 1280]) {
-      await page.emulateMedia({ forcedColors: "active", colorScheme });
       await page.setViewportSize({ width, height: 900 });
+      await page.emulateMedia({ forcedColors: "active", colorScheme });
       await page.goto("/dashboards");
       await page.getByRole("link", { name: /Queues/ }).click();
-      const panel = (title) => page.getByRole("region", { name: title, exact: true });
       const level = panel("Queue depth by level");
       const neutral = panel("Queue depth");
       await expect(level.getByRole("listitem")).toHaveCount(9);
@@ -106,6 +108,7 @@ test("value tiles show their status bar in forced colours", async ({ page }) => 
       for (const text of ["OK", "Warning", "Critical"]) {
         await expect(level.locator(".tile-level").getByText(text, { exact: true })).toHaveCount(3);
       }
+      for (const label of await level.locator(".tile-level").all()) await expect(label).toBeVisible();
       const reference = await canvasText();
       const levelTiles = await level.getByRole("listitem").all();
       const neutralTiles = await neutral.getByRole("listitem").all();
