@@ -1,4 +1,14 @@
 Browser tests for the UI. Test toolchain only, nothing here ships (ADR 0020).
 
-    cargo build -p tinyobserve --bin tinyobserve --example seed
-    cd e2e && npm ci && npx playwright install --only-shell chromium && npm test
+Run them in the official Playwright image, so the host needs no browser libraries. From the repository root of a Linux x86-64 checkout:
+
+    cargo build -p tinyobserve --locked --bin tinyobserve --example seed &&
+      docker run --rm --init --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp -e CI=true \
+        -v "$PWD:/work" -w /work/e2e mcr.microsoft.com/playwright:v1.65.2-noble \
+        sh -c 'npm ci && npx playwright test'
+
+The image tag must match `@playwright/test` in package.json. Bump both together. The image already has the browser, so there is no `playwright install` step.
+
+The binaries are built on the host and run in the image, which is Ubuntu 24.04 with glibc 2.39. A host with a newer glibc can build binaries that the image cannot run. If that happens, build them in a Linux container with glibc 2.39 or older, into the same target/debug paths.
+
+`--user` keeps node_modules, .data and test-results owned by you with rootful Docker. `HOME=/tmp` gives npm a writable cache. `CI=true` makes the run reject `test.only`, as CI does.

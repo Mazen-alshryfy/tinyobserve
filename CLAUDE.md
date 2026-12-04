@@ -24,7 +24,7 @@ shellcheck scripts/*.sh
 
 ## CI-only jobs
 
-- ci.yml `e2e` runs Playwright Chromium against the `ui` build. It cannot run locally yet (#250 adds a Playwright container). Run its build step locally: `cargo build -p tinyobserve --locked --bin tinyobserve --example seed`. Tests live in e2e/tests/ (ADR 0020).
+- ci.yml `e2e` runs Playwright Chromium against the `ui` build. Run it locally in the Playwright container with the commands in e2e/README.md. Tests live in e2e/tests/ (ADR 0020).
 - release.yml jobs run on pull requests that touch Dockerfile, deploy/, crates/, Cargo files or the workflow itself. They cannot run locally: `build` step "Smoke test under systemd", `smoke-deb` step "Install, upgrade, remove and purge", `image` step "Smoke test the container and the Compose example".
 
 ## Reload and startup changes
