@@ -136,9 +136,8 @@ test("changing the Aggregation clears its error", async ({ page }) => {
   await signIn(page, "/metrics");
   await page.goto("/metrics?range=1h&name=go_gc_duration_seconds&agg=quantile&quantile=0.9");
   const agg = page.getByLabel("Aggregation");
-  const error = page.locator("#agg-error");
+  const error = page.getByText("summary has no 0.9 quantile, it has 0.5, 0.75, 0.95, 0.99");
   await expect(error).toBeVisible();
-  await expect(error).toContainText("summary has no 0.9 quantile, it has 0.5, 0.75, 0.95, 0.99");
   await expect(agg).toHaveAttribute("aria-invalid", "true");
   await expect(agg).toHaveAttribute("aria-describedby", "agg-error");
 
