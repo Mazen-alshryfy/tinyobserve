@@ -353,7 +353,7 @@ test("an Orders Dashboard keeps large integers and Doubles exact", async ({ page
   }
 
   const intRatio = page.getByRole("region", { name: "Int ratio", exact: true });
-  await expect(intRatio).toContainText("No logs found");
+  await expect(intRatio.getByRole("heading", { name: "No logs found" })).toBeVisible();
   await expect(intRatio).not.toContainText("card expired");
 
   await page.getByLabel("order.id").selectOption({ label: "9007199254740992" });

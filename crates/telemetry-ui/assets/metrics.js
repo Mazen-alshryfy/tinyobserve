@@ -283,7 +283,7 @@ window.routeMetrics = (() => {
       const cell = el("td", "", text);
       const line = `${keyText(tag.key)}=${typeof value === "string" ? `"${value}"` : text}`;
       const parsed = parseAttrs(line).attrs;
-      const safe = SOURCE_TEXT || typeof value !== "bigint" || Number.isSafeInteger(Number(value));
+      const safe = SOURCE_TEXT || !(typeof value === "bigint" || Number.isInteger(value)) || Number.isSafeInteger(Number(value));
       const keys = parsed && Object.keys(parsed);
       if (value === "") cell.replaceChildren(el("span", "hint", "(empty)"));
       if (safe && keys?.length === 1 && keys[0] === tag.key && parsed[tag.key] === value) {
