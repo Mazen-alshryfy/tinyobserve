@@ -230,12 +230,12 @@ test("logs Panel times follow a resize", async ({ page }) => {
 });
 
 test("logs Panel rows stay readable at 320 px with 200% text", async ({ page }) => {
+  const now = Date.now();
   const body = "x".repeat(10000);
   const service = "s".repeat(60);
   await page.route("**/api/logs/search", async (route) => {
     const response = await route.fetch();
     const json = await response.json();
-    const now = BigInt(Date.now()) * 1000000n;
     const make = (nanos, svc, text) => {
       const log = structuredClone(json.logs[0]);
       log.time_unix_nano = String(nanos);
@@ -243,9 +243,10 @@ test("logs Panel rows stay readable at 320 px with 200% text", async ({ page }) 
       log.body = text;
       return log;
     };
-    json.logs = [make(now, service, body), make(now - 2n * 86400n * 1000000000n, "checkout", "older line")];
+    json.logs = [make(BigInt(now) * 1000000n, service, body), make((BigInt(now) - 2n * 86400000n) * 1000000n, "checkout", "older line")];
     await route.fulfill({ response, json });
   });
+  await page.clock.setFixedTime(now);
   await page.setViewportSize({ width: 320, height: 640 });
   await signIn(page, "/dashboards");
   await page.getByRole("link", { name: /Checkout/ }).click();
@@ -261,16 +262,20 @@ test("logs Panel rows stay readable at 320 px with 200% text", async ({ page }) 
         const msg = summary.querySelector(".msg");
         return {
           time: [time.getBoundingClientRect().width, time.scrollWidth - time.clientWidth],
+          font: parseFloat(getComputedStyle(summary).fontSize),
           svc: summary.querySelector(".svc").getBoundingClientRect().width,
           height: summary.getBoundingClientRect().height,
           lines: msg.getBoundingClientRect().height / parseFloat(getComputedStyle(msg).lineHeight),
         };
       }),
     }));
+  let font;
   for (const [size, today] of [["100%", 140], ["200%", 360]]) {
     if (size === "200%") await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
     const { page: fits, rows } = await measure();
     expect(fits).toBe(true);
+    if (font) expect(rows[0].font).toBeCloseTo(2 * font, 0);
+    font = rows[0].font;
     for (const row of rows) {
       expect(row.time[0]).toBeGreaterThan(0);
       expect(row.time[1]).toBeLessThanOrEqual(0);
