@@ -37,9 +37,12 @@ impl Server {
 
     fn restart(self) -> Self {
         let Self {
-            child, _dir: dir, ..
+            mut child,
+            _dir: dir,
+            ..
         } = self;
-        drop(child);
+        let _ = child.kill();
+        let _ = child.wait();
         Self::launch(dir)
     }
 
