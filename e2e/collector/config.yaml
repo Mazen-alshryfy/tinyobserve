@@ -1,0 +1,27 @@
+receivers:
+  otlp_json_file:
+    include: [/etc/otelcol-contrib/batches.json]
+    start_at: beginning
+
+exporters:
+  otlp_http:
+    endpoint: http://tinyobserve:14318
+    encoding: proto
+    compression: gzip
+    headers:
+      authorization: Bearer e2e-ingest-token
+    retry_on_failure:
+      initial_interval: 1s
+      max_interval: 5s
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp_json_file]
+      exporters: [otlp_http]
+    metrics:
+      receivers: [otlp_json_file]
+      exporters: [otlp_http]
+    traces:
+      receivers: [otlp_json_file]
+      exporters: [otlp_http]
