@@ -2010,13 +2010,12 @@ fn corrupt_histogram_buckets_fail_the_read() {
         .unwrap()
         .scan_metrics(0..100)
         .unwrap_err();
-    assert!(matches!(err, Error::Decode(_)));
-    assert!(err.to_string().contains("bucket_counts"));
+    assert!(matches!(err, Error::Decode(_)), "{err}");
+    assert!(err.to_string().contains("bucket_counts"), "{err}");
     let query = metric_query(0, 100, 100, telemetry::Aggregation::P95);
-    assert!(matches!(
-        aggregate(&dir, &query, 100).unwrap_err(),
-        Error::Decode(_)
-    ));
+    let err = aggregate(&dir, &query, 100).unwrap_err();
+    assert!(matches!(err, Error::Decode(_)), "{err}");
+    assert!(err.to_string().contains("bucket_counts"), "{err}");
 }
 
 #[test]
