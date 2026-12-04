@@ -839,9 +839,19 @@ Run:
 sudo systemctl reload tinyobserve
 ```
 
-This sends SIGHUP, and tinyobserve rereads `/etc/tinyobserve/config.toml` and the dashboards directory and applies the new `[alerting]` section and the new Dashboards. The config file and every Dashboard file are checked, so an error in any section or file fails the reload. `reload` exits 0 even when the new file is invalid. Read the result in `journalctl -u tinyobserve`. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
+This first checks the config and every Dashboard file as the service user, and then sends SIGHUP. tinyobserve rereads `/etc/tinyobserve/config.toml` and the dashboards directory and applies the new `[alerting]` section and the new Dashboards. If the check finds an error, `systemctl reload` exits non-zero and sends no SIGHUP, so the service keeps its Monitors, Connectors and Dashboards. `systemctl` only says that the job failed. The reason is `error: ` followed by the setting or the file, and it is in `systemctl status tinyobserve` and `journalctl -u tinyobserve`.
 
-Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
+A file can still change between the check and the signal, and `kill -HUP` without systemd has no check. In those cases the journal has the result. The line is `config reloaded (monitors: N, connectors: M)`, or `config reload failed, keeping monitors: N, connectors: M: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
+
+To check a change before you reload, run:
+
+```sh
+sudo -u tinyobserve tinyobserve --check --config /etc/tinyobserve/config.toml
+```
+
+Run it as the service user, because root can read files that the service cannot. It prints `config ok (monitors: N, connectors: M)` and exits 0, or prints `error: ` followed by the reason and exits 1. If a `token_env` names a variable, set that variable for this command too, because it does not read the `Environment=` or `EnvironmentFile=` of the unit.
+
+Every other section (`[ingest]`, `[api]`, `[storage]`, `[telemetry]`) and any change to an environment variable still needs `sudo systemctl restart tinyobserve`. After you edit an environment variable, restart instead of reloading: the reload check reads the current environment of the unit, and the running service keeps the one it started with. When you run tinyobserve without systemd, `kill -HUP <pid>` does the same reload.
 
 ### Dashboards
 

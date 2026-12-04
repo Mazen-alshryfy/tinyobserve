@@ -7,6 +7,8 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/tinyobserve --config /etc/tinyobserve/config.toml
+# A bad config fails the reload and the running service keeps its old one.
+ExecReload=/usr/bin/tinyobserve --check --config /etc/tinyobserve/config.toml
 ExecReload=/bin/kill -HUP $MAINPID
 User=tinyobserve
 Group=tinyobserve
