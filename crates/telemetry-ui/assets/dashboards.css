@@ -76,6 +76,7 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
   background: var(--color-bg);
+  --panel-reserve: calc(var(--chart-height) + 2 * var(--text-small) * var(--leading) + 2 * var(--target) + 4 * var(--space-3));
 }
 
 .panel h2 {
@@ -91,6 +92,23 @@
 .panel-logs {
   grid-column: 1 / -1;
   min-width: 0;
+  --panel-reserve: var(--chart-height);
+}
+
+.panel > :is(.status, .notice, .error-panel, .panel-chart, .tiles, .logs) {
+  min-height: var(--panel-reserve);
+}
+
+.value-panel {
+  --panel-reserve: calc(var(--text-value) * var(--leading) + 2 * var(--space-2) + var(--by, 0px) + var(--levels, 0px));
+}
+
+.panel-by {
+  --by: calc(var(--text-small) * var(--leading) + var(--space-1));
+}
+
+.panel-levels {
+  --levels: calc(var(--text-small) * var(--leading) + var(--space-1));
 }
 
 .panel-head {
@@ -134,7 +152,7 @@
   font-size: var(--text-small);
 }
 
-.panel[aria-busy="true"] :is(.panel-chart, .tiles, .logs) {
+.panel[aria-busy="true"] :is(.panel-chart, .tiles, .logs, .notice, .error-panel) {
   opacity: 0.6;
 }
 

@@ -77,3 +77,96 @@ test("a value Panel puts the worst tiles first", async ({ page }) => {
     "queue=q8", "queue=q9", "queue=q7", "queue=q6", "queue=q4", "queue=q5", "queue=q2", "queue=q3", "queue=q1",
   ]);
 });
+
+async function gated(page) {
+  const gate = { mode: "ok", held: null, release: null };
+  gate.arm = () => (gate.held = new Promise((done) => (gate.release = done)));
+  gate.arm();
+  await page.route("**/api/metrics/query", async (route) => {
+    await gate.held;
+    if (gate.mode === "fail") return route.fulfill({ status: 500, body: "boom" });
+    if (gate.mode === "empty") return route.fulfill({ json: { timestamps_unix_nano: [], groups: [] } });
+    return route.continue();
+  });
+  return gate;
+}
+
+test("cards and the cards below them stay put while charts load", async ({ page }) => {
+  const gate = await gated(page);
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Checkout/ }).click();
+  const series = page.getByRole("region", { name: "Checkout latency", exact: true });
+  const value = page.getByRole("region", { name: "Checkout latency, whole range" });
+  const errors = page.getByRole("region", { name: "Checkout errors" });
+
+  await expect(series.getByText("Loading chart…")).toBeVisible();
+  const before = [
+    (await series.boundingBox()).height,
+    (await value.boundingBox()).height,
+    (await errors.boundingBox()).y,
+  ];
+  gate.release();
+  await expect(series.getByRole("img")).toBeVisible();
+  await expect(value.getByRole("listitem")).toBeVisible();
+  expect((await series.boundingBox()).height).toBeCloseTo(before[0], 0);
+  expect((await value.boundingBox()).height).toBeCloseTo(before[1], 0);
+  expect((await errors.boundingBox()).y).toBeCloseTo(before[2], 0);
+
+  gate.arm();
+  await page.getByLabel("deployment.environment").selectOption({ label: "staging" });
+  await expect(series).toHaveAttribute("aria-busy", "true");
+  await expect(series.getByText("Loading chart…")).toBeHidden();
+  expect((await series.boundingBox()).height).toBeCloseTo(before[0], 0);
+  expect((await errors.boundingBox()).y).toBeCloseTo(before[2], 0);
+  gate.release();
+  await expect(series.getByRole("checkbox", { name: /http\.route=\/cart/ })).toBeVisible();
+  expect((await series.boundingBox()).height).toBeCloseTo(before[0], 0);
+  expect((await errors.boundingBox()).y).toBeCloseTo(before[2], 0);
+});
+
+test("a failed or empty Panel keeps its height through Try again", async ({ page }) => {
+  const gate = await gated(page);
+  gate.mode = "fail";
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Checkout/ }).click();
+  const series = page.getByRole("region", { name: "Checkout latency", exact: true });
+  const failed = series.getByRole("heading", { name: "Can't load this chart" });
+
+  await expect(series.getByText("Loading chart…")).toBeVisible();
+  const { height } = await series.boundingBox();
+  gate.release();
+  await expect(failed).toBeVisible();
+  expect((await series.boundingBox()).height).toBeCloseTo(height, 0);
+
+  gate.arm();
+  gate.mode = "ok";
+  await series.getByRole("button", { name: "Try again" }).click();
+  await expect(series).toHaveAttribute("aria-busy", "true");
+  await expect(failed).toBeVisible();
+  await expect(series.getByText("Loading chart…")).toBeHidden();
+  expect((await series.boundingBox()).height).toBeCloseTo(height, 0);
+  gate.release();
+  await expect(series.getByRole("img")).toBeVisible();
+  expect((await series.boundingBox()).height).toBeCloseTo(height, 0);
+
+  gate.arm();
+  gate.mode = "empty";
+  await page.getByLabel("deployment.environment").selectOption({ label: "staging" });
+  gate.release();
+  await expect(series.getByRole("heading", { name: "No data" })).toBeVisible();
+  expect((await series.boundingBox()).height).toBeCloseTo(height, 0);
+});
+
+test("a Dashboard with no Panels shows no range form", async ({ page }) => {
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Empty/ }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Empty" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "No panels" })).toBeVisible();
+  await expect(page.getByText("This dashboard has no panels yet. Add one in the config file.")).toBeVisible();
+  await expect(page.getByLabel("Time range")).toBeHidden();
+  await expect(page.getByRole("button", { name: "Update charts" })).toBeHidden();
+
+  await page.getByRole("link", { name: "All dashboards" }).click();
+  await page.getByRole("link", { name: /Checkout/ }).click();
+  await expect(page.getByRole("button", { name: "Update charts" })).toBeVisible();
+});
