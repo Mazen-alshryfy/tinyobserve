@@ -34,6 +34,9 @@ window.routeMetrics = (() => {
     ["too many groups", "by", "Error: More than 100 groups. Remove a key or add an attribute filter."],
   ];
 
+  const FIELDS = ["name", "agg", "quantile", "step", "by"];
+  const snapshot = () => FIELDS.map((id) => $(id).value).join("\n");
+
   function hint(input, text) {
     const note = $(input.id + "-hint");
     note.hidden = !text;
@@ -172,7 +175,7 @@ window.routeMetrics = (() => {
   function readQuery() {
     const invalid = [];
     const bad = checker(invalid);
-    for (const id of ["name", "agg", "quantile", "step", "by"]) fieldError($(id), $(id + "-error"), "");
+    for (const id of FIELDS) fieldError($(id), $(id + "-error"), "");
     const { start, end, attrs } = readCommon(bad);
     const name = $("name").value.trim();
     if (!name) bad("name", "Error: Enter a metric name.");
@@ -227,15 +230,17 @@ window.routeMetrics = (() => {
     $("metrics-error-heading").focus();
   }
 
-  async function queryFailure(response, signal) {
+  async function queryFailure(response, signal, sent) {
     if (response.status === 400) {
       const message = await errorMessage(response.clone());
       if (signal.aborted) return;
       const hit = FIELD_ERRORS.find(([needle]) => message.includes(needle));
       if (hit) {
-        fieldError($(hit[1]), $(hit[1] + "-error"), hit[2].replace("{}", () => message));
+        if (snapshot() === sent) {
+          fieldError($(hit[1]), $(hit[1] + "-error"), hit[2].replace("{}", () => message));
+          $(hit[1]).focus();
+        }
         setStatus("The chart did not load.");
-        $(hit[1]).focus();
         return;
       }
     }
@@ -373,6 +378,7 @@ window.routeMetrics = (() => {
   async function runQuery(tags = true) {
     const query = readQuery();
     if (!query) return;
+    const sent = snapshot();
     state.controller?.abort();
     const controller = new AbortController();
     state.controller = controller;
@@ -388,7 +394,7 @@ window.routeMetrics = (() => {
         showSignin(flag() ? SESSION_ENDED : "");
         return;
       }
-      if (!response.ok) return await queryFailure(response, controller.signal);
+      if (!response.ok) return await queryFailure(response, controller.signal, sent);
       const data = await response.json();
       if (data.groups.length) await Promise.all([load("/uplot.js", LIB_ERROR), load("/charts.js", LIB_ERROR)]);
       if (controller.signal.aborted) return;
@@ -436,9 +442,10 @@ window.routeMetrics = (() => {
     runQuery(false);
   });
   $("name").addEventListener("input", () => syncAgg());
-  $("agg").addEventListener("change", () => {
-    fieldError($("agg"), $("agg-error"), "");
-    syncAgg();
+  $("agg").addEventListener("change", () => syncAgg());
+  $("metrics-form").addEventListener("input", ({ target: { id } }) => {
+    const own = id === "name" || id === "quantile" ? "agg" : id;
+    if (FIELDS.includes(own)) fieldError($(own), $(own + "-error"), "");
   });
   $("metric-sort").addEventListener("change", renderMetricList);
   for (const id of ["range", "from", "to"]) $(id).addEventListener("change", () => {
