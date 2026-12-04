@@ -153,7 +153,7 @@ wide and narrow:
 
 | State | Inside the card | Focus |
 |---|---|---|
-| Waiting (queued behind other Panels) and loading | Text "Loading chart…" in `.status` style, not a live region. On a range change the previous chart stays at `opacity: 0.6`; the card has `aria-busy="true"`. | unchanged |
+| Waiting (queued behind other Panels) and loading | Text "Loading chart…" in `.status` style, not a live region, only before the card's first result. On a range change, a Variable change or Try again, the previous body (chart, tiles, log list, notice or error panel) stays at `opacity: 0.6` with no loading line; the card has `aria-busy="true"`. Try again does nothing while that Panel is already loading. Height rules in "Steady layout" below. | unchanged |
 | Success | Chart region as on metrics | unchanged |
 | Partial: more than 8 lines, gaps | As on metrics | unchanged |
 | No data | Notice "No data" / "Nothing recorded for {metric} between {range}. Try a wider time range." | unchanged |
@@ -462,11 +462,55 @@ Open question: not blocking. Inside a level, the tiles keep the API order, not t
 | Panels loading | Cards as above | "Loading 3 panels…" | unchanged |
 | All Panels done | Cards | "3 panels, last 6 hours. Times are in Europe/Paris." (custom: "between {range}") | unchanged |
 | Some Panels failed | Cards | "2 of 3 panels loaded. 1 did not load." | unchanged |
-| Dashboard with zero Panels | Notice "No panels" / "This dashboard has no panels yet. Add one in the config file." | empty | unchanged |
+| Dashboard with zero Panels | "All dashboards", the `<h1>`, then the notice "No panels" / "This dashboard has no panels yet. Add one in the config file." No range form: no Variable, Time range, From, To or Update charts. | empty | unchanged |
 
 The status line is written once when the last Panel finishes, not per Panel, so a screen reader hears one message. A new range aborts every Panel query still running.
 
 Focus and disabled: README outline everywhere. Nothing is disabled; Update charts stays enabled during loading and restarts the load.
+
+## Steady layout
+
+Design for #189, "Keep the Dashboard page steady while it loads". A card keeps its height from the moment it is drawn, through loading, until its content arrives, so the cards below it do not move. It changes no copy, colour or component.
+
+### Reserved body height
+
+Each card has one body under its title (or its logs header). Exactly one of these is visible in it: the loading line, the "No data" notice, the error panel, or the content (chart region, tiles, log list). Whichever is visible gets `min-height: var(--reserve)`. `--reserve` is a local property set in `dashboards.css` on `.panel`, built only from existing tokens:
+
+| Kind | `--reserve` | What it equals |
+|---|---|---|
+| `timeseries` | `calc(var(--chart-height) + 2 * var(--text-small) * var(--leading) + 2 * var(--target) + 4 * var(--space-3))` | A one-line chart with a unit: unit hint, chart, "Latest values", one legend row, "Show data as a table", and the four `--space-3` gaps between them. Follows `--chart-height` (15rem narrow, 20rem wide). |
+| `value` | `calc(var(--text-value) * var(--leading) + 2 * var(--space-2))`, plus `calc(var(--text-small) * var(--leading) + var(--space-1))` when the Panel has `by`, and the same again when it has `thresholds` | One tile as it will look: number line, group label line, level line. The card knows `by` and `thresholds` when it is built, so it gets a class `lines-N` with N the number of those two it has (0, 1 or 2). |
+| `logs` | `var(--chart-height)` | Room for the empty notice or the error panel. |
+
+- The loading line is the `.status` text at the top of the reserved body, `--color-text-muted`, no box or skeleton. The rest of the body is empty `--color-bg`.
+- On timeseries and logs cards the notice and the error panel fit inside the reserve. On a value card they are taller than one tile, so a value Panel whose first result is empty or failed grows once.
+- Range or Variable change: the previous content stays in place at `opacity: 0.6` and the loading line does not show, so nothing is added above it. `aria-busy="true"` and the page status line ("Loading 3 panels…") carry the loading state. When the previous state was empty or failed, the notice or error panel stays, dimmed, until the new result.
+- Grid rows already stretch both cards of a row to the taller one; this is unchanged.
+- Below 48rem the page status line reserves two lines while a Dashboard has Panels, so the summary replacing "Loading N panels…" does not move the cards. A third line, for example a long time zone name, can still grow once.
+- Try again announces "Loading 1 panel…" in the page status line. The summary replaces it when the Panel finishes.
+
+What can still grow, once, when content first arrives: a chart with more than one line (one legend row each, up to 8, plus "N more lines"), wrapped legend or readout text at 320 px, more than one tile row, a logs list longer than the reserve, a value card whose first result is No data or an error. Cards below fill in later in config order, so they are usually still loading when this happens. A later reload keeps the old height and does not move.
+
+### Dashboard with no Panels
+
+The range form is hidden as a whole (`form.filters`, with the Variable field). The view shows "All dashboards", the `<h1>`, and the "No panels" notice directly under it, where the range row would be. Copy unchanged: "No panels" / "This dashboard has no panels yet. Add one in the config file." The status line is empty. Opening another Dashboard that has Panels shows the form again.
+
+### Logs Panel time after a resize
+
+Logs Panel rows use the same rule as the logs page and as a fresh load: `rowTime()` with the viewport query `(min-width: 48rem)`, not the card width (the logs Panel spans the full grid at every width). Every time that query changes, in either direction (window resize, 200% zoom), every row time on the page is rewritten: logs page rows and every logs Panel's rows. The fix belongs in the one existing `matchMedia` change listener, which today rewrites `#logs` only. A Panel row resized to 320 px then shows `HH:MM:SS.mmm` (today) or `MM-DD HH:MM:SS.mmm`, exactly as a fresh load at 320 px, with no horizontal scroll.
+
+### UI acceptance criteria
+
+1. On the timonier Dashboard, first load: a timeseries or logs card's height does not change between its loading line and a one-line chart, a "No data" notice or an error panel. Cards below a one-line chart do not move when it arrives.
+2. On a range change, a Variable change or Try again, no loading line appears, and no card moves when the new charts, tiles or log lines arrive, unless their line or tile count changed.
+3. A value Panel with `by` and `thresholds` keeps its loading height when its single tile arrives.
+4. A Dashboard with zero Panels shows no Variable, Time range, From, To or Update charts, only the back link, the title and the "No panels" notice. Tab goes from All dashboards straight to the end of the page.
+5. Load a Dashboard with a logs Panel at 1280 px, resize to 320 px: row times switch to the narrow format and the page has no horizontal scroll. Resize back: the full format returns.
+6. The asset tests pass. `dashboards.js` with `dashboards.css` is at 23,579 B of 24,576 B before this work, and #199 spends from the same headroom; if the cap is hit, raise it in the budget test and `README.md` rather than drop a rule. The `app.js` change counts against the always-loaded budget (49,743 B of 61,440 B).
+
+### Open question
+
+1. Not blocking, product owner. Is the remaining first-load growth of multi-line charts and logs lists acceptable for AC1? Reserving room for 8 legend rows or 20 log rows would stop it but leave large empty areas in most cards. Proposed: accept it.
 
 ## Tokens
 

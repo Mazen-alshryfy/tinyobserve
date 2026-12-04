@@ -102,7 +102,7 @@ window.routeDashboards = (() => {
   function buildCard(panel, i) {
     const title = Object.assign(el("h2", "", heading(panel)), { id: `panel-${i}-title`, tabIndex: -1 });
     const value = panel.kind === "value";
-    const card = el("section", value ? "panel value-panel" : "panel");
+    const card = el("section", value ? `panel value-panel lines-${!!panel.query.by.length + !!panel.thresholds}` : "panel");
     card.setAttribute("aria-labelledby", title.id);
     const [loadingText, emptyText, errorText] = TEXT[panel.kind];
     const loading = el("p", "status", loadingText);
@@ -153,15 +153,17 @@ window.routeDashboards = (() => {
   function setState(p, state) {
     p.state = state;
     p.card.setAttribute("aria-busy", state === "loading" ? "true" : "false");
-    p.loading.hidden = state !== "loading";
+    p.loading.hidden = state !== "loading" || p.settled;
+    if (state === "loading") return;
+    p.settled = true;
     p.notice.hidden = state !== "empty";
     p.error.hidden = state !== "failed";
-    if (state === "empty" || state === "failed") {
+    if (state !== "ok") {
       p.chart?.clear();
       p.list?.replaceChildren();
       p.box.hidden = true;
+      if (p.note) p.note.hidden = true;
     }
-    if (state !== "ok" && p.note) p.note.hidden = true;
   }
 
   async function sentence(response, noun = "query") {
@@ -344,6 +346,8 @@ window.routeDashboards = (() => {
   }
 
   async function rerun(p) {
+    if (p.state === "loading") return;
+    setStatus("Loading 1 panel…");
     const { signal } = current;
     setState(p, "loading");
     if ((await runPanel(p, signal)) === "aborted") return;
@@ -400,7 +404,7 @@ window.routeDashboards = (() => {
     $("dashboards-title").className = "";
     $("dashboards-title").textContent = found.title;
     document.title = `${found.title} · Dashboards · tinyobserve`;
-    body.form.hidden = false;
+    body.form.hidden = !found.panels.length;
     applyRange(found);
     if (found.variable) variableField(found.variable);
     cards = found.panels.map(buildCard);
