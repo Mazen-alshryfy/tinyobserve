@@ -680,8 +680,9 @@ fn a_dashboard_edited_on_sighup_is_served_and_a_broken_one_keeps_the_old() {
             .replace("name = \"hot\"", "name = \"cold\"")
     });
     assert!(
-        line.starts_with("config reload failed, keeping monitors: 1")
-            && line.contains("dashboards[0].panels[0]"),
+        line.starts_with(
+            "config reload failed, keeping monitors: 1, connectors: 1, dashboards: 1: "
+        ) && line.contains("dashboards[0].panels[0]"),
         "{line}"
     );
     assert_eq!(server.dashboards().1["dashboards"][0]["name"], "a");
