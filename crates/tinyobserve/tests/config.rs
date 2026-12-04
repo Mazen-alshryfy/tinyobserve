@@ -585,6 +585,14 @@ fn check_rejects_what_a_reload_rejects() {
     assert!(out.stderr.starts_with("error: "), "{}", out.stderr);
     assert!(out.stderr.contains("bad.toml"), "{}", out.stderr);
     fs::remove_file(&bad).unwrap();
+    fs::write(dashboards.join("a.toml"), "title = \"A\"\nrange = \"1h\"\n").unwrap();
+    let out = check(&config);
+    assert!(
+        out.stderr
+            .contains("config ok (monitors: 0, connectors: 0, dashboards: 1)"),
+        "{}",
+        out.stderr
+    );
 
     let monitor = "[[alerting.monitors]]\nname = \"m\"\ninterval_secs = 60\nconnectors = [\"nope\"]\ncondition = { comparison = \">\", threshold = 1 }\nquery = { metric = \"x\", aggregation = \"max\", step_secs = 60 }\n";
     let config = write_config(&dir, "127.0.0.1:0", &data, monitor);
