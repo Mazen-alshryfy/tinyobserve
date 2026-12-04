@@ -457,6 +457,7 @@ fn a_retried_multi_day_batch_stores_each_log_once() {
     assert_eq!(server.post_valid(&body).status, 503);
 
     conn.execute_batch("DROP TRIGGER fail").unwrap();
+    drop(conn);
     assert_eq!(server.post_valid(&body).status, 200);
 
     let mut stored = correlation_ids(&server.stored());
