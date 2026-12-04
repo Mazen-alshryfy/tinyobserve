@@ -17,8 +17,11 @@ cargo test -p tinyobserve --no-default-features --locked
 cargo clippy -p tinyobserve --features fault-injection --all-targets --locked -- -D warnings
 cargo test -p tinyobserve --features fault-injection --locked --test ingest --test alerting
 cargo build -p tinyobserve --release --features fault-injection --locked
-shellcheck scripts/*.sh
+docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.12.0 scripts/*.sh
+docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12
 ```
+
+The last two lines run the shellcheck job and lint the workflows in their upstream images, so neither tool needs installing.
 
 `ui` is the default feature and serves the web UI. Cfg-gated code must pass with default features, `--no-default-features` and `fault-injection`.
 
@@ -60,3 +63,5 @@ shellcheck scripts/*.sh
 - Conventional Commits: `type(scope): lowercase imperative summary`, with types feat, fix, test, docs, refactor, ci, chore.
 - PR bodies have the sections `## Problem`, `## Behaviour` and `## Validation`.
 - A change operators must act on when they upgrade carries a `BREAKING CHANGE:` footer. That footer appears in the release notes, which git-cliff generates from `cliff.toml`.
+- Every commit is signed. Never pass `--no-gpg-sign`. Check signatures with `gh api repos/jdrouet/tinyobserve/commits/<sha> --jq .commit.verification.verified`; local verification has no allowed-signers file.
+- To push to a contributor's fork, use `git push --force-with-lease=<branch>:<expected sha>`. The bare form fails, because the fork remote has no tracking ref.
