@@ -434,7 +434,10 @@ window.routeMetrics = (() => {
     runQuery(false);
   });
   $("name").addEventListener("input", () => syncAgg());
-  $("agg").addEventListener("change", () => syncAgg());
+  $("agg").addEventListener("change", () => {
+    fieldError($("agg"), $("agg-error"), "");
+    syncAgg();
+  });
   $("metric-sort").addEventListener("change", renderMetricList);
   for (const id of ["range", "from", "to"]) $(id).addEventListener("change", () => {
     updateAuto();
