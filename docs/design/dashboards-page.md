@@ -369,8 +369,24 @@ Measured with WCAG 2.1 relative luminance against `--color-surface` (`#f3f4f6` l
 
 ### Forced colours and high contrast
 
-- With `forced-colors: active` (Windows high contrast), the browser drops the gradient bar (forced colours keep only `url()` background images) and paints the label in the system text colour. The level stays readable from the label text alone. No `forced-colors` rule is needed and none is added.
-- Do not set `forced-color-adjust: none` on tiles.
+With `forced-colors: active` (Windows high contrast), the browser drops the normal bar: it removes box shadows and every background image that is not `url()`, gradients included (#198). A `forced-colors` rule draws the bar as a left border instead, because forced colours keep borders and only replace their colour:
+
+```css
+@media (forced-colors: active) {
+  :is(.tile-ok, .tile-warn, .tile-critical) {
+    border-left: var(--space-1) solid CanvasText;
+    padding-left: calc(var(--space-3) - var(--space-1));
+  }
+}
+```
+
+- The rule comes after the normal bar rule in `dashboards.css`, so it wins at equal specificity over `.tile`'s padding.
+- The padding loses exactly the border width, so the content of a level tile starts `--space-3` from the tile edge, like a neutral tile. Numbers stay aligned and nothing shifts.
+- `CanvasText` is the system text colour, so the bar has the text contrast against `Canvas`. Do not use `Highlight`: it means selection. Every level gets the same bar. The bar says "this tile has a status"; the label text says which one.
+- The level label needs nothing extra. The browser paints it in `CanvasText`, and it stays apart from the group label by its font (sans, where the group label is mono) and its own line.
+- The border follows the tile's rounded corners, so the forced-colours bar curves at its ends, unlike the clipped normal bar. This is expected.
+- Neutral tiles get no border, in every mode.
+- Do not set `forced-color-adjust: none` on tiles or on a pseudo-element. The border is shorter and lets the user's palette decide the colour.
 
 ### Accessibility
 
@@ -403,7 +419,7 @@ A value just under 10,000 that rounds up must show `10 k`, not `10000`. Today `9
 Contrast numbers are not enough; look at the tiles. Use a config with three value Panels whose limits put one tile in each level, plus one Panel without thresholds. Then:
 
 1. In Playwright, call `page.emulateMedia({ colorScheme: "dark" })` and take a screenshot of the tile row. Repeat with `"light"`.
-2. Call `page.emulateMedia({ forcedColors: "active" })` (Chromium) and check that each level label is still readable and the neutral tile has no bar or border.
+2. Call `page.emulateMedia({ forcedColors: "active" })` (Chromium) and check that each level label is still readable, each level tile has the left border bar, and the neutral tile has no bar or border. In both colour schemes, at 320 px and 1280 px.
 3. By hand: Chrome DevTools, Rendering panel, "Emulate CSS media feature prefers-color-scheme" and "Emulate CSS media feature forced-colors".
 
 The `design-reviewer` runs steps 1 and 2 and attaches the screenshots to the PR.
@@ -420,7 +436,7 @@ Hints for the architect: `Panel::Value` and `validate_dashboards` in `telemetry`
 4. Each tile of a grouped Panel has its own level. A `null` tile shows "No data" and no level.
 5. The level label sits between the group label and the number and is read in that order by a screen reader.
 6. Light and dark screenshots show the label colours and bars from the token table.
-7. With forced colours on, every level is still identifiable from its text, and no neutral tile shows a border.
+7. With forced colours on, every level is still identifiable from its text, every OK, Warning and Critical tile shows a `CanvasText` left bar `--space-1` wide, no neutral tile shows a border, and numbers in neutral and level tiles start at the same offset from the tile edge. With forced colours off, no tile has a border.
 8. `9999.6` shows `10 k`, `9999.4` shows `9999`, `999999` shows `1 M`.
 9. A config with `thresholds` on a `timeseries` Panel, or with `warn` and `critical` in the wrong order, fails at startup with the message above.
 10. The status line reports Critical and Warning counts once per load.
@@ -597,7 +613,7 @@ States to check:
 - 1280 px: a tile in each of OK, Warning and Critical. Zoom to 400% on a corner: the bar meets the rounded edge with no lighter or darker line between bar and edge. Neutral tiles look unchanged and numbers in neutral and level tiles line up.
 - 1280 px, then resize to 320 px without reloading: Logs Panel times change from `YYYY-MM-DD HH:MM:SS.mmm` to `HH:MM:SS.mmm` (today) or `MM-DD HH:MM:SS.mmm`, and back on widening. The logs page still does the same.
 - 320 px: value cards are full width, one per line, so equal height does not apply; no hairline on tiles; log times in the narrow format on first load.
-- Forced colours: no bar, level label readable, as before.
+- Forced colours: the left-border bar from "Forced colours and high contrast", level label readable.
 
 ## Out of scope
 

@@ -78,6 +78,59 @@ test("a value Panel puts the worst tiles first", async ({ page }) => {
   ]);
 });
 
+test("value tiles show their status bar in forced colours", async ({ page }) => {
+  const canvasText = () =>
+    page.evaluate(() => {
+      const probe = Object.assign(document.createElement("i"), { style: "color: CanvasText" });
+      document.body.append(probe);
+      const colour = getComputedStyle(probe).color;
+      probe.remove();
+      return colour;
+    });
+  const valueOffset = (tile) =>
+    tile.evaluate((t) => t.querySelector(".tile-value").getBoundingClientRect().left - t.getBoundingClientRect().left);
+
+  const panel = (title) => page.getByRole("region", { name: title, exact: true });
+
+  await signIn(page, "/dashboards");
+  await expect(page.getByRole("link", { name: /Queues/ })).toBeVisible();
+  for (const colorScheme of ["light", "dark"]) {
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.emulateMedia({ forcedColors: "active", colorScheme });
+      await page.goto("/dashboards");
+      await page.getByRole("link", { name: /Queues/ }).click();
+      const level = panel("Queue depth by level");
+      const neutral = panel("Queue depth");
+      await expect(level.getByRole("listitem")).toHaveCount(9);
+      await expect(neutral.getByRole("listitem")).toHaveCount(9);
+
+      for (const text of ["OK", "Warning", "Critical"]) {
+        await expect(level.locator(".tile-level").getByText(text, { exact: true })).toHaveCount(3);
+      }
+      for (const label of await level.locator(".tile-level").all()) await expect(label).toBeVisible();
+      const reference = await canvasText();
+      const levelTiles = await level.getByRole("listitem").all();
+      const neutralTiles = await neutral.getByRole("listitem").all();
+      for (const tile of levelTiles) {
+        await expect(tile).toHaveCSS("border-left-style", "solid");
+        await expect(tile).toHaveCSS("border-left-width", "4px");
+        await expect(tile).toHaveCSS("border-left-color", reference);
+        await expect(tile.locator(".tile-level")).toHaveCSS("color", reference);
+      }
+      for (const tile of neutralTiles) await expect(tile).toHaveCSS("border-left-style", "none");
+
+      const offsets = [await valueOffset(neutralTiles[0]), await valueOffset(levelTiles[0])];
+      expect(Math.abs(offsets[0] - offsets[1])).toBeLessThanOrEqual(1);
+
+      await page.emulateMedia({ forcedColors: "none", colorScheme });
+      for (const tile of [...levelTiles, ...neutralTiles]) await expect(tile).toHaveCSS("border-left-style", "none");
+      for (const tile of levelTiles) await expect(tile).toHaveCSS("background-image", /linear-gradient/);
+      for (const tile of neutralTiles) await expect(tile).toHaveCSS("background-image", "none");
+    }
+  }
+});
+
 async function gated(page) {
   const gate = { mode: "ok", held: null, release: null };
   gate.arm = () => (gate.held = new Promise((done) => (gate.release = done)));

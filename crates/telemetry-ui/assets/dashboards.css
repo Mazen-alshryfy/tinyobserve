@@ -223,6 +223,13 @@
   background: linear-gradient(90deg, var(--level) var(--space-1), var(--color-surface) 0);
 }
 
+@media (forced-colors: active) {
+  :is(.tile-ok, .tile-warn, .tile-critical) {
+    border-left: var(--space-1) solid CanvasText;
+    padding-left: calc(var(--space-3) - var(--space-1));
+  }
+}
+
 .tile-value {
   color: var(--color-text);
   font-size: var(--text-value);
