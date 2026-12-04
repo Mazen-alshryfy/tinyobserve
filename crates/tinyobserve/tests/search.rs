@@ -354,6 +354,33 @@ fn filters_narrow_the_results() {
 }
 
 #[test]
+fn a_double_filter_matches_its_exact_value() {
+    let server = Server::start("search_exact_double");
+    let now = now_nanos();
+    let ratio = LogRecord {
+        attributes: vec![attr(
+            "ratio",
+            Some(AnyValue {
+                value: Some(Wire::DoubleValue(906.7979265841685)),
+            }),
+        )],
+        ..record(now, 9, "ratio", 200)
+    };
+    server.ingest("svc", vec![ratio]);
+    let count = |extra: Value| server.search(with(range(now), extra)).logs().len();
+
+    // Without float_roundtrip serde_json parses this literal as its neighbour, ...684.
+    assert_eq!(
+        count(json!({"attributes": {"ratio": 906.7979265841685}})),
+        1
+    );
+    assert_eq!(
+        count(json!({"attributes": {"ratio": 906.7979265841684}})),
+        0
+    );
+}
+
+#[test]
 fn correlation_id_finds_one_request() {
     let server = Server::start("search_correlation");
     let now = now_nanos();
