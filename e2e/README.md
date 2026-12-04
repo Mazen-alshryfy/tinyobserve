@@ -11,4 +11,8 @@ The image tag must match `@playwright/test` in package.json. Bump both together.
 
 The binaries are built on the host and run in the image, which is Ubuntu 24.04 with glibc 2.39. A host with a newer glibc can build binaries that the image cannot run. If that happens, build them in a Linux container with glibc 2.39 or older, into the same target/debug paths.
 
+The suite serves the built `target/debug/tinyobserve`, which embeds the UI assets when it is compiled. After you edit a file in crates/telemetry-ui/assets, rerun the `cargo build` line, or the suite still sees the old asset.
+
+To take a screenshot of a tinyobserve that runs on the host, use a separate `docker run` of the same image with `--network host`, so that `127.0.0.1` reaches the host. Do not add it to the test command: the suite starts its own tinyobserve on port 18080.
+
 `--user` keeps node_modules, .data and test-results owned by you with rootful Docker. `HOME=/tmp` gives npm a writable cache. `CI=true` makes the run reject `test.only`, as CI does.
