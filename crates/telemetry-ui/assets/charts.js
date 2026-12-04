@@ -37,6 +37,7 @@ window.makeChart = (() => {
   return Object.assign((box) => {
     let view = null;
     let plot = null;
+    let release = null;
 
     const unitHint = el("p", "hint");
     unitHint.hidden = true;
@@ -123,9 +124,15 @@ window.makeChart = (() => {
       tableBox.replaceChildren(grid);
     }
 
+    function drop() {
+      document.removeEventListener("mouseup", release);
+      release = null;
+      plot?.destroy();
+    }
+
     function draw() {
       if (!view || !window.uPlot) return;
-      plot?.destroy();
+      drop();
       const drawn = view.groups.filter((group) => group.slot >= 0).sort((a, b) => a.slot - b.slot);
       const style = getComputedStyle(document.documentElement);
       const token = (name) => style.getPropertyValue(name).trim();
@@ -146,7 +153,13 @@ window.makeChart = (() => {
           width: chart.clientWidth,
           height: chart.clientHeight,
           legend: { show: false },
-          cursor: { y: false, drag: { x: false, y: false }, points: { size: 6 } },
+          // uPlot leaves this document listener behind when destroyed mid-press, keeping the plot alive (#264); keep it so drop() can remove it.
+          cursor: {
+            y: false,
+            drag: { x: false, y: false },
+            points: { size: 6 },
+            bind: { mouseup: (u, target, handler) => (release ??= (e) => e.button === 0 && handler(e)) },
+          },
           hooks: { setCursor: [(u) => showAt(u.cursor.idx ?? null)] },
           scales: { y: { range } },
           axes: [{ ...axis, space: 90, values: (u, splits) => splits.map((t) => when(t * 1000)) }, { ...axis, values: (u, splits) => splits.map((v) => fmt(v, "")) }],
@@ -200,7 +213,7 @@ window.makeChart = (() => {
         draw();
       },
       clear() {
-        plot?.destroy();
+        drop();
         plot = view = null;
         box.hidden = true;
       },

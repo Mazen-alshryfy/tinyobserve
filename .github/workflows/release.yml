@@ -70,6 +70,7 @@ jobs:
           TARGET: ${{ matrix.target }}
       - name: Smoke test under systemd
         run: |
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then systemctl status tinyobserve --no-pager --full || true; sudo journalctl -u tinyobserve --no-pager || true; fi' EXIT
           bin="target/$TARGET/release/tinyobserve"
           sudo install -m0755 "$bin" /usr/bin/tinyobserve
           systemd-analyze verify deploy/tinyobserve.service
@@ -128,7 +129,7 @@ jobs:
           post_record
 
           dashboards() {
-            curl --silent --show-error --fail --request POST \
+            curl --silent --show-error --fail --max-time 5 --request POST \
               --header "Authorization: Bearer $api" \
               --header 'Content-Type: application/json' \
               http://127.0.0.1:8080/api/dashboards
@@ -158,9 +159,6 @@ jobs:
           wait_dashboards "$smoke"' | length == 0'
         env:
           TARGET: ${{ matrix.target }}
-      - name: Service log
-        if: failure()
-        run: sudo journalctl -u tinyobserve --no-pager
       - name: Collect the binary
         run: |
           mkdir dist
@@ -275,7 +273,7 @@ jobs:
               http://127.0.0.1:4318/v1/logs
           }
           dashboards() {
-            curl --silent --show-error --fail --request POST \
+            curl --silent --show-error --fail --max-time 5 --request POST \
               --header "Authorization: Bearer $api" \
               --header 'Content-Type: application/json' \
               http://127.0.0.1:8080/api/dashboards
@@ -288,6 +286,23 @@ jobs:
               sleep 1
             done
             dashboards
+            return 1
+          }
+          mark() {
+            cursor="$(sudo journalctl -b -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+            test -n "$cursor"
+          }
+          # Waits up to 10 s for a tinyobserve journal line after the mark that holds $1 and, if given, $2.
+          wait_journal() {
+            for _ in $(seq 10); do
+              if sudo journalctl -b -u tinyobserve --after-cursor "$cursor" --no-pager \
+                | grep -F -- "$1" | grep -F -- "${2:-$1}" > /dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "no journal line has: $*" >&2
+            sudo journalctl -b -u tinyobserve --after-cursor "$cursor" --no-pager >&2
             return 1
           }
           one_deb() {
@@ -382,8 +397,7 @@ jobs:
           printf 'title = 1\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin "$dash/broken.toml"
           id="$(systemctl show -p InvocationID --value tinyobserve)"
           test -n "$id"
-          cursor="$(sudo journalctl -b -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
-          test -n "$cursor"
+          mark
           if sudo systemctl reload tinyobserve; then
             echo "reload accepted a broken dashboard" >&2
             exit 1
@@ -391,20 +405,7 @@ jobs:
           test "$(systemctl is-active tinyobserve)" = active
           test "$(systemctl show -p InvocationID --value tinyobserve)" = "$id"
           wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke"]'
-          named=
-          for _ in $(seq 10); do
-            if sudo journalctl -b -t tinyobserve --after-cursor "$cursor" --no-pager \
-              | grep -F 'broken.toml' | grep -qF 'error: '; then
-              named=yes
-              break
-            fi
-            sleep 1
-          done
-          if [ -z "$named" ]; then
-            echo "the refused reload did not name broken.toml" >&2
-            sudo journalctl -b -t tinyobserve --after-cursor "$cursor" --no-pager >&2
-            exit 1
-          fi
+          wait_journal broken.toml 'error: '
           sudo rm "$dash/broken.toml"
           sudo systemctl reload tinyobserve
           wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke 2"]'
@@ -414,51 +415,40 @@ jobs:
           printf 'title = "Private"\nrange = "1h"\n' | sudo tee /etc/tinyobserve/private/p.toml > /dev/null
           sudo ln -s /etc/tinyobserve/private/p.toml "$dash/private.toml"
           printf 'title = "Smoke 3"\nrange = "1h"\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin "$dash/smoke.toml"
-          cursor="$(sudo journalctl -b -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
-          test -n "$cursor"
+          mark
           sudo systemctl reload tinyobserve
           wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke 3"]'
-          named=
-          for _ in $(seq 10); do
-            if sudo journalctl -b -t tinyobserve --after-cursor "$cursor" --no-pager \
-              | grep -F 'private.toml' | grep -qF 'error: '; then
-              named=yes
-              break
-            fi
-            sleep 1
-          done
-          if [ -z "$named" ]; then
-            echo "the reload did not name private.toml" >&2
-            sudo journalctl -b -t tinyobserve --after-cursor "$cursor" --no-pager >&2
-            exit 1
-          fi
+          wait_journal private.toml 'error: '
           sudo rm "$dash/private.toml"
           sudo rm -r /etc/tinyobserve/private
 
           # Reload applies [alerting] without a restart
           id="$(systemctl show -p InvocationID --value tinyobserve)"
-          since="$(date '+%F %T')"
+          mark
           printf '%s\n' '[[alerting.monitors]]' 'name = "smoke"' 'interval_secs = 60' \
             'condition = { comparison = ">", threshold = 1 }' \
             '[alerting.monitors.query]' 'metric = "smoke"' 'aggregation = "max"' 'step_secs = 60' \
             | sudo tee -a "$conf" > /dev/null
           sudo systemctl reload tinyobserve
-          reloaded=
-          for _ in $(seq 10); do
-            if sudo journalctl -u tinyobserve --since "$since" --no-pager \
-              | grep -qF 'config reloaded (monitors: 1, connectors: 0, dashboards: 1)'; then
-              reloaded=yes
-              break
-            fi
-            sleep 1
-          done
-          if [ -z "$reloaded" ]; then
-            echo "reload was not applied" >&2
-            sudo journalctl -u tinyobserve --since "$since" --no-pager >&2
-            exit 1
-          fi
+          wait_journal 'config reloaded (monitors: 1, connectors: 0, dashboards: 1)'
           test "$(systemctl show -p InvocationID --value tinyobserve)" = "$id"
           test "$(systemctl is-active tinyobserve)" = active
+
+          # A SIGHUP that bypasses the systemd check logs the failure and keeps the running config
+          printf 'title = "Smoke 4"\nrange = "1h"\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin "$dash/smoke.toml"
+          sudo cp -p "$conf" good.toml
+          echo 'not valid toml' | sudo tee -a "$conf" > /dev/null
+          id="$(systemctl show -p InvocationID --value tinyobserve)"
+          test -n "$id"
+          pid="$(systemctl show -p MainPID --value tinyobserve)"
+          test "$pid" -gt 1
+          mark
+          sudo kill -HUP "$pid"
+          wait_journal 'config reload failed, keeping monitors: 1, connectors: 0, dashboards: 1: '
+          wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke 3"]'
+          test "$(systemctl show -p InvocationID --value tinyobserve)" = "$id"
+          test "$(systemctl is-active tinyobserve)" = active
+          sudo mv good.toml "$conf"
 
           # Upgrade keeps the edited config and restarts the service
           echo '# local edit' | sudo tee -a "$conf" > /dev/null
@@ -642,6 +632,15 @@ jobs:
           pattern: tinyobserve-*
           path: dist
           merge-multiple: true
+      - name: Render the release notes
+        run: |
+          tarball="git-cliff-${GIT_CLIFF_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSLO "https://github.com/orhun/git-cliff/releases/download/v${GIT_CLIFF_VERSION}/$tarball"
+          echo "24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4  $tarball" | sha256sum -c
+          tar -xzf "$tarball" --strip-components=1 "git-cliff-${GIT_CLIFF_VERSION}/git-cliff"
+          ./git-cliff --current --strip header --output release-notes.md
+        env:
+          GIT_CLIFF_VERSION: 2.14.2
       # Runs before the release so a failed push leaves no release behind.
       - name: Publish the image
         run: |
@@ -663,12 +662,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Checksums
         run: cd dist && sha256sum tinyobserve* > SHA256SUMS
-      - name: Render the release notes
-        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
-        with:
-          args: --current --strip header
-        env:
-          OUTPUT: release-notes.md
       - name: Create the release
         run: gh release create "$TAG" --repo "$REPO" --verify-tag --notes-file release-notes.md dist/*
         env:

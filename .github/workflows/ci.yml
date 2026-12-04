@@ -53,6 +53,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Playwright image tag matches @playwright/test
+        working-directory: e2e
+        run: |
+          want="$(jq -r '.devDependencies["@playwright/test"]' package.json)"
+          found="$({ grep -oE 'mcr\.microsoft\.com/playwright:v[0-9A-Za-z.-]+' README.md || true; } | sed -E 's/.*:v(.*)-[a-z]+$/\1/' | sort -u)"
+          if [ "$found" != "$want" ]; then
+            echo "e2e/README.md uses Playwright image ${found:-none}, @playwright/test is $want" >&2
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
         run: cargo build -p tinyobserve --locked --bin tinyobserve --example seed
