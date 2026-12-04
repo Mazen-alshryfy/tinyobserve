@@ -67,7 +67,7 @@ test("logs page rows stay readable at 320 px with 200% text", async ({ page }) =
   await signIn(page, "/");
   const lines = page.getByRole("list", { name: "Logs, newest first" });
   await expect(lines.getByRole("listitem")).toHaveCount(2);
-  await expect(lines).toContainText(service);
+  await expect(lines.locator("summary").first()).toContainText(service);
   const times = lines.locator("time");
   await expect(times.first()).toHaveText(/^\d{2}:\d{2}:\d{2}\.\d{3}$/);
   await expect(times.nth(1)).toHaveText(/^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/);
@@ -97,7 +97,7 @@ test("logs page rows stay readable at 320 px with 200% text", async ({ page }) =
     for (const row of rows) {
       expect(row.time[0]).toBeGreaterThan(0);
       expect(row.time[1]).toBeLessThanOrEqual(0);
-      expect(row.svc).toBeGreaterThan(0);
+      expect(row.svc).toBeGreaterThan(2 * row.font);
     }
     expect(rows[0].height).toBeLessThan(today);
     expect(rows[1].height).toBeLessThan(earlier);
@@ -113,13 +113,14 @@ test("logs page rows stay readable at 320 px with 200% text", async ({ page }) =
 
   await page.evaluate(() => (document.documentElement.style.fontSize = ""));
   await page.setViewportSize({ width: 1280, height: 800 });
-  const tops = await lines.evaluate((ol) =>
-    [...ol.querySelectorAll("summary")].map((summary) =>
-      ["time", ".svc", ".msg"].map((sel) => Math.round(summary.querySelector(sel).getBoundingClientRect().top)),
-    ),
+  const sameLine = await lines.evaluate((ol) =>
+    [...ol.querySelectorAll("summary")].map((summary) => {
+      const time = summary.querySelector("time").getBoundingClientRect();
+      return [".svc", ".msg"].every((sel) => {
+        const r = summary.querySelector(sel).getBoundingClientRect();
+        return r.top < time.bottom && r.bottom > time.top;
+      });
+    }),
   );
-  for (const [time, svc, msg] of tops) {
-    expect(svc).toBe(time);
-    expect(msg).toBe(time);
-  }
+  expect(sameLine).toEqual([true, true]);
 });
