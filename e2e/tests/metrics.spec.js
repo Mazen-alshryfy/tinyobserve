@@ -41,6 +41,7 @@ test("filter the chart by a tag value", async ({ page }) => {
   await expect(page.getByLabel("Attributes")).toHaveValue("");
   await expect(page.getByRole("status").first()).toContainText("2 lines,");
   await expect.poll(() => new URL(page.url()).searchParams.getAll("attr")).toEqual([]);
+  await expect(page.locator("#attributes-hint")).toContainText('Quote a key that contains =, for example "flag=checkout.v2"=on.');
 });
 
 test("restore the URL and cap the lines", async ({ page }) => {

@@ -33,6 +33,7 @@ test("a saved attr URL keeps its meaning", async ({ page }) => {
   await page.reload();
   await expect(page.getByRole("status")).toContainText("Showing 1 log");
   await expect(page).toHaveURL(/qattr=/);
+  await expect(page.locator("#attributes-hint")).toContainText('Quote a key that contains =, for example "flag=checkout.v2"=on.');
 });
 
 test("an integer attribute above 2^53 matches exactly", async ({ page }) => {

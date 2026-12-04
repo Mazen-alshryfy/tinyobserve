@@ -346,7 +346,7 @@ After each successful chart, `history.replaceState` writes `range`, `from`, `to`
 | Heading (hidden) | Metrics |
 | Field labels | Time range, From, To, Metric, Aggregation, Quantile, Step, Group by, Attributes |
 | Group by hint | Attribute keys separated by commas, for example http.route, service.name. The chart draws one line per combination of values. |
-| Attributes hint | One key=value per line, for example service.name=api. Put a value in quotes to match it as text. |
+| Attributes hint | One key=value per line, for example service.name=api. Put a value in quotes to match it as text. Quote a key that contains =, for example "flag=checkout.v2"=on. |
 | Aggregation options | Average, Min, Max, Last value, Sum, Rate per second, p50 (median), p95, p99, Other quantile |
 | Step options | Auto (1 minute), 10 seconds, 30 seconds, 1 minute, 5 minutes, 15 minutes, 1 hour, 6 hours, 1 day |
 | Button | Show chart |

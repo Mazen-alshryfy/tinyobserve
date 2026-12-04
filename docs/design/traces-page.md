@@ -76,7 +76,7 @@ Same rules as `metrics-page.md`. The three links fit on the narrow nav row at 32
 +---------------------------------------------------------------------------+
 ```
 
-- Form: the logs filter row. Widths: Time range `12rem`, Service `12rem`, Operation `flex: 1 1 14rem`, Min. duration `10rem`. The checkbox field sits on the last row next to Search. Custom From and To get their own row, as on logs. The logs "More filters" group (the attributes textarea) sits before Search, with the hint "One key=value per line, matched on one span. Put a value in quotes to match it as text."
+- Form: the logs filter row. Widths: Time range `12rem`, Service `12rem`, Operation `flex: 1 1 14rem`, Min. duration `10rem`. The checkbox field sits on the last row next to Search. Custom From and To get their own row, as on logs. The logs "More filters" group (the attributes textarea) sits before Search, with the hint "One key=value per line, matched on one span. Put a value in quotes to match it as text. Quote a key that contains =, for example "flag=checkout.v2"=on."
 - The list is an `<ol class="traces" aria-label="Traces, newest first">`. Each `<li>` holds one `<a href="#trace=<id>">`, a CSS grid with columns `[time] 23ch [status] 5ch [service] minmax(6rem, 12rem) [name] 1fr [duration] 8ch [spans] 9ch`, gap `--space-3`, padding `--space-2` `--space-3`, `min-height: var(--target)`, a 1 px `--color-border` line between rows. Service and name are cut with an ellipsis; duration and spans are right-aligned.
 - Row links use `--color-text`, no underline. Hover: `--color-surface` background, as logs rows.
 

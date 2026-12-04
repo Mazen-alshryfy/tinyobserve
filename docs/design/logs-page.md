@@ -295,7 +295,7 @@ Focus order in the logs view: Skip to results, Sign out, Time range, (From, To),
 | Field labels | Time range, From, To, Service, Min. severity, Message contains, Attributes |
 | Service hint | Exact service.name. Leave empty for all services. |
 | Message hint | Ignores case. Only matches text messages. |
-| Attributes hint | One key=value per line, for example http.status_code=500. Put a value in quotes to match it as text. |
+| Attributes hint | One key=value per line, for example http.status_code=500. Put a value in quotes to match it as text. Quote a key that contains =, for example "flag=checkout.v2"=on. |
 | Time zone hint (under Time range, Custom only) | In your local time zone, Europe/Paris. |
 | Search button | Search |
 | More filters summary | More filters / More filters (2 active) |

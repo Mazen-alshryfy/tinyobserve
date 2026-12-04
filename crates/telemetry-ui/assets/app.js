@@ -700,7 +700,7 @@ function moveFields() {
   $("metrics-form").prepend($("range-field"));
   $("show-button").before($("custom-range"), $("more-filters"));
   $("attributes-hint").textContent =
-    "One key=value per line, for example service.name=api. Put a value in quotes to match it as text.";
+    "One key=value per line, for example service.name=api. Put a value in quotes to match it as text. Quote a key that contains =, for example \"flag=checkout.v2\"=on.";
 }
 
 window.matchMedia("(min-width: 48rem)").addEventListener("change", () => {
