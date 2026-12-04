@@ -1,14 +1,45 @@
 #![allow(dead_code)]
 
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const TIMEOUT: Duration = Duration::from_mins(1);
+
+/// A test folder that is removed when dropped.
+pub struct Tree(pub PathBuf);
+
+impl Deref for Tree {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The folder for `test`; the pid keeps concurrent runs apart.
+pub fn tmp_path(test: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}-{}", std::process::id()))
+}
+
+/// An empty folder for `test`, removed when the guard drops.
+pub fn tmp(test: &str) -> Tree {
+    let dir = Tree(tmp_path(test));
+    let _ = fs::remove_dir_all(&*dir);
+    fs::create_dir_all(&*dir).unwrap();
+    dir
+}
 
 /// Spawns `command` with stderr piped to a channel that outlives the receiver.
 pub fn spawn(mut command: Command) -> (Child, Receiver<String>) {

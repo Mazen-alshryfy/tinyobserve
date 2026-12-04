@@ -42,6 +42,7 @@ struct Server {
     data_dir: PathBuf,
     #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     lines: Receiver<String>,
+    _dir: common::Tree,
 }
 
 impl Server {
@@ -50,7 +51,7 @@ impl Server {
     }
 
     fn start_with_timeout(test: &str, read_timeout_secs: u64) -> Self {
-        let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
+        let _ = fs::remove_dir_all(common::tmp_path(test));
         Self::launch(test, read_timeout_secs, TEST_DISK_CAP_PERCENT)
     }
 
@@ -61,7 +62,10 @@ impl Server {
     fn restart_with_cap(mut self, test: &str, disk_cap_percent: u8) -> Self {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        Self::launch(test, LONG_TIMEOUT_SECS, disk_cap_percent)
+        let next = Self::launch(test, LONG_TIMEOUT_SECS, disk_cap_percent);
+        // The relaunched server owns the same folder.
+        std::mem::forget(self);
+        next
     }
 
     fn day_files(&self, signal: &str) -> Vec<String> {
@@ -84,8 +88,8 @@ impl Server {
         disk_cap_percent: u8,
         env: &[(&str, &str)],
     ) -> Self {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = common::Tree(common::tmp_path(test));
+        fs::create_dir_all(&*dir).unwrap();
         let data_dir = dir.join("data");
         let config = dir.join("config.toml");
         fs::write(
@@ -109,6 +113,7 @@ impl Server {
             addr,
             data_dir,
             lines,
+            _dir: dir,
         }
     }
 
@@ -904,10 +909,14 @@ fn disk_above_cap_keeps_today_and_refuses_ingest() {
     assert_eq!(status.code, 14);
     assert_eq!(status.message, "disk is above its cap");
 
-    let records = server.stored();
+    let records = SqliteStore::open(&server.data_dir)
+        .unwrap()
+        .scan(0..i64::MAX as u64)
+        .unwrap();
     assert_eq!(correlation_ids(&records), [today_id]);
 
-    let server = Server::launch(TEST, LONG_TIMEOUT_SECS, TEST_DISK_CAP_PERCENT);
+    let server = server.restart(TEST);
+    assert_eq!(server.day_files("logs").len(), 1);
     server.expect_ok();
 }
 
@@ -1865,8 +1874,7 @@ fn panicking_disk_cap_task_stops_the_process() {
 #[test]
 fn expired_day_files_are_deleted_by_the_periodic_retention() {
     const TEST: &str = "periodic_retention";
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
-    let _ = fs::remove_dir_all(&dir);
+    let dir = common::tmp(TEST);
     fs::create_dir_all(dir.join("data")).unwrap();
     fs::write(
         dir.join("data")
@@ -1897,8 +1905,7 @@ fn expired_day_files_are_deleted_by_the_periodic_retention() {
 #[test]
 fn ingest_resumes_when_disk_space_is_freed() {
     const TEST: &str = "disk_space_freed";
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
-    let _ = fs::remove_dir_all(&dir);
+    let dir = common::tmp(TEST);
     let data = dir.join("data");
     fs::create_dir_all(&data).unwrap();
     let fake = data.join(tinyobserve_telemetry_sqlite::FAKE_DISK_USAGE);
@@ -1958,7 +1965,7 @@ fn self_metric_maxima(
 
 #[cfg(feature = "fault-injection")]
 fn launch_fast(test: &str) -> Server {
-    let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
+    let _ = fs::remove_dir_all(common::tmp_path(test));
     Server::launch_with_env(
         test,
         LONG_TIMEOUT_SECS,
@@ -2056,8 +2063,7 @@ fn set_aside_and_refused_batches_are_counted_under_tinyobserve() {
 #[test]
 fn disk_use_and_stored_size_are_recorded_under_tinyobserve() {
     const TEST: &str = "self_metrics_disk_size";
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
-    let _ = fs::remove_dir_all(&dir);
+    let dir = common::tmp(TEST);
     let data = dir.join("data");
     fs::create_dir_all(&data).unwrap();
     fs::write(
@@ -2108,8 +2114,7 @@ fn disk_use_and_stored_size_are_recorded_under_tinyobserve() {
 #[test]
 fn disk_cap_keeps_the_newest_day_when_every_day_is_old() {
     const TEST: &str = "disk_cap_newest_day";
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(TEST);
-    let _ = fs::remove_dir_all(&dir);
+    let dir = common::tmp(TEST);
     let data = dir.join("data");
     fs::create_dir_all(data.join("logs")).unwrap();
     for day in ["1970-01-01.sqlite", "1970-01-02.sqlite"] {
@@ -2133,9 +2138,7 @@ fn disk_cap_keeps_the_newest_day_when_every_day_is_old() {
 
 #[test]
 fn header_read_timeouts_are_not_logged_as_failures() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("header_timeout_log");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::tmp("header_timeout_log");
     let config = dir.join("config.toml");
     fs::write(
         &config,

@@ -2,7 +2,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,23 +26,27 @@ struct Server {
     child: Child,
     ingest: SocketAddr,
     api: SocketAddr,
+    _dir: common::Tree,
 }
 
 impl Server {
     fn start(test: &str) -> Self {
-        let _ = fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test));
+        let _ = fs::remove_dir_all(common::tmp_path(test));
         Self::launch(test)
     }
 
     fn restart(mut self, test: &str) -> Self {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        Self::launch(test)
+        let next = Self::launch(test);
+        // The relaunched server owns the same folder.
+        std::mem::forget(self);
+        next
     }
 
     fn launch(test: &str) -> Self {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = common::Tree(common::tmp_path(test));
+        fs::create_dir_all(&*dir).unwrap();
         let config = dir.join("config.toml");
         fs::write(
             &config,
@@ -62,6 +65,7 @@ impl Server {
             child,
             ingest,
             api: api.unwrap(),
+            _dir: dir,
         }
     }
 

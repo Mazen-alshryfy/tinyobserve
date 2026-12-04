@@ -1,7 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::net::TcpListener;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -10,32 +9,11 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+use common::tmp;
+
 struct Outcome {
     code: Option<i32>,
     stderr: String,
-}
-
-struct Tree(PathBuf);
-
-impl Deref for Tree {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Tree {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn tmp(test: &str) -> Tree {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
-    let _ = fs::remove_dir_all(&path);
-    let dir = Tree(path);
-    fs::create_dir_all(&*dir).unwrap();
-    dir
 }
 
 fn exec(args: &[&OsStr]) -> Outcome {

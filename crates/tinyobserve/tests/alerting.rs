@@ -283,9 +283,7 @@ fn fired(host: &str) -> impl Fn(&str) -> Option<()> {
 
 #[test]
 fn a_hot_host_fires_once_and_survives_a_restart() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_restart");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::tmp("alerting_restart");
 
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, false);
@@ -451,9 +449,7 @@ fn delivered_title(title: &str) -> impl Fn(&str) -> Option<()> {
 
 #[test]
 fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_notify");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::tmp("alerting_notify");
     let db = dir.join("data").join("alerting.sqlite");
     let ntfy = FakeNtfy::start(500);
 
@@ -503,21 +499,19 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     assert_eq!(ntfy.accepted("hot firing: host=a").len(), 1);
 }
 
-fn start_firing(name: &str) -> Server {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+fn start_firing(name: &str) -> (common::Tree, Server) {
+    let dir = common::tmp(name);
     let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
     // The evaluator reads only the last complete second, so the points reach into the future.
     feed(&server, "a", 90, now_nanos(), 60);
     let fired = server.wait_for(common::TIMEOUT, fired("a"));
     assert!(fired.is_some(), "host a never fired");
-    server
+    (dir, server)
 }
 
 #[test]
 fn alert_states_are_listed_for_a_read_token_or_cookie() {
-    let server = start_firing("alerting_list");
+    let (_dir, server) = start_firing("alerting_list");
     let cookie = "tinyobserve_session=726561646572";
     for headers in [("authorization", "Bearer reader"), ("cookie", cookie)] {
         let (status, body) = server.alerts(&[headers]);
@@ -533,16 +527,14 @@ fn alert_states_are_listed_for_a_read_token_or_cookie() {
 
 #[test]
 fn alert_states_are_refused_with_the_ingest_token_or_no_token() {
-    let server = start_firing("alerting_refused");
+    let (_dir, server) = start_firing("alerting_refused");
     assert_eq!(server.alerts(&[("authorization", "Bearer secret")]).0, 401);
     assert_eq!(server.alerts(&[]).0, 401);
 }
 
 #[test]
 fn a_silent_host_goes_no_data_and_recovers() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_no_data");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::tmp("alerting_no_data");
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, true);
 
@@ -566,9 +558,7 @@ fn a_silent_host_goes_no_data_and_recovers() {
 
 #[test]
 fn with_no_data_off_a_silent_host_sends_nothing() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_no_data_off");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::tmp("alerting_no_data_off");
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, false);
 
@@ -588,9 +578,7 @@ fn with_no_data_off_a_silent_host_sends_nothing() {
 
 #[test]
 fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_added_monitor");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::tmp("alerting_added_monitor");
     let ntfy = FakeNtfy::start(200);
     let server = Server::start(&dir, ntfy.addr, false);
 
@@ -628,7 +616,7 @@ fn count(db: &Path, sql: &str) -> i64 {
 
 #[test]
 fn a_query_changed_on_sighup_forgets_the_firing_alert() {
-    let server = start_firing("alerting_query_change");
+    let (_dir, server) = start_firing("alerting_query_change");
     let reader = [("authorization", "Bearer reader")];
     let (_, body) = server.alerts(&reader);
     assert_eq!(body["monitors"][0]["alerts"][0]["state"], "firing");
@@ -652,7 +640,7 @@ fn a_query_changed_on_sighup_forgets_the_firing_alert() {
 
 #[test]
 fn a_dashboard_edited_on_sighup_is_served_and_a_broken_one_keeps_the_old() {
-    let dir = fresh_dir("alerting_dashboards");
+    let dir = common::tmp("alerting_dashboards");
     let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
     assert_eq!(
         server.dashboards(),
@@ -691,7 +679,7 @@ fn a_dashboard_edited_on_sighup_is_served_and_a_broken_one_keeps_the_old() {
 
 #[test]
 fn dashboard_files_are_added_changed_and_removed_on_sighup() {
-    let dir = fresh_dir("alerting_dashboard_files");
+    let dir = common::tmp("alerting_dashboard_files");
     let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
     let none = (200, serde_json::json!({"dashboards": []}));
     assert_eq!(server.dashboards(), none);
@@ -740,9 +728,7 @@ fn dashboard_files_are_added_changed_and_removed_on_sighup() {
 
 #[test]
 fn a_notification_failing_for_24_hours_is_marked_failed() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_gave_up");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::tmp("alerting_gave_up");
     let ntfy = FakeNtfy::start(500);
     let server = Server::start(&dir, ntfy.addr, false);
     hot(&server, "a");
@@ -787,9 +773,7 @@ fn a_notification_failing_for_24_hours_is_marked_failed() {
 #[test]
 fn the_periodic_cleanup_drops_month_old_history() {
     const DAY: i64 = 86_400 * SEC.cast_signed();
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_prune");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::tmp("alerting_prune");
     let ntfy = FakeNtfy::start(200);
     let server = Server::start_with_env(
         &dir,
@@ -847,13 +831,6 @@ fn webhook_connector(addr: SocketAddr) -> String {
     )
 }
 
-fn fresh_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn body_of(request: &str) -> Value {
     let body = request.split_once("\r\n\r\n").unwrap().1;
     serde_json::from_str(body).unwrap()
@@ -861,7 +838,7 @@ fn body_of(request: &str) -> Value {
 
 #[test]
 fn a_webhook_receives_a_firing_and_a_recovery_with_the_documented_body() {
-    let dir = fresh_dir("alerting_webhook");
+    let dir = common::tmp("alerting_webhook");
     let hook = FakeNtfy::start(200);
     let server = Server::start_connector(
         &dir,
@@ -924,7 +901,7 @@ fn a_webhook_receives_a_firing_and_a_recovery_with_the_documented_body() {
 #[test]
 fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
     const TOKEN: &str = "hook-token-value";
-    let dir = fresh_dir("alerting_webhook_gave_up");
+    let dir = common::tmp("alerting_webhook_gave_up");
     let hook = FakeNtfy::start(500);
     let start = |dir: &Path| {
         Server::start_connector(
@@ -990,9 +967,7 @@ fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
 
 #[test]
 fn a_log_monitor_fires_on_errors_and_recovers_when_they_stop() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("alerting_logs");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::tmp("alerting_logs");
     let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
     server.reload(|config| {
         format!(
