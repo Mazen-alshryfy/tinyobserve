@@ -572,19 +572,18 @@ fn an_abandoned_search_on_a_locked_day_frees_the_reader() {
     };
     let before = opened();
 
+    let started = Instant::now();
     let mut abandoned = Box::pin(telemetry::LogStore::scan(&store, query(0, 100), 10, None));
     assert!(abandoned.as_mut().poll(&mut cx).is_pending());
     // The reader opens the day file only after its last cancellation check, then blocks
     // in prepare on the lock, so a new descriptor means it sits in the busy wait.
-    let waiting = Instant::now();
     while opened() <= before {
         assert!(
-            waiting.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(2),
             "the reader never opened the locked day"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let seen = Instant::now();
     std::thread::sleep(Duration::from_millis(50));
     assert!(
         abandoned.as_mut().poll(&mut cx).is_pending(),
@@ -598,10 +597,12 @@ fn an_abandoned_search_on_a_locked_day_frees_the_reader() {
         10,
         None,
     ));
+    // With a 1 s busy wait the reader is free about 1 s after the first poll, so a stall can
+    // only fail this test; a 5 s wait can never answer within 2 s.
     let page = loop {
         let polled = next.as_mut().poll(&mut cx);
         assert!(
-            seen.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(2),
             "the reader is still held"
         );
         if let std::task::Poll::Ready(page) = polled {
