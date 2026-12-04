@@ -1,5 +1,7 @@
 # CI fails when line coverage drops below a floor
 
+Amended by ADR 0027: coverage merges the default, `--no-default-features` and `fault-injection` runs, test servers stop on SIGTERM, and the floor is 96%.
+
 Nothing measured test coverage, so it could fall without anyone noticing. The product owner wants CI to fail when it drops.
 
 1. **Tool and scope.** `cargo-llvm-cov` 0.9.0 runs the unit and integration tests of the whole workspace with default features. One CI job, `coverage`, runs `scripts/coverage.sh`. It is separate from the `check` matrix.

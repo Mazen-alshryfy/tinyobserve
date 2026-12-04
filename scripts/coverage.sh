@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Workspace line coverage floor in percent. Only ever raise it.
-floor=95
+floor=96
 
 cd "$(dirname "$0")/.."
 # Merges the Gate's default, no-default-features and fault-injection runs so cfg-gated code counts.
