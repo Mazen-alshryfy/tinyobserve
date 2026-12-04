@@ -1,17 +1,12 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rusqlite::Connection;
 use tinyobserve_telemetry::{AnyValue, Number, PointValue};
 
 use super::*;
 use crate::NANOS_PER_DAY as DAY;
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tinyobserve-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    dir
-}
+use crate::tests::temp_dir;
 
 fn resource() -> Arc<[KeyValue]> {
     Arc::from(vec![KeyValue {

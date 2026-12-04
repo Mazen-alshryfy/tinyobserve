@@ -3,10 +3,26 @@ use std::future::Future;
 use std::task::{Context, Waker};
 const DAY: u64 = NANOS_PER_DAY;
 
-fn temp_dir(name: &str) -> PathBuf {
+/// A test folder that is removed when dropped.
+pub(crate) struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn temp_dir(name: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!("tinyobserve-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    dir
+    TempDir(dir)
 }
 
 fn kv(key: &str, value: Option<AnyValue>) -> KeyValue {
@@ -165,7 +181,7 @@ fn writing_matches_the_fixture_bytes() {
     drop(store);
 
     let copy = temp_dir("fixture_copy");
-    fs::create_dir_all(&copy).unwrap();
+    fs::create_dir_all(&*copy).unwrap();
     let copy = copy.join("fixture.sqlite");
     fs::copy(FIXTURE, &copy).unwrap();
 
@@ -728,16 +744,17 @@ const UNLIMITED: Budget = Budget {
     kept_bytes: usize::MAX,
 };
 
-fn store_with(name: &str, times: impl IntoIterator<Item = u64>) -> SqliteStore {
-    let mut store = SqliteStore::open(&temp_dir(name)).unwrap();
+fn store_with(name: &str, times: impl IntoIterator<Item = u64>) -> (TempDir, SqliteStore) {
+    let root = temp_dir(name);
+    let mut store = SqliteStore::open(&root).unwrap();
     let records: Vec<_> = times.into_iter().map(|t| tagged(t, "x")).collect();
     store.append(&records).unwrap();
-    store
+    (root, store)
 }
 
 #[test]
 fn rows_budget_returns_a_cursor_with_an_empty_page() {
-    let store = store_with("budget_rows", 1..=6);
+    let (_dir, store) = store_with("budget_rows", 1..=6);
     let only_one = Query {
         text: Some("msg 1".into()),
         ..query(0, 100)
@@ -781,7 +798,8 @@ fn filter_rejecting_rows_between_pages_has_no_gaps_under_a_row_budget() {
 
 #[test]
 fn search_gives_each_record_its_cursor() {
-    let mut store = SqliteStore::open(&temp_dir("cursors")).unwrap();
+    let root = temp_dir("cursors");
+    let mut store = SqliteStore::open(&root).unwrap();
     let records: Vec<_> = (1..=7)
         .map(|t| LogRecord {
             attributes: vec![kv("even", Some(AnyValue::Bool(t % 2 == 0)))],
@@ -807,7 +825,7 @@ fn search_gives_each_record_its_cursor() {
 
 #[test]
 fn examined_bytes_budget_ends_the_page() {
-    let store = store_with("budget_examined", 1..=3);
+    let (_dir, store) = store_with("budget_examined", 1..=3);
     let budget = Budget {
         examined_bytes: 1,
         ..UNLIMITED
@@ -821,7 +839,7 @@ fn examined_bytes_budget_ends_the_page() {
 
 #[test]
 fn kept_bytes_budget_ends_the_page_early() {
-    let store = store_with("budget_kept", 1..=3);
+    let (_dir, store) = store_with("budget_kept", 1..=3);
     let budget = Budget {
         kept_bytes: 1,
         ..UNLIMITED
@@ -854,7 +872,7 @@ fn oversized_record_still_progresses() {
 
 #[test]
 fn default_budget_returns_a_small_range_in_one_page() {
-    let store = store_with("budget_default", 1..=5);
+    let (_dir, store) = store_with("budget_default", 1..=5);
     let found = pages(&store, &query(0, 100), 10);
     assert_eq!(found.len(), 1);
     assert_eq!(times(&found), [5, 4, 3, 2, 1]);
@@ -1015,7 +1033,8 @@ fn day_index_rejects_everything_else() {
 
 #[test]
 fn drop_boundary_is_the_cutoff_day() {
-    let mut store = SqliteStore::open(&temp_dir("drop_boundary")).unwrap();
+    let root = temp_dir("drop_boundary");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[0, 1, 2, 3, 4, 5, 10]);
     assert_eq!(drop_logs(&mut store, 3 * DAY, 10 * DAY), Dropped::Days(3));
@@ -1031,7 +1050,8 @@ fn drop_boundary_is_the_cutoff_day() {
 
 #[test]
 fn partial_expiry_keeps_the_rest() {
-    let mut store = SqliteStore::open(&temp_dir("drop_partial")).unwrap();
+    let root = temp_dir("drop_partial");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[0, 8, 9, 10]);
     assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
@@ -1040,7 +1060,8 @@ fn partial_expiry_keeps_the_rest() {
 
 #[test]
 fn all_expired_is_refused_and_deletes_nothing() {
-    let mut store = SqliteStore::open(&temp_dir("drop_refused")).unwrap();
+    let root = temp_dir("drop_refused");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[0, 1, 2]);
     put(&dir, "1970-01-01.sqlite-wal");
@@ -1054,7 +1075,8 @@ fn all_expired_is_refused_and_deletes_nothing() {
 
 #[test]
 fn future_stray_does_not_shield_stale_days() {
-    let mut store = SqliteStore::open(&temp_dir("drop_future_shield")).unwrap();
+    let root = temp_dir("drop_future_shield");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[0, 1, 500]);
     assert_eq!(
@@ -1066,7 +1088,8 @@ fn future_stray_does_not_shield_stale_days() {
 
 #[test]
 fn future_stray_is_never_deleted() {
-    let mut store = SqliteStore::open(&temp_dir("drop_future_kept")).unwrap();
+    let root = temp_dir("drop_future_kept");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[0, 1, 200, 500]);
     assert_eq!(
@@ -1078,7 +1101,8 @@ fn future_stray_is_never_deleted() {
 
 #[test]
 fn sidecars_of_an_expired_day_go_with_it() {
-    let mut store = SqliteStore::open(&temp_dir("drop_sidecars")).unwrap();
+    let root = temp_dir("drop_sidecars");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[0, 10]);
     for ext in SIDECAR_EXTS {
@@ -1090,7 +1114,8 @@ fn sidecars_of_an_expired_day_go_with_it() {
 
 #[test]
 fn orphan_sidecars_are_cleaned_when_other_days_remain() {
-    let mut store = SqliteStore::open(&temp_dir("drop_orphans")).unwrap();
+    let root = temp_dir("drop_orphans");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[10]);
     put(&dir, "1970-01-01.sqlite-wal");
@@ -1101,7 +1126,8 @@ fn orphan_sidecars_are_cleaned_when_other_days_remain() {
 
 #[test]
 fn orphans_alone_are_cleaned_not_refused() {
-    let mut store = SqliteStore::open(&temp_dir("drop_orphans_alone")).unwrap();
+    let root = temp_dir("drop_orphans_alone");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put(&dir, "1970-01-01.sqlite-journal");
     assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
@@ -1110,7 +1136,8 @@ fn orphans_alone_are_cleaned_not_refused() {
 
 #[test]
 fn files_not_owned_are_untouched() {
-    let mut store = SqliteStore::open(&temp_dir("drop_not_owned")).unwrap();
+    let root = temp_dir("drop_not_owned");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[0, 10]);
     for file in [
@@ -1137,7 +1164,8 @@ fn files_not_owned_are_untouched() {
 
 #[test]
 fn owned_sidecar_beside_a_symlinked_main_is_removed_alone() {
-    let mut store = SqliteStore::open(&temp_dir("drop_symlink_main")).unwrap();
+    let root = temp_dir("drop_symlink_main");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[10]);
     put(&dir, "1970-01-01.sqlite-wal");
@@ -1158,7 +1186,8 @@ fn owned_sidecar_beside_a_symlinked_main_is_removed_alone() {
 
 #[test]
 fn owned_sidecar_beside_a_main_directory_is_removed_alone() {
-    let mut store = SqliteStore::open(&temp_dir("drop_dir_main")).unwrap();
+    let root = temp_dir("drop_dir_main");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[10]);
     put(&dir, "1970-01-01.sqlite-wal");
@@ -1196,7 +1225,8 @@ fn open_creates_the_metrics_directory() {
 
 #[test]
 fn dropping_twice_is_idempotent() {
-    let mut store = SqliteStore::open(&temp_dir("drop_idempotent")).unwrap();
+    let root = temp_dir("drop_idempotent");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[0, 1, 10]);
     assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(2));
@@ -1206,7 +1236,8 @@ fn dropping_twice_is_idempotent() {
 
 #[test]
 fn dropped_day_is_written_fresh_after_eviction() {
-    let mut store = SqliteStore::open(&temp_dir("drop_evict")).unwrap();
+    let root = temp_dir("drop_evict");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     let resource = attrs("svc");
     store.append(&[record(10, &resource)]).unwrap();
@@ -1218,7 +1249,8 @@ fn dropped_day_is_written_fresh_after_eviction() {
 
 #[test]
 fn stale_sidecars_are_cleared_before_a_day_is_recreated() {
-    let mut store = SqliteStore::open(&temp_dir("stale_wal")).unwrap();
+    let root = temp_dir("stale_wal");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put(&dir, "1970-01-01.sqlite-wal");
     fs::write(dir.join("1970-01-01.sqlite-shm"), b"garbage garbage").unwrap();
@@ -1230,25 +1262,26 @@ fn stale_sidecars_are_cleared_before_a_day_is_recreated() {
     assert!(!wal.windows(7).any(|window| window == b"garbage"));
 }
 
-fn leave_orphans(name: &str) -> (SqliteStore, PathBuf) {
-    let store = SqliteStore::open(&temp_dir(name)).unwrap();
+fn leave_orphans(name: &str) -> (TempDir, SqliteStore, PathBuf) {
+    let root = temp_dir(name);
+    let store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[10]);
     put(&dir, "1970-01-01.sqlite-wal");
     put(&dir, "1970-01-01.sqlite-shm");
-    (store, dir)
+    (root, store, dir)
 }
 
 #[test]
 fn pass_after_an_interrupted_drop_removes_the_orphans() {
-    let (mut store, dir) = leave_orphans("crash_pass");
+    let (_root, mut store, dir) = leave_orphans("crash_pass");
     assert_eq!(drop_logs(&mut store, 5 * DAY, 10 * DAY), Dropped::Days(1));
     assert_eq!(names(&dir), ["1970-01-11.sqlite"]);
 }
 
 #[test]
 fn append_after_an_interrupted_drop_ignores_the_orphans() {
-    let (mut store, _) = leave_orphans("crash_append");
+    let (_root, mut store, _) = leave_orphans("crash_append");
     let resource = attrs("svc");
     store.append(&[record(20, &resource)]).unwrap();
     assert_eq!(store.scan(0..100).unwrap(), [record(20, &resource)]);
@@ -1256,7 +1289,8 @@ fn append_after_an_interrupted_drop_ignores_the_orphans() {
 
 #[test]
 fn non_regular_sidecar_blocks_creating_the_day() {
-    let mut store = SqliteStore::open(&temp_dir("sidecar_dir")).unwrap();
+    let root = temp_dir("sidecar_dir");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     fs::create_dir(dir.join("1970-01-01.sqlite-wal")).unwrap();
     let resource = attrs("svc");
@@ -1272,7 +1306,8 @@ fn signal_dir(store: &SqliteStore, signal: Signal) -> PathBuf {
 
 #[test]
 fn oldest_day_across_signals_goes_first() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_first")).unwrap();
+    let root = temp_dir("oldest_first");
+    let mut store = SqliteStore::open(&root).unwrap();
     let logs = signal_dir(&store, Signal::Logs);
     let metrics = signal_dir(&store, Signal::Metrics);
     put_days(&logs, &[3, 10]);
@@ -1286,7 +1321,8 @@ fn oldest_day_across_signals_goes_first() {
 
 #[test]
 fn same_day_is_removed_from_every_signal() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_all")).unwrap();
+    let root = temp_dir("oldest_all");
+    let mut store = SqliteStore::open(&root).unwrap();
     let logs = signal_dir(&store, Signal::Logs);
     let metrics = signal_dir(&store, Signal::Metrics);
     let traces = signal_dir(&store, Signal::Traces);
@@ -1306,7 +1342,8 @@ fn same_day_is_removed_from_every_signal() {
 
 #[test]
 fn today_and_later_days_are_never_dropped() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_today")).unwrap();
+    let root = temp_dir("oldest_today");
+    let mut store = SqliteStore::open(&root).unwrap();
     let logs = signal_dir(&store, Signal::Logs);
     let metrics = signal_dir(&store, Signal::Metrics);
     put_days(&logs, &[10, 11]);
@@ -1321,13 +1358,15 @@ fn today_and_later_days_are_never_dropped() {
 
 #[test]
 fn missing_signal_dirs_are_skipped() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_missing")).unwrap();
+    let root = temp_dir("oldest_missing");
+    let mut store = SqliteStore::open(&root).unwrap();
     assert_eq!(store.drop_oldest(10 * DAY).unwrap(), DroppedOldest::Nothing);
 }
 
 #[test]
 fn foreign_entries_of_an_old_day_stay() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_foreign")).unwrap();
+    let root = temp_dir("oldest_foreign");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[0, 10]);
     put(&dir, "1970-01-01.sqlite.bak");
@@ -1355,7 +1394,8 @@ fn foreign_entries_of_an_old_day_stay() {
 
 #[test]
 fn orphan_sidecars_of_an_old_day_are_removed() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_orphans")).unwrap();
+    let root = temp_dir("oldest_orphans");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[10]);
     put(&dir, "1970-01-01.sqlite-wal");
@@ -1366,7 +1406,8 @@ fn orphan_sidecars_of_an_old_day_are_removed() {
 
 #[test]
 fn append_for_today_works_after_drop_oldest() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_append")).unwrap();
+    let root = temp_dir("oldest_append");
+    let mut store = SqliteStore::open(&root).unwrap();
     let resource = attrs("svc");
     let today = record(10 * DAY + 1, &resource);
     store
@@ -1390,7 +1431,8 @@ fn append_for_today_works_after_drop_oldest() {
 
 #[test]
 fn forward_clock_jump_keeps_the_newest_day() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_clock_jump")).unwrap();
+    let root = temp_dir("oldest_clock_jump");
+    let mut store = SqliteStore::open(&root).unwrap();
     let logs = signal_dir(&store, Signal::Logs);
     let metrics = signal_dir(&store, Signal::Metrics);
     put_days(&logs, &[8, 9, 10]);
@@ -1406,7 +1448,8 @@ fn forward_clock_jump_keeps_the_newest_day() {
 
 #[test]
 fn yesterday_is_deleted_right_after_midnight() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_yesterday")).unwrap();
+    let root = temp_dir("oldest_yesterday");
+    let mut store = SqliteStore::open(&root).unwrap();
     let logs = signal_dir(&store, Signal::Logs);
     put_days(&logs, &[3, 9]);
     let now = 10 * DAY + 5;
@@ -1418,7 +1461,8 @@ fn yesterday_is_deleted_right_after_midnight() {
 
 #[test]
 fn newest_day_two_days_behind_is_refused() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_two_behind")).unwrap();
+    let root = temp_dir("oldest_two_behind");
+    let mut store = SqliteStore::open(&root).unwrap();
     let logs = signal_dir(&store, Signal::Logs);
     put_days(&logs, &[3, 8]);
     let now = 10 * DAY + 5;
@@ -1429,7 +1473,8 @@ fn newest_day_two_days_behind_is_refused() {
 
 #[test]
 fn orphan_only_oldest_day_does_not_count_as_newest() {
-    let mut store = SqliteStore::open(&temp_dir("oldest_orphan_newest")).unwrap();
+    let root = temp_dir("oldest_orphan_newest");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_days(&dir, &[5]);
     put(&dir, "1970-01-01.sqlite-wal");
@@ -1469,7 +1514,7 @@ fn large_counters_do_not_overflow_or_they_error() {
 #[test]
 fn real_directory_reports_usage() {
     let dir = temp_dir("statvfs");
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&*dir).unwrap();
     let usage = statvfs_usage(&dir).unwrap();
     assert!(usage.used_bytes + usage.available_bytes > 0);
 }
@@ -1499,7 +1544,8 @@ fn scan_days(store: &SqliteLogStore, end: u64) -> Result<Page, QueryError> {
 
 #[test]
 fn port_drops_old_days_and_keeps_recent_ones() {
-    let store = SqliteLogStore::start(&temp_dir("port_drop")).unwrap();
+    let root = temp_dir("port_drop");
+    let store = SqliteLogStore::start(&root).unwrap();
     let resource = attrs("svc");
     let records = vec![record(10, &resource), record(10 * DAY + 1, &resource)];
     block_on(telemetry::LogStore::append(&store, records)).unwrap();
@@ -1529,7 +1575,8 @@ fn dead_writer_cannot_drop() {
 
 #[test]
 fn port_drops_the_oldest_day_but_never_today() {
-    let store = SqliteLogStore::start(&temp_dir("port_oldest")).unwrap();
+    let root = temp_dir("port_oldest");
+    let store = SqliteLogStore::start(&root).unwrap();
     let resource = attrs("svc");
     let now = 10 * DAY + 2;
     let records = vec![record(10, &resource), record(10 * DAY + 1, &resource)];
@@ -1545,7 +1592,8 @@ fn port_drops_the_oldest_day_but_never_today() {
 
 #[test]
 fn port_drops_yesterday_right_after_midnight() {
-    let store = SqliteLogStore::start(&temp_dir("port_yesterday")).unwrap();
+    let root = temp_dir("port_yesterday");
+    let store = SqliteLogStore::start(&root).unwrap();
     let resource = attrs("svc");
     let records = vec![record(9 * DAY + 1, &resource)];
     block_on(telemetry::LogStore::append(&store, records)).unwrap();
@@ -1557,7 +1605,8 @@ fn port_drops_yesterday_right_after_midnight() {
 
 #[test]
 fn port_refuses_the_newest_day_after_a_clock_jump() {
-    let store = SqliteLogStore::start(&temp_dir("port_clock_jump")).unwrap();
+    let root = temp_dir("port_clock_jump");
+    let store = SqliteLogStore::start(&root).unwrap();
     let resource = attrs("svc");
     let now = 1000 * DAY;
     let records = vec![
@@ -1593,7 +1642,8 @@ fn dead_writer_cannot_drop_the_oldest_day() {
 
 #[test]
 fn refused_pass_resolves_ok_and_deletes_nothing() {
-    let store = SqliteLogStore::start(&temp_dir("port_refused")).unwrap();
+    let root = temp_dir("port_refused");
+    let store = SqliteLogStore::start(&root).unwrap();
     let resource = attrs("svc");
     block_on(telemetry::LogStore::append(
         &store,
@@ -1610,7 +1660,9 @@ fn refused_pass_resolves_ok_and_deletes_nothing() {
 fn searches_never_see_half_a_dropped_day() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let store = SqliteLogStore::start(&temp_dir("drop_stress")).unwrap();
+    let root = temp_dir("drop_stress");
+
+    let store = SqliteLogStore::start(&root).unwrap();
     let now: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -2253,7 +2305,7 @@ fn tquery(start: u64, end: u64) -> TraceQuery {
     }
 }
 
-fn trace_store(name: &str, spans: Vec<Span>) -> (PathBuf, SqliteStore) {
+fn trace_store(name: &str, spans: Vec<Span>) -> (TempDir, SqliteStore) {
     let dir = temp_dir(name);
     write_spans(&SqliteLogStore::start(&dir).unwrap(), spans);
     let reader = SqliteStore::open(&dir).unwrap();
@@ -2298,7 +2350,7 @@ fn trace_ids(pages: &[TracePage]) -> Vec<u8> {
 #[test]
 fn traces_come_newest_first_whatever_the_insert_order() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_order",
         vec![
             tspan(1, 1, 30, 31, 0, &r),
@@ -2313,7 +2365,7 @@ fn traces_come_newest_first_whatever_the_insert_order() {
 #[test]
 fn trace_search_gives_each_trace_its_cursor() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_cursors",
         vec![
             tspan(1, 1, 40, 41, 0, &r),
@@ -2339,7 +2391,7 @@ fn trace_search_gives_each_trace_its_cursor() {
 #[test]
 fn equal_rowids_across_days_page_without_gap_or_duplicate() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_rowids",
         vec![
             tspan(1, 1, 10, 11, 0, &r),
@@ -2353,7 +2405,7 @@ fn equal_rowids_across_days_page_without_gap_or_duplicate() {
 #[test]
 fn a_trace_with_several_matching_spans_appears_once_at_its_newest() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_once",
         vec![
             tspan(1, 1, 10, 11, 0, &r),
@@ -2370,7 +2422,7 @@ fn a_trace_with_several_matching_spans_appears_once_at_its_newest() {
 fn service_and_duration_must_hold_on_the_same_span() {
     let mut slow = tspan(1, 2, 20, 120, 0, &attrs("b"));
     slow.name = "op".into();
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_same_span",
         vec![tspan(1, 1, 10, 15, 0, &attrs("a")), slow],
     );
@@ -2390,7 +2442,7 @@ fn service_and_duration_must_hold_on_the_same_span() {
 #[test]
 fn errors_only_accepts_an_error_on_a_span_outside_the_range() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_error_outside",
         vec![
             tspan(1, 1, 10, 11, 0, &r),
@@ -2410,7 +2462,7 @@ fn errors_only_accepts_an_error_on_a_span_outside_the_range() {
 #[test]
 fn errors_only_rejects_a_trace_without_error_on_every_page() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_error_none",
         vec![
             tspan(1, 1, 30, 31, 0, &r),
@@ -2431,7 +2483,7 @@ fn errors_only_rejects_a_trace_without_error_on_every_page() {
 #[test]
 fn forged_cursors_stay_inside_the_range() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_forged",
         vec![
             tspan(1, 1, 10, 11, 0, &r),
@@ -2460,7 +2512,7 @@ fn forged_cursors_stay_inside_the_range() {
 #[test]
 fn a_row_budget_of_one_still_pages_to_the_end() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_rows",
         vec![
             tspan(1, 1, 10, 11, 0, &r),
@@ -2477,7 +2529,7 @@ fn a_row_budget_of_one_still_pages_to_the_end() {
 #[test]
 fn examined_bytes_end_a_page_after_the_candidate_finishes() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_bytes",
         vec![tspan(1, 1, 10, 11, 0, &r), tspan(2, 1, 20, 21, 0, &r)],
     );
@@ -2507,7 +2559,7 @@ fn x_is(value: &str) -> TraceQuery {
 
 #[test]
 fn an_attribute_must_hold_on_the_same_span_as_the_service() {
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_attr_same_span",
         vec![
             with_x(tspan(1, 1, 10, 11, 0, &attrs("a")), "1"),
@@ -2534,7 +2586,7 @@ fn an_attribute_must_hold_on_the_same_span_as_the_service() {
 #[test]
 fn an_attribute_filter_pages_and_ignores_non_matching_spans_above_the_cursor() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_attr_paging",
         vec![
             Span {
@@ -2553,7 +2605,7 @@ fn an_attribute_filter_pages_and_ignores_non_matching_spans_above_the_cursor() {
 fn a_resource_attribute_is_not_a_span_attribute() {
     let mut resource = vec![kv("x", Some(AnyValue::String("1".into())))];
     resource.push(kv("service.name", Some(AnyValue::String("svc".into()))));
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_attr_resource",
         vec![tspan(1, 1, 10, 11, 0, &Arc::from(resource))],
     );
@@ -2569,7 +2621,7 @@ fn big_x(trace: u8, id: u8, start: u64) -> Span {
 
 #[test]
 fn span_attributes_are_charged_to_the_byte_budget_only_when_filtered() {
-    let (_, store) = trace_store("ts_attr_bytes", vec![big_x(1, 1, 10), big_x(2, 1, 20)]);
+    let (_dir, store) = trace_store("ts_attr_bytes", vec![big_x(1, 1, 10), big_x(2, 1, 20)]);
     let budget = Budget {
         examined_bytes: 5_000,
         ..WIDE
@@ -2588,7 +2640,7 @@ fn span_attributes_are_charged_to_the_byte_budget_only_when_filtered() {
 
 #[test]
 fn the_cursor_lookback_charges_span_attributes_when_filtered() {
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_attr_lookback",
         vec![
             big_x(1, 1, 30),
@@ -2627,7 +2679,7 @@ fn a_trace_bigger_than_the_row_budget_still_progresses() {
         .map(|n| tspan(1, n, u64::from(n), 50, 0, &r))
         .collect();
     spans.push(tspan(2, 1, 0, 1, 0, &r));
-    let (_, store) = trace_store("ts_big", spans);
+    let (_dir, store) = trace_store("ts_big", spans);
     let budget = Budget { rows: 2, ..WIDE };
     let pages = trace_pages(&store, &tquery(0, 100), 10, budget);
     assert_eq!(trace_ids(&pages), [1, 2]);
@@ -2637,7 +2689,7 @@ fn a_trace_bigger_than_the_row_budget_still_progresses() {
 #[test]
 fn cancelling_at_any_point_returns_nothing_or_the_whole_page() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_cancel",
         vec![
             tspan(1, 1, 10, 11, 0, &r),
@@ -2685,7 +2737,7 @@ fn cancelling_at_any_point_returns_nothing_or_the_whole_page() {
 #[test]
 fn summaries_count_spans_of_days_outside_the_range() {
     let r = attrs("svc");
-    let (_, store) = trace_store(
+    let (_dir, store) = trace_store(
         "ts_outside",
         vec![
             tspan(1, 1, 10, 11, 0, &r),
@@ -2899,7 +2951,7 @@ fn first_values(result: &MetricResult) -> Vec<Option<f64>> {
     result.groups[0].values.clone()
 }
 
-fn stored(name: &str, points: Vec<Point>) -> PathBuf {
+fn stored(name: &str, points: Vec<Point>) -> TempDir {
     let dir = temp_dir(name);
     let store = SqliteLogStore::start(&dir).unwrap();
     write_points(&store, points);
@@ -3481,7 +3533,8 @@ fn put_bytes(dir: &Path, file: &str, len: usize) {
 
 #[test]
 fn stored_bytes_counts_owned_files_only() {
-    let store = SqliteStore::open(&temp_dir("stored_bytes_owned")).unwrap();
+    let root = temp_dir("stored_bytes_owned");
+    let store = SqliteStore::open(&root).unwrap();
     let logs = logs_dir(&store);
     put_bytes(&logs, "2026-01-01.sqlite", 10);
     put_bytes(&logs, "2026-01-01.sqlite-wal", 5);
@@ -3498,7 +3551,7 @@ fn stored_bytes_ignores_symlinks_named_like_day_files() {
     let dir = temp_dir("stored_bytes_symlink");
     let store = SqliteStore::open(&dir).unwrap();
     let logs = logs_dir(&store);
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&*dir).unwrap();
     put_bytes(&dir, "external", 1000);
     for name in ["2026-01-01.sqlite", "2026-01-01.sqlite-wal"] {
         std::os::unix::fs::symlink(dir.join("external"), logs.join(name)).unwrap();
@@ -3508,7 +3561,8 @@ fn stored_bytes_ignores_symlinks_named_like_day_files() {
 
 #[test]
 fn stored_bytes_includes_future_days() {
-    let store = SqliteStore::open(&temp_dir("stored_bytes_future")).unwrap();
+    let root = temp_dir("stored_bytes_future");
+    let store = SqliteStore::open(&root).unwrap();
     put_bytes(
         &logs_dir(&store),
         &format!("{}.sqlite", day_name(100_000)),
@@ -3519,7 +3573,8 @@ fn stored_bytes_includes_future_days() {
 
 #[test]
 fn stored_bytes_follows_a_dropped_day() {
-    let mut store = SqliteStore::open(&temp_dir("stored_bytes_drop")).unwrap();
+    let root = temp_dir("stored_bytes_drop");
+    let mut store = SqliteStore::open(&root).unwrap();
     let dir = logs_dir(&store);
     put_bytes(&dir, &format!("{}.sqlite", day_name(1)), 10);
     put_bytes(&dir, &format!("{}.sqlite-wal", day_name(1)), 4);
