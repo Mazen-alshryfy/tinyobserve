@@ -70,6 +70,7 @@ jobs:
           TARGET: ${{ matrix.target }}
       - name: Smoke test under systemd
         run: |
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then systemctl status tinyobserve --no-pager --full || true; sudo journalctl -u tinyobserve --no-pager || true; fi' EXIT
           bin="target/$TARGET/release/tinyobserve"
           sudo install -m0755 "$bin" /usr/bin/tinyobserve
           systemd-analyze verify deploy/tinyobserve.service
@@ -158,9 +159,6 @@ jobs:
           wait_dashboards "$smoke"' | length == 0'
         env:
           TARGET: ${{ matrix.target }}
-      - name: Service log
-        if: failure()
-        run: sudo journalctl -u tinyobserve --no-pager
       - name: Collect the binary
         run: |
           mkdir dist
