@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { parkFirstJson } from "./park.js";
 import { signIn } from "./sign-in.js";
 
 test("show a metric's tags", async ({ page }) => {
@@ -250,4 +251,150 @@ test("a Tag key that contains = is written quoted and filters the chart", async 
   await on.click();
   await expect(page.getByLabel("Attributes")).toHaveValue("");
   await expect(status).toContainText("2 lines,");
+});
+
+test("a chart and tags load replaced by a newer one shows no stale error", async ({ page }) => {
+  await parkFirstJson(page, "/api/metrics/query", "/api/metrics/tags");
+  const calls = { query: 0, tags: 0 };
+  for (const path of ["query", "tags"]) {
+    await page.route(`**/api/metrics/${path}`, (route) =>
+      calls[path]++ === 0 ? route.fulfill({ status: 500, json: { error: "boom" } }) : route.continue(),
+    );
+  }
+  await signIn(page, "/metrics");
+  await expect(page.getByText(/metrics in this time range/)).toBeVisible();
+  await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
+  await page.getByRole("button", { name: "Show chart" }).click();
+  await page.waitForFunction(() => window.parked.length === 2);
+  await page.getByRole("button", { name: "Show chart" }).click();
+
+  const tags = page.getByRole("region", { name: "Tags" });
+  const steps = page.getByRole("status").filter({ hasText: /steps? of/ });
+  await expect(tags).toContainText("Series of checkout.latency");
+  await expect(steps).toBeVisible();
+
+  await page.evaluate(() => (window.release(), Promise.allSettled(window.parked)));
+  await expect(page.getByRole("heading", { name: "Can't load the chart" })).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Can't load the tags" })).toBeHidden();
+  await expect(tags).toContainText("Series of checkout.latency");
+  await expect(steps).toBeVisible();
+});
+
+const QUANTILE_URL = "/metrics?range=1h&name=go_gc_duration_seconds&agg=quantile&quantile=0.9";
+const NO_QUANTILE = "summary has no 0.9 quantile";
+
+test("an Aggregation error that arrives after the Aggregation changed is not shown", async ({ page }) => {
+  await parkFirstJson(page, "/api/metrics/query");
+  await signIn(page, "/metrics");
+  await page.goto(QUANTILE_URL);
+  await page.waitForFunction(() => window.parked.length === 1);
+  const agg = page.getByLabel("Aggregation");
+  await agg.selectOption("p95");
+  const by = page.getByLabel("Group by");
+  await by.focus();
+
+  await page.evaluate(() => (window.release(), Promise.allSettled(window.parked)));
+  await expect(page.getByRole("status").filter({ hasText: "The chart did not load." })).toBeVisible();
+  await expect(page.getByText(NO_QUANTILE)).toBeHidden();
+  await expect(agg).not.toHaveAttribute("aria-invalid");
+  await expect(by).toBeFocused();
+});
+
+test("a field error from a replaced query is not shown", async ({ page }) => {
+  await parkFirstJson(page, "/api/metrics/query");
+  let calls = 0;
+  await page.route("**/api/metrics/query", (route) =>
+    calls++ === 0
+      ? route.fulfill({ status: 400, json: { error: "query produces too many groups, add filters or fewer by labels" } })
+      : route.continue(),
+  );
+  await signIn(page, "/metrics");
+  await expect(page.getByText(/metrics in this time range/)).toBeVisible();
+  await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
+  const by = page.getByLabel("Group by");
+  await by.fill("http.route");
+  const show = page.getByRole("button", { name: "Show chart" });
+  await show.click();
+  await page.waitForFunction(() => window.parked.length === 1);
+  await show.click();
+  const status = page.getByRole("status").filter({ hasText: /steps? of/ });
+  await expect(status).toBeVisible();
+
+  await page.evaluate(() => (window.release(), Promise.allSettled(window.parked)));
+  await expect(page.getByText("More than 100 groups")).toBeHidden();
+  await expect(by).not.toHaveAttribute("aria-invalid");
+  await expect(by).not.toBeFocused();
+  await expect(status).toBeVisible();
+});
+
+test("changing the Metric or Quantile clears the Aggregation error", async ({ page }) => {
+  await signIn(page, "/metrics");
+  const agg = page.getByLabel("Aggregation");
+  const error = page.getByText(NO_QUANTILE);
+
+  await page.goto(QUANTILE_URL);
+  await expect(error).toBeVisible();
+  await page.getByLabel("Quantile", { exact: true }).fill("0.75");
+  await expect(error).toBeHidden();
+  await expect(agg).not.toHaveAttribute("aria-invalid");
+
+  await page.goto(QUANTILE_URL);
+  await expect(error).toBeVisible();
+  await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
+  await expect(error).toBeHidden();
+  await expect(agg).not.toHaveAttribute("aria-invalid");
+});
+
+test("changing the Step or Group by clears its error", async ({ page }) => {
+  await page.route("**/api/metrics/query", (route) =>
+    route.fulfill({ status: 400, json: { error: "query produces too many groups, add filters or fewer by labels" } }),
+  );
+  await signIn(page, "/metrics");
+  await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
+  await page.getByLabel("Time range").selectOption("Last 24 hours");
+  const step = page.getByLabel("Step");
+  await step.selectOption("10 seconds");
+  await page.getByRole("button", { name: "Show chart" }).click();
+  const tooMany = page.getByText("This step gives more than 1,000 points");
+  await expect(tooMany).toBeVisible();
+  await expect(step).toHaveAttribute("aria-invalid", "true");
+  await step.selectOption("1 hour");
+  await expect(tooMany).toBeHidden();
+  await expect(step).not.toHaveAttribute("aria-invalid");
+
+  const by = page.getByLabel("Group by");
+  await by.fill("http.route");
+  await page.getByRole("button", { name: "Show chart" }).click();
+  const groups = page.getByText("More than 100 groups");
+  await expect(groups).toBeVisible();
+  await expect(by).toHaveAttribute("aria-invalid", "true");
+  await by.fill("deployment.environment");
+  await expect(groups).toBeHidden();
+  await expect(by).not.toHaveAttribute("aria-invalid");
+  await expect(by).toHaveAccessibleDescription(
+    "Attribute keys separated by commas, for example http.route, service.name. The chart draws one line per combination of values.",
+  );
+});
+
+test("a Group by error that arrives after the Attributes changed is not shown", async ({ page }) => {
+  await parkFirstJson(page, "/api/metrics/query");
+  await page.route("**/api/metrics/query", (route) =>
+    route.fulfill({ status: 400, json: { error: "query produces too many groups, add filters or fewer by labels" } }),
+  );
+  await signIn(page, "/metrics");
+  await expect(page.getByText(/metrics in this time range/)).toBeVisible();
+  await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
+  const by = page.getByLabel("Group by");
+  await by.fill("http.route");
+  await page.getByRole("button", { name: "Show chart" }).click();
+  await page.waitForFunction(() => window.parked.length === 1);
+  await page.getByText("More filters").click();
+  const attributes = page.getByLabel("Attributes");
+  await attributes.fill("deployment.environment=production");
+
+  await page.evaluate(() => (window.release(), Promise.allSettled(window.parked)));
+  await expect(page.getByRole("status").filter({ hasText: "The chart did not load." })).toBeVisible();
+  await expect(page.getByText("More than 100 groups")).toBeHidden();
+  await expect(by).not.toHaveAttribute("aria-invalid");
+  await expect(attributes).toBeFocused();
 });

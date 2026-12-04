@@ -74,6 +74,8 @@ window.routeTraces = (() => {
     errors.append(check);
 
     const search = Object.assign(el("button", "button-primary", "Search"), { id: "traces-search", type: "submit" });
+    $("attributes-hint").textContent =
+      "One key=value per line, matched on one span. Put a value in quotes to match it as text. Quote a key that contains =, for example \"flag=checkout.v2\"=on.";
     form.append(
       $("range-field"),
       service,
@@ -84,8 +86,6 @@ window.routeTraces = (() => {
       $("more-filters"),
       search,
     );
-    $("attributes-hint").textContent =
-      "One key=value per line, matched on one span. Put a value in quotes to match it as text. Quote a key that contains =, for example \"flag=checkout.v2\"=on.";
 
     const notice = Object.assign(el("div", "notice"), { id: "traces-empty", hidden: true });
     notice.append(el("h2", "", "No traces found"), Object.assign(el("p"), { id: "traces-empty-text" }));
@@ -296,7 +296,11 @@ window.routeTraces = (() => {
         showSignin(flag() ? SESSION_ENDED : "");
         return;
       }
-      if (!response.ok) return fail(await failure(response), more);
+      if (!response.ok) {
+        const sentence = await failure(response);
+        if (!controller.signal.aborted) fail(sentence, more);
+        return;
+      }
       const data = await response.json();
       if (!more) {
         query = body;
@@ -717,7 +721,11 @@ window.routeTraces = (() => {
         showSignin(flag() ? SESSION_ENDED : "");
         return;
       }
-      if (!response.ok) return traceFail(await traceFailure(response), response.status !== 404);
+      if (!response.ok) {
+        const sentence = await traceFailure(response);
+        if (!mine.signal.aborted) traceFail(sentence, response.status !== 404);
+        return;
+      }
       draw(await response.json());
     } catch (err) {
       if (!mine.signal.aborted) traceFail(NETWORK_ERROR, true);

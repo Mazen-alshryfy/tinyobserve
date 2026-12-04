@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { parkFirstJson } from "./park.js";
 import { signIn } from "./sign-in.js";
 
 test("search, expand and page logs", async ({ page }) => {
@@ -123,4 +124,22 @@ test("logs page rows stay readable at 320 px with 200% text", async ({ page }) =
     }),
   );
   expect(sameLine).toEqual([true, true]);
+});
+
+test("a Logs search replaced by a newer one shows no stale error", async ({ page }) => {
+  await parkFirstJson(page, "/api/logs/search");
+  let calls = 0;
+  await page.route("**/api/logs/search", (route) =>
+    calls++ === 1 ? route.fulfill({ status: 500, json: { error: "boom" } }) : route.continue(),
+  );
+  await signIn(page, "/");
+  await page.waitForFunction(() => window.parked.length === 1);
+  await page.getByRole("button", { name: "Search", exact: true }).filter({ visible: true }).click();
+
+  const status = page.getByRole("status").filter({ hasText: "Showing 100 logs" });
+  await expect(status).toBeVisible();
+
+  await page.evaluate(() => (window.release(), Promise.allSettled(window.parked)));
+  await expect(page.getByRole("heading", { name: "The search did not work" }).filter({ visible: true })).toHaveCount(0);
+  await expect(status).toBeVisible();
 });

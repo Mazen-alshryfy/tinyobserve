@@ -618,7 +618,11 @@ async function search(more = false) {
       return;
     }
     showView("logs");
-    if (!response.ok) return showError(await failure(response), more);
+    if (!response.ok) {
+      const sentence = await failure(response);
+      if (!controller.signal.aborted) showError(sentence, more);
+      return;
+    }
     const data = await response.json();
     if (!more) {
       state.query = body;
