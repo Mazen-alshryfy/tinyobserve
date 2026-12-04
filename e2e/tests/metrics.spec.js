@@ -65,6 +65,38 @@ test("restore the URL and cap the lines", async ({ page }) => {
   await expect(extra).not.toBeChecked();
 });
 
+test("a chart redrawn mid-press leaves no mouseup listener behind", async ({ page }) => {
+  await signIn(page, "/metrics");
+  await page.goto("/metrics?range=1h&name=queue.depth&agg=max&by=queue");
+  const chart = page.getByRole("img", { name: /Chart of queue\.depth/ });
+  await expect(chart).toBeVisible();
+
+  const cdp = await page.context().newCDPSession(page);
+  const mouseups = async () => {
+    const { result } = await cdp.send("Runtime.evaluate", { expression: "document", objectGroup: "listeners" });
+    const { listeners } = await cdp.send("DOMDebugger.getEventListeners", { objectId: result.objectId, depth: 0 });
+    await cdp.send("Runtime.releaseObjectGroup", { objectGroup: "listeners" });
+    return listeners.filter((l) => l.type === "mouseup").length;
+  };
+
+  const before = await mouseups();
+  await chart.hover({ position: { x: 200, y: 60 } });
+  await page.mouse.down();
+  await expect.poll(mouseups).toBe(before + 1);
+
+  await page.getByText("Show data as a table").press("Enter");
+  await expect(page.getByRole("region", { name: "Data table" }).getByRole("table")).toBeVisible();
+  await expect.poll(mouseups).toBe(before);
+  await page.mouse.up();
+  await expect.poll(mouseups).toBe(before);
+
+  await chart.hover({ position: { x: 200, y: 60 } });
+  await page.mouse.down();
+  await expect.poll(mouseups).toBe(before + 1);
+  await page.mouse.up();
+  await expect.poll(mouseups).toBe(before);
+});
+
 test("chart a summary by quantile and rate", async ({ page }) => {
   await signIn(page, "/metrics");
   await page.getByText(/metrics in this time range/).click();
