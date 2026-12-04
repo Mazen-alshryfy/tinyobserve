@@ -59,3 +59,4 @@ shellcheck scripts/*.sh
 
 - Conventional Commits: `type(scope): lowercase imperative summary`, with types feat, fix, test, docs, refactor, ci, chore.
 - PR bodies have the sections `## Problem`, `## Behaviour` and `## Validation`.
+- A change operators must act on when they upgrade carries a `BREAKING CHANGE:` footer. That footer appears in the release notes, which git-cliff generates from `cliff.toml`.
