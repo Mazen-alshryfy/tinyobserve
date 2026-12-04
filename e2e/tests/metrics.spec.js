@@ -262,6 +262,7 @@ test("a chart and tags load replaced by a newer one shows no stale error", async
     );
   }
   await signIn(page, "/metrics");
+  await expect(page.getByText(/metrics in this time range/)).toBeVisible();
   await page.getByLabel("Metric", { exact: true }).fill("checkout.latency");
   await page.getByRole("button", { name: "Show chart" }).click();
   await page.waitForFunction(() => window.parked.length === 2);

@@ -7,7 +7,7 @@ export function parkFirstJson(page, ...paths) {
     window.release = () => releases.forEach((go) => go());
     Response.prototype.json = function () {
       const path = paths.find((p) => this.url.endsWith(p));
-      if (!path || seen.has(path)) return json.call(this);
+      if (!path || this.ok || seen.has(path)) return json.call(this);
       seen.add(path);
       const read = new Promise((go) => releases.push(go)).then(() => json.call(this));
       window.parked.push(read);
