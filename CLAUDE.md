@@ -4,7 +4,7 @@ Domain words are defined in CONTEXT.md. Use its capitalised terms in code, docs 
 
 ## Gate
 
-These are the `check` job of .github/workflows/ci.yml, in order, plus the `shellcheck` job. ci.yml is the authority if they drift. Run all of them before handing off.
+These are the `check` job of .github/workflows/ci.yml, in order, plus the `shellcheck` job and the `e2e` job. ci.yml is the authority if they drift. Run all of them before handing off.
 
 ```
 cargo fmt --all --check
@@ -19,15 +19,17 @@ cargo test -p tinyobserve --features fault-injection --locked --test ingest --te
 cargo build -p tinyobserve --release --features fault-injection --locked
 docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.12.0 scripts/*.sh
 docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12
+E2E_USER="$(id -u):$(id -g)" docker compose -f e2e/compose.yaml up --build --exit-code-from playwright
 ```
 
-The last two lines run the shellcheck job and lint the workflows in their upstream images, so neither tool needs installing.
+The shellcheck and actionlint lines run in their upstream images, so neither tool needs installing. The last line builds tinyobserve from the release Dockerfile and runs the browser tests, so it needs only Docker.
 
 `ui` is the default feature and serves the web UI. Cfg-gated code must pass with default features, `--no-default-features` and `fault-injection`.
 
 ## CI-only jobs
 
-- ci.yml `e2e` runs Playwright Chromium against the `ui` build. Run it locally in the Playwright container with the commands in e2e/README.md. Tests live in e2e/tests/ (ADR 0020).
+- ci.yml `e2e` runs Playwright in the official image against tinyobserve built from the release Dockerfile. Locally and in CI it is the compose command in the Gate (ADR 0020, ADR 0025). Tests live in e2e/tests/.
+- To update a PR that is behind main, run `gh pr update-branch <number>`. GitHub signs that merge commit, so it meets the signed-commit rule.
 - release.yml jobs run on pull requests that touch Dockerfile, deploy/, crates/, Cargo files or the workflow itself. They cannot run locally: `build` step "Smoke test under systemd", `smoke-deb` step "Install, upgrade, remove and purge", `image` step "Smoke test the container and the Compose example".
 
 ## Reload and startup changes

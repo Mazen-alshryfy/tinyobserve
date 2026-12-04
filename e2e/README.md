@@ -1,18 +1,19 @@
-Browser tests for the UI. Test toolchain only, nothing here ships (ADR 0020).
+Browser tests for the UI. Test toolchain only, nothing here ships (ADR 0020, ADR 0025).
 
-Run them in the official Playwright image, so the host needs no browser libraries. From the repository root of a Linux x86-64 checkout:
+From the repository root, with only Docker installed:
 
-    cargo build -p tinyobserve --locked --bin tinyobserve --example seed &&
-      docker run --rm --init --ipc=host --user "$(id -u):$(id -g)" -e HOME=/tmp -e CI=true \
-        -v "$PWD:/work" -w /work/e2e mcr.microsoft.com/playwright:v1.65.2-noble \
-        sh -c 'npm ci && npx playwright test'
+    E2E_USER="$(id -u):$(id -g)" docker compose -f e2e/compose.yaml up --build --exit-code-from playwright
 
-The image tag must match `@playwright/test` in package.json. Bump both together. The image already has the browser, so there is no `playwright install` step.
+This builds tinyobserve from the release Dockerfile, starts it, and runs the suite in the official Playwright image. The exit code is the suite's.
 
-The binaries are built on the host and run in the image, which is Ubuntu 24.04 with glibc 2.39. A host with a newer glibc can build binaries that the image cannot run. If that happens, build them in a Linux container with glibc 2.39 or older, into the same target/debug paths.
+- `E2E_USER` keeps node_modules and test-results owned by you. Compose cannot run `id` itself.
+- `--build` rebuilds the image, so an edit to the source or to crates/telemetry-ui/assets is picked up.
+- The Playwright image tag in compose.yaml must match `@playwright/test` in package.json. CI checks it. Bump both together.
 
-The suite serves the built `target/debug/tinyobserve`, which embeds the UI assets when it is compiled. After you edit a file in crates/telemetry-ui/assets, rerun the `cargo build` line, or the suite still sees the old asset.
+Clean up with the same prefix, because Compose reads `E2E_USER` for every command:
 
-To take a screenshot of a tinyobserve that runs on the host, use a separate `docker run` of the same image with `--network host`, so that `127.0.0.1` reaches the host. Do not add it to the test command: the suite starts its own tinyobserve on port 18080.
+    E2E_USER="$(id -u):$(id -g)" docker compose -f e2e/compose.yaml down
 
-`--user` keeps node_modules, .data and test-results owned by you with rootful Docker. `HOME=/tmp` gives npm a writable cache. `CI=true` makes the run reject `test.only`, as CI does.
+To run stacks from several worktrees at once, add `-p <name>` after `docker compose`, for example `-p e2e-$(basename "$PWD")`. Nothing is published on the host, so the stacks do not collide on ports.
+
+tinyobserve is reachable only on the Compose network, at http://tinyobserve:18080. Its data directory is a tmpfs, so each run starts empty. The first test seeds it over OTLP.
