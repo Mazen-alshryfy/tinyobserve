@@ -263,7 +263,7 @@ impl SqliteStore {
                             return empty();
                         }
                         count_row(&mut rows_read, max_rows)?;
-                        feed_point(&mut aggregator, *id, kinds[id], row)?;
+                        feed_point(&mut aggregator, &query.name, *id, kinds[id], row)?;
                         if aggregator.has_baseline(*id) {
                             break;
                         }
@@ -298,7 +298,7 @@ impl SqliteStore {
                         return empty();
                     }
                     count_row(&mut rows_read, max_rows)?;
-                    feed_point(&mut aggregator, id, kinds[&id], row)?;
+                    feed_point(&mut aggregator, &query.name, id, kinds[&id], row)?;
                 }
             }
         }
@@ -948,11 +948,12 @@ pub(crate) fn kind_from_sql(
 /// A row of `SELECT time, start_time, flags, value FROM points`.
 fn feed_point(
     aggregator: &mut Aggregator,
+    name: &str,
     id: u64,
     kind: MetricKind,
     row: &rusqlite::Row<'_>,
 ) -> Result<(), Error> {
-    let value = read_value(kind, row.get::<_, rusqlite::types::Value>(3)?)?;
+    let value = read_value(name, kind, row.get::<_, rusqlite::types::Value>(3)?)?;
     aggregator.point(
         id,
         u64::try_from(row.get::<_, i64>(1)?)?,

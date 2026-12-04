@@ -2020,6 +2020,42 @@ fn corrupt_histogram_buckets_fail_the_read() {
 }
 
 #[test]
+fn mismatched_histogram_bucket_counts_fail_read_and_aggregation() {
+    let point = metric(
+        "m",
+        10,
+        &attrs("svc"),
+        PointValue::Histogram {
+            histogram: telemetry::Histogram {
+                count: 3,
+                sum: None,
+                min: None,
+                max: None,
+                bucket_counts: vec![1, 2],
+                explicit_bounds: vec![0.5, 1.5],
+            },
+            temporality: Temporality::Delta,
+        },
+    );
+    let dir = stored("metric_hist_mismatched_buckets", vec![point]);
+    let scan_err = SqliteStore::open(&dir)
+        .unwrap()
+        .scan_metrics(0..100)
+        .unwrap_err();
+    assert!(
+        scan_err.to_string().contains("`m`"),
+        "error should name metric: {scan_err}"
+    );
+    assert!(
+        scan_err.to_string().contains("2 bucket counts for 2 bounds"),
+        "unexpected error: {scan_err}"
+    );
+    let query = metric_query(0, 100, 100, telemetry::Aggregation::P95);
+    let agg_err = aggregate(&dir, &query, 100).unwrap_err();
+    assert_eq!(agg_err.to_string(), scan_err.to_string());
+}
+
+#[test]
 fn batch_across_midnight_writes_a_series_in_each_day() {
     let dir = temp_dir("metric_midnight");
     let store = SqliteLogStore::start(&dir).unwrap();

@@ -212,6 +212,7 @@ pub(crate) fn value_to_sql(value: &PointValue) -> rusqlite::types::Value {
 }
 
 pub(crate) fn read_value(
+    name: &str,
     kind: MetricKind,
     value: rusqlite::types::Value,
 ) -> Result<PointValue, Error> {
@@ -237,6 +238,14 @@ pub(crate) fn read_value(
                 return Err(corrupt("value"));
             };
             let histogram = wire::Histogram::decode(blob.as_slice())?;
+            if histogram.explicit_bounds.len().checked_add(1) != Some(histogram.bucket_counts.len())
+            {
+                return Err(corrupt(&format!(
+                    "histogram `{name}` has {} bucket counts for {} bounds",
+                    histogram.bucket_counts.len(),
+                    histogram.explicit_bounds.len(),
+                )));
+            }
             PointValue::Histogram {
                 histogram: telemetry::Histogram {
                     count: histogram.count,
@@ -268,11 +277,12 @@ pub(crate) fn read_value(
 }
 
 pub(crate) fn read_point(row: &rusqlite::Row<'_>) -> Result<Point, Error> {
+    let name = row.get::<_, String>(0)?;
     let temporality = temporality_from_sql(row.get(4)?)?;
     let kind = kind_from_sql(row.get(2)?, row.get(3)?, temporality)?;
-    let value = read_value(kind, row.get(10)?)?;
+    let value = read_value(&name, kind, row.get(10)?)?;
     Ok(Point {
-        name: row.get::<_, String>(0)?.into(),
+        name: name.into(),
         unit: row.get::<_, String>(1)?.into(),
         resource_attributes: Arc::from(decode_attributes(&row.get::<_, Vec<u8>>(5)?)?),
         attributes: decode_attributes(&row.get::<_, Vec<u8>>(6)?)?,
