@@ -35,7 +35,7 @@ window.routeMetrics = (() => {
   ];
 
   const FIELDS = ["name", "agg", "quantile", "step", "by"];
-  const snapshot = () => [...FIELDS, "attributes", "range", "from", "to"].map((id) => $(id).value).join("\n");
+  const snapshot = () => [...FIELDS, "attributes", "range", ...($("range").value === "custom" ? ["from", "to"] : [])].map((id) => $(id).value).join("\n");
 
   function hint(input, text) {
     const note = $(input.id + "-hint");
