@@ -192,7 +192,7 @@ The Panel is the unit of loading, error and retry, because it is one query. The 
 ```
 
 - Card: the existing `section.panel` (border, `--radius`, `--space-3` padding, `--color-bg`), `<h2>` title, the same loading text, notice and error panel.
-- Tiles: a `<ul class="tiles">` in place of the chart box, `display: flex; flex-wrap: wrap; gap: var(--space-2)`. One `<li class="tile">` per Group, in the order the API returns them: `flex: 1 1 8rem; min-width: 0`, padding `--space-2` `--space-3`, `--radius`, `--color-surface` background, a flex column with gap `--space-1`.
+- Tiles: a `<ul class="tiles">` in place of the chart box, `display: flex; flex-wrap: wrap; gap: var(--space-2)`. One `<li class="tile">` per Group, in the order the API returns them (a Panel with thresholds puts the worst first, see "Worst tiles first"): `flex: 1 1 8rem; min-width: 0`, padding `--space-2` `--space-3`, `--radius`, `--color-surface` background, a flex column with gap `--space-1`.
 - Group label, only when `by` is set: the chart legend's group name (`key=value, key=value`, `(none)` for a null) in a `<span class="tile-label">`, `--font-mono`, `--text-small`, `--color-text-muted`, `overflow-wrap: anywhere`. Without `by` there is one tile and no label: the `<h2>` names it.
 - Value: one `<p class="tile-value">` holding the number in `--text-value`, `--weight-bold`, `--color-text`, then a space, then the unit in a `<span>` at `--text-base`, `--color-text-muted`. It is one text run, so it reads as "1234 requests". It may wrap between number and unit; the unit uses `overflow-wrap: anywhere`.
 - All Groups show. The API caps a Query at 100 Groups, and the Panel author chose the `by`.
@@ -431,6 +431,24 @@ Hints for the architect: `Panel::Value` and `validate_dashboards` in `telemetry`
 2. Not blocking. Levels compare the raw value, so with `critical = 1` a value of `0.9996` shows `1` but is OK. Proposed: keep the raw comparison, it is the true value.
 3. Not blocking. The tile does not show the limits. A hint like "Critical at 1 s or more" would help a new reader but adds text to every tile. Proposed: leave it out.
 4. Not blocking. "OK" shows on every tile that has thresholds. Proposed: keep it, so "has thresholds and is fine" differs from "has no thresholds".
+
+## Worst tiles first
+
+Story #199. In a value Panel with `thresholds`, the tiles are ordered by level: Critical, then Warning, then OK, then tiles with no level (a `null` value, "No data"). Inside one level, tiles keep the order the API returns them (first seen). It is a stable sort, so the same data gives the same order on every load.
+
+- The level is the one from "Semantics" in "Thresholds on value tiles". With thresholds, every tile with a value has a level, so "no level" means a `null` value only.
+- A Panel without `thresholds` keeps the API order. Its tiles have no level, so the same stable sort leaves them as they are. A Panel without `by` has one tile, so nothing moves.
+- A tile can move to another place after a range change or Update charts, when its level changes. That is the point of the story. No animation, no highlight on the moved tile.
+- Accessibility: the DOM order is the visual order, so a screen reader reads the worst tile first. No `order` or `flex-direction` CSS: sort the elements. Tiles hold no control, so a move never takes focus away. No new announcement: the status line already gives the Critical and Warning counts once per load.
+- No new token, class or copy.
+
+UI acceptance criteria:
+
+1. A grouped Panel with `warn = 0.5`, `critical = 1` and Groups in API order `a=0.4`, `b=null`, `c=3`, `d=0.6`, `e=2` shows `c`, `e`, `d`, `a`, `b`.
+2. A grouped Panel without `thresholds` shows its tiles in API order.
+3. The same order is in the DOM, not only on screen.
+
+Open question: not blocking. Inside a level, the tiles keep the API order, not the worst value first (for example the highest latency first). Proposed: keep the API order, which is stable from one load to the next. Sort by value later if operators ask.
 
 ## Page states
 

@@ -62,3 +62,18 @@ test("Open in Logs keeps every attribute filter", async ({ page }) => {
   await page.reload();
   await expect(page.getByRole("status")).toContainText("Showing 3 logs");
 });
+
+test("a value Panel puts the worst tiles first", async ({ page }) => {
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Queues/ }).click();
+  const labels = (title) =>
+    page.getByRole("region", { name: title, exact: true }).getByRole("listitem").getByText(/^queue=q\d$/);
+
+  // The API order follows the hashed Series id.
+  await expect(labels("Queue depth")).toHaveText([
+    "queue=q8", "queue=q9", "queue=q2", "queue=q3", "queue=q1", "queue=q6", "queue=q7", "queue=q4", "queue=q5",
+  ]);
+  await expect(labels("Queue depth by level")).toHaveText([
+    "queue=q8", "queue=q9", "queue=q7", "queue=q6", "queue=q4", "queue=q5", "queue=q2", "queue=q3", "queue=q1",
+  ]);
+});
