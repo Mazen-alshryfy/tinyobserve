@@ -69,7 +69,7 @@ function logsFor(now, env, parity) {
   const records = [];
   for (let i = 1n; i <= 150n; i++) {
     if (i % 2n !== BigInt(parity)) continue;
-    const time = now - MIN - (150n - i) * 20n * SEC;
+    const time = now - MIN - (150n - i) * 5n * SEC;
     records.push(logRecord(time, 9, "INFO", `order ${i} placed`, []));
   }
   const error = (n, body, flag, extra = []) =>

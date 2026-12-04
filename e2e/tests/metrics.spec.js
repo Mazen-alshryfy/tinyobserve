@@ -67,18 +67,34 @@ test("restore the URL and cap the lines", async ({ page }) => {
 });
 
 test("a chart redrawn mid-press leaves no mouseup listener behind", async ({ page }) => {
+  // Counts document mouseup listeners added through addEventListener (no once/AbortSignal
+  // tracking; uPlot uses neither).
+  await page.addInitScript(() => {
+    const live = new Map();
+    const capture = (o) => (typeof o === "boolean" ? o : !!o?.capture);
+    const { addEventListener: add, removeEventListener: remove } = EventTarget.prototype;
+    EventTarget.prototype.addEventListener = function (type, cb, opts) {
+      add.apply(this, arguments);
+      if (this === document && type === "mouseup" && cb) {
+        if (!live.has(cb)) live.set(cb, new Set());
+        live.get(cb).add(capture(opts));
+      }
+    };
+    EventTarget.prototype.removeEventListener = function (type, cb, opts) {
+      remove.apply(this, arguments);
+      if (this === document && type === "mouseup" && cb && live.has(cb)) {
+        live.get(cb).delete(capture(opts));
+        if (!live.get(cb).size) live.delete(cb);
+      }
+    };
+    window.mouseups = () => [...live.values()].reduce((n, s) => n + s.size, 0);
+  });
   await signIn(page, "/metrics");
   await page.goto("/metrics?range=1h&name=queue.depth&agg=max&by=queue");
   const chart = page.getByRole("img", { name: /Chart of queue\.depth/ });
   await expect(chart).toBeVisible();
 
-  const cdp = await page.context().newCDPSession(page);
-  const mouseups = async () => {
-    const { result } = await cdp.send("Runtime.evaluate", { expression: "document", objectGroup: "listeners" });
-    const { listeners } = await cdp.send("DOMDebugger.getEventListeners", { objectId: result.objectId, depth: 0 });
-    await cdp.send("Runtime.releaseObjectGroup", { objectGroup: "listeners" });
-    return listeners.filter((l) => l.type === "mouseup").length;
-  };
+  const mouseups = () => page.evaluate(() => window.mouseups());
 
   const before = await mouseups();
   await chart.hover({ position: { x: 200, y: 60 } });

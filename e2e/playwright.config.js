@@ -20,5 +20,11 @@ export default defineConfig({
       dependencies: ["seed"],
       testIgnore: ["seed.setup.js", "collector.spec.js", "mcp.spec.js"],
     },
+    {
+      name: "firefox",
+      use: { ...devices["Desktop Firefox"] },
+      dependencies: ["seed"],
+      testIgnore: ["seed.setup.js", "collector.spec.js", "mcp.spec.js"],
+    },
   ],
 });
