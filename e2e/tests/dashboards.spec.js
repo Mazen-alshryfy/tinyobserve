@@ -157,6 +157,22 @@ test("a failed or empty Panel keeps its height through Try again", async ({ page
   expect((await series.boundingBox()).height).toBeCloseTo(height, 0);
 });
 
+test("logs Panel times follow a resize", async ({ page }) => {
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Checkout/ }).click();
+  const lines = page.getByRole("region", { name: "Checkout errors" }).getByRole("list", { name: "Log lines, newest first" });
+  await expect(lines).toContainText("payment declined (production)");
+  const time = lines.locator("time").first();
+  await expect(time).toHaveText(/^\d{4}-/);
+
+  await page.setViewportSize({ width: 320, height: 720 });
+  await expect(time).toHaveText(/^(\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\.\d{3}$/);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect(time).toHaveText(/^\d{4}-/);
+});
+
 test("a Dashboard with no Panels shows no range form", async ({ page }) => {
   await signIn(page, "/dashboards");
   await page.getByRole("link", { name: /Empty/ }).click();

@@ -660,7 +660,7 @@ function moveFields() {
 }
 
 window.matchMedia("(min-width: 48rem)").addEventListener("change", () => {
-  for (const time of $("logs").querySelectorAll("time")) time.textContent = rowTime(new Date(time.dateTime));
+  for (const time of document.querySelectorAll(".logs time")) time.textContent = rowTime(new Date(time.dateTime));
 });
 $("tz-name").textContent = TZ;
 $("signin-form").addEventListener("submit", signIn);
