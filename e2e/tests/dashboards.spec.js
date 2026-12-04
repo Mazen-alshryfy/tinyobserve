@@ -200,3 +200,21 @@ test("a Dashboard with no Panels shows no range form", async ({ page }) => {
   await page.getByRole("link", { name: /Checkout/ }).click();
   await expect(page.getByRole("button", { name: "Update charts" })).toBeVisible();
 });
+
+test("value cards on one line have the same height", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Go runtime/ }).click();
+  const a = page.getByRole("region", { name: "go_gc_duration_seconds, quantile 0.75" });
+  const b = page.getByRole("region", { name: "GC pause, p75" });
+  await expect(a.getByRole("listitem")).toContainText("0.003");
+  await expect(b.getByRole("listitem")).toContainText("OK");
+
+  const [ra, rb] = await page.evaluate(
+    ([x, y]) => [x, y].map((el) => el.getBoundingClientRect().toJSON()),
+    [await a.elementHandle(), await b.elementHandle()],
+  );
+  expect(rb.x).toBeGreaterThanOrEqual(ra.x + ra.width);
+  expect(Math.abs(ra.y - rb.y)).toBeLessThanOrEqual(1);
+  expect(Math.abs(ra.height - rb.height)).toBeLessThanOrEqual(1);
+});

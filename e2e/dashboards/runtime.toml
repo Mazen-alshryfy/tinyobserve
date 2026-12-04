@@ -7,3 +7,15 @@ kind = "value"
 [panels.query]
 metric = "go_gc_duration_seconds"
 aggregation = { quantile = 0.75 }
+
+[[panels]]
+kind = "value"
+title = "GC pause, p75"
+
+[panels.query]
+metric = "go_gc_duration_seconds"
+aggregation = { quantile = 0.75 }
+
+[panels.thresholds]
+warn = 1
+critical = 2
