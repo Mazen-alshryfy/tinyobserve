@@ -42,7 +42,7 @@ struct Server {
     data_dir: PathBuf,
     #[cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
     lines: Receiver<String>,
-    // Last, so the folder is removed only after the process is killed.
+    // Last, so the folder is removed only after the process has stopped.
     _dir: common::Tree,
 }
 
@@ -66,9 +66,12 @@ impl Server {
 
     fn restart_with_cap(self, disk_cap_percent: u8) -> Self {
         let Self {
-            child, _dir: dir, ..
+            mut child,
+            _dir: dir,
+            ..
         } = self;
-        drop(child);
+        let _ = child.kill();
+        let _ = child.wait();
         Self::launch_with_env(dir, LONG_TIMEOUT_SECS, disk_cap_percent, &[])
     }
 
@@ -148,27 +151,24 @@ impl Server {
         fs::read_dir(self.data_dir.join("logs")).unwrap().count()
     }
 
-    fn stored_points(mut self) -> Vec<telemetry::Point> {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
+    fn stored_points(self) -> Vec<telemetry::Point> {
+        drop(self.child);
         SqliteStore::open(&self.data_dir)
             .unwrap()
             .scan_metrics(0..i64::MAX as u64 + 1)
             .unwrap()
     }
 
-    fn stored_spans(mut self, trace_id: &[u8]) -> Vec<telemetry::Span> {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
+    fn stored_spans(self, trace_id: &[u8]) -> Vec<telemetry::Span> {
+        drop(self.child);
         SqliteStore::open(&self.data_dir)
             .unwrap()
             .scan_trace(trace_id)
             .unwrap()
     }
 
-    fn stored(mut self) -> Vec<telemetry::LogRecord> {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
+    fn stored(self) -> Vec<telemetry::LogRecord> {
+        drop(self.child);
         SqliteStore::open(&self.data_dir)
             .unwrap()
             .scan(0..i64::MAX as u64)

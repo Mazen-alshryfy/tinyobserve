@@ -2,10 +2,15 @@
 set -euo pipefail
 
 # Workspace line coverage floor in percent. Only ever raise it.
-floor=95
+floor=96
 
 cd "$(dirname "$0")/.."
-cargo llvm-cov --workspace --locked
+# Merges the Gate's default, no-default-features and fault-injection runs so cfg-gated code counts.
+cargo llvm-cov clean --workspace
+cargo llvm-cov --no-report --workspace --locked
+cargo llvm-cov --no-report -p tinyobserve --no-default-features --locked
+cargo llvm-cov --no-report -p tinyobserve --features fault-injection --locked --test ingest --test alerting
+cargo llvm-cov report
 measured=$(cargo llvm-cov report --json --summary-only | jq -e '.data[0].totals.lines.percent | numbers')
 shown=$(awk -v m="$measured" 'BEGIN { printf "%.2f", int(m * 100) / 100 }')
 below=$(awk -v m="$measured" -v f="$floor" 'BEGIN { print (m < f) }')

@@ -26,7 +26,7 @@ struct Server {
     child: common::KillOnDrop,
     ingest: SocketAddr,
     api: SocketAddr,
-    // Last, so the folder is removed only after the process is killed.
+    // Last, so the folder is removed only after the process has stopped.
     _dir: common::Tree,
 }
 
@@ -37,9 +37,12 @@ impl Server {
 
     fn restart(self) -> Self {
         let Self {
-            child, _dir: dir, ..
+            mut child,
+            _dir: dir,
+            ..
         } = self;
-        drop(child);
+        let _ = child.kill();
+        let _ = child.wait();
         Self::launch(dir)
     }
 
