@@ -207,6 +207,7 @@ The Panel is the unit of loading, error and retry, because it is one query. The 
 
 - A run of consecutive `value` Panels, in config order, goes into one `<div class="tile-row">` grid child with `grid-column: 1 / -1`, `display: flex; flex-wrap: wrap; gap: var(--space-3)`, and `--space-4` from `48rem` up to match the grid gap. A `timeseries` Panel between two runs splits them into two rows.
 - Each value card is a flex item, `flex: 1 1 14rem; min-width: 0`.
+- Cards on the same flex line have the same height: `.tile-row` keeps the default `align-items: stretch` (no `flex-start`), and the card's own `align-content: start` keeps its title and tiles at the top. See "Panel alignment".
 - Wide (48rem and up): cards sit side by side, several per row, and wrap. A lone card stretches to the row width, its number on the left.
 - Narrow (below 48rem): at 320 px each card takes the full width; from about 30rem two fit. Tiles inside a card wrap the same way. 200% zoom gives the narrow layout.
 
@@ -214,8 +215,8 @@ The Panel is the unit of loading, error and retry, because it is one query. The 
 wide:
 | +-- Errors -------+ +-- p95 latency ------------------+ +-- Up ---+ |
 | | [ 42 requests ] | | [route=/orders] [route=/cart]   | | [ 1 ]   | |
-| +-----------------+ | [ 1.18 s      ] [ 0.4 s       ] | +---------+ |
-|                     +---------------------------------+             |
+| |                 | | [ 1.18 s      ] [ 0.4 s       ] | |         | |
+| +-----------------+ +---------------------------------+ +---------+ |
 | +-- Request rate (timeseries) ---+ +-- Latency (timeseries) ---+    |
 ```
 
@@ -336,7 +337,7 @@ The browser compares the raw value of each tile, not the rounded number it shows
 || Critical                 |   level label
 || 1.18 s                   |   number, then unit
 +---------------------------+
- ^ bar: inset 0.25rem on the left, in the level colour
+ ^ bar: 0.25rem on the left, in the level colour, clipped by the tile's rounded corners
 ```
 
 | State | Class on `li.tile` | Level label | Bar |
@@ -347,7 +348,7 @@ The browser compares the raw value of each tile, not the rounded number it shows
 | Critical | `tile-critical` | "Critical" in `--color-sev-error` | `--color-sev-error` |
 
 - Level label: `<span class="tile-level">` after the group label and before the value, `--text-small`, `--weight-bold`, `--font-sans`, sentence case. It is real text, not an icon, so the README rule "text labels instead of icons" holds.
-- Bar: `box-shadow: inset var(--space-1) 0 0 <level token>` on the tile. A box shadow takes no space, so neutral and level tiles keep the same padding and their numbers line up. Do not give neutral tiles a transparent border: forced colours would paint it.
+- Bar: painted in the tile's own background, `background: linear-gradient(90deg, var(--level) var(--space-1), var(--color-surface) 0)` on the level classes. It takes no space, so neutral and level tiles keep the same padding and their numbers line up. Do not use an inset `box-shadow`: at the rounded corners the browser anti-aliases the background and the shadow separately, and the surface colour shows as a faint hairline outside the bar (#200). Do not give neutral tiles a transparent border: forced colours would paint it.
 - The number and unit keep `--color-text` and `--color-text-muted`. Only the label and the bar carry colour, so the number keeps its 15.2 / 13.3 contrast.
 - The tile background stays `--color-surface` in every state. No tinted backgrounds, which would need their own contrast pairs.
 - Loading, error and no-data states of the card are unchanged. On a range change the old tiles keep their level at `opacity: 0.6` until the new values replace them.
@@ -368,7 +369,7 @@ Measured with WCAG 2.1 relative luminance against `--color-surface` (`#f3f4f6` l
 
 ### Forced colours and high contrast
 
-- With `forced-colors: active` (Windows high contrast), the browser drops the box shadow and paints the label in the system text colour. The level stays readable from the label text alone. No `forced-colors` rule is needed and none is added.
+- With `forced-colors: active` (Windows high contrast), the browser drops the gradient bar (forced colours keep only `url()` background images) and paints the label in the system text colour. The level stays readable from the label text alone. No `forced-colors` rule is needed and none is added.
 - Do not set `forced-color-adjust: none` on tiles.
 
 ### Accessibility
@@ -578,6 +579,26 @@ Hints for the architect to verify:
 2. Not blocking. A Panel `title` in the config is assumed; without it the heading falls back to "{metric}, {aggregation}". Should `title` be required?
 3. Not blocking. The default `range` is assumed to be one of the picker presets. A free duration like `2h` would need a new picker option.
 
+## Panel alignment (#200)
+
+Three cosmetic rules, found in the reviews of #184 and #185. Layout by kind does not change.
+
+| Defect | Root cause | Rule | Smallest change |
+|---|---|---|---|
+| Value cards side by side have different heights | `.tile-row` in `dashboards.css` sets `align-items: flex-start`, so each card is only as tall as its tiles | Cards on one flex line stretch to the tallest; content stays top-aligned through `.panel { align-content: start }` | Delete `align-items: flex-start;` from `.tile-row` (saves bytes) |
+| Faint hairline at the rounded corners of a tile with thresholds | `:is(.tile-ok, .tile-warn, .tile-critical)` paints the bar as `box-shadow: inset`; the shadow and the `--color-surface` background are anti-aliased separately along the `--radius` curve, so the surface colour bleeds out | The bar is one layer with the background, so a single clip edge | Replace the `box-shadow` with `background: linear-gradient(90deg, var(--level) var(--space-1), var(--color-surface) 0)` (about +30 B) |
+| Log times keep the wide format after a resize to narrow | `rowTime()` in `app.js` picks the format at render time; the `matchMedia("(min-width: 48rem)")` change listener rewrites only `$("logs")`, the logs page list, not Logs Panels | Every `<time>` built by `row()` follows the `48rem` breakpoint live | None: shipped with #189, see "Logs Panel time after a resize" |
+
+No new tokens, no `style=`, no change to loading or skeleton states. Net cost to `dashboards.js` + `dashboards.css`: about 11 B.
+
+States to check:
+
+- 1280 px, light and dark: a row of value Panels where one has a `by` group (two tiles) and one has a single tile. Both cards have the same outer height; titles and tiles sit at the top; empty space is at the bottom of the shorter card. A lone card on a wrapped line keeps its own height.
+- 1280 px: a tile in each of OK, Warning and Critical. Zoom to 400% on a corner: the bar meets the rounded edge with no lighter or darker line between bar and edge. Neutral tiles look unchanged and numbers in neutral and level tiles line up.
+- 1280 px, then resize to 320 px without reloading: Logs Panel times change from `YYYY-MM-DD HH:MM:SS.mmm` to `HH:MM:SS.mmm` (today) or `MM-DD HH:MM:SS.mmm`, and back on widening. The logs page still does the same.
+- 320 px: value cards are full width, one per line, so equal height does not apply; no hairline on tiles; log times in the narrow format on first load.
+- Forced colours: no bar, level label readable, as before.
+
 ## Out of scope
 
 Thresholds on `timeseries` Panels, the Variable (#186, see "Variable" below), auto-refresh, editing in the browser, a layout setting, and a link from a Panel to the metrics page with its Query filled in. The layout leaves room for full-width Panels and a Variable control in the range row. The `logs` Panel is specified below (story #184).
@@ -658,7 +679,7 @@ Narrow (below 48rem):
 One row per log, built by `row(log)` from `app.js`, with the logs page look and behavior:
 
 1. Chevron, `aria-hidden`, "▸" closed and "▾" open, `--color-text-muted`.
-2. Time, `<time datetime>` in local time: `YYYY-MM-DD HH:MM:SS.mmm` wide; `HH:MM:SS.mmm` narrow for today, `MM-DD HH:MM:SS.mmm` otherwise. `--font-mono`, `--text-small`, `--color-text-muted`.
+2. Time, `<time datetime>` in local time: `YYYY-MM-DD HH:MM:SS.mmm` wide; `HH:MM:SS.mmm` narrow for today, `MM-DD HH:MM:SS.mmm` otherwise. The switch is at `48rem`, the page breakpoint, and follows the viewport live: crossing it rewrites every rendered time, on the logs page and in every Logs Panel, without a reload. `--font-mono`, `--text-small`, `--color-text-muted`.
 3. Severity badge from `README.md`, text label always present.
 4. Service, `--font-sans`, ellipsis; "(no service)" muted when absent.
 5. Message, `--font-mono`, `--text-small`: one line with ellipsis wide, 3 lines clamped narrow; "(no message)" muted for a `null` body; compact JSON for other bodies.

@@ -162,15 +162,18 @@ test("logs Panel times follow a resize", async ({ page }) => {
   await page.getByRole("link", { name: /Checkout/ }).click();
   const lines = page.getByRole("region", { name: "Checkout errors" }).getByRole("list", { name: "Log lines, newest first" });
   await expect(lines).toContainText("payment declined (production)");
-  const time = lines.locator("time").first();
+  const times = lines.locator("time");
+  const time = times.first();
   await expect(time).toHaveText(/^\d{4}-/);
 
   await page.setViewportSize({ width: 320, height: 720 });
   await expect(time).toHaveText(/^(\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\.\d{3}$/);
+  await expect(times.filter({ hasText: /^\d{4}-/ })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
 
   await page.setViewportSize({ width: 1280, height: 720 });
   await expect(time).toHaveText(/^\d{4}-/);
+  await expect(times.filter({ hasNotText: /^\d{4}-/ })).toHaveCount(0);
 });
 
 test("the status line keeps the cards still at 320 px", async ({ page }) => {
@@ -199,4 +202,22 @@ test("a Dashboard with no Panels shows no range form", async ({ page }) => {
   await page.getByRole("link", { name: "All dashboards" }).click();
   await page.getByRole("link", { name: /Checkout/ }).click();
   await expect(page.getByRole("button", { name: "Update charts" })).toBeVisible();
+});
+
+test("value cards on one line have the same height", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await signIn(page, "/dashboards");
+  await page.getByRole("link", { name: /Go runtime/ }).click();
+  const a = page.getByRole("region", { name: "go_gc_duration_seconds, quantile 0.75" });
+  const b = page.getByRole("region", { name: "GC pause, p75" });
+  await expect(a.getByRole("listitem")).toContainText("0.003");
+  await expect(b.getByRole("listitem")).toContainText("OK");
+
+  const [ra, rb] = await page.evaluate(
+    ([x, y]) => [x, y].map((el) => el.getBoundingClientRect().toJSON()),
+    [await a.elementHandle(), await b.elementHandle()],
+  );
+  expect(rb.x).toBeGreaterThanOrEqual(ra.x + ra.width);
+  expect(Math.abs(ra.y - rb.y)).toBeLessThanOrEqual(1);
+  expect(Math.abs(ra.height - rb.height)).toBeLessThanOrEqual(1);
 });

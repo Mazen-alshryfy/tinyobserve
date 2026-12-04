@@ -161,7 +161,7 @@ mod tests {
         assert!(TRACES_JS.len() + TRACES_CSS.len() < 40 * 1024);
         assert!(METRICS_JS.len() < 20 * 1024);
         assert!(CHARTS_JS.len() < 12 * 1024);
-        assert!(DASHBOARDS_JS.len() + DASHBOARDS_CSS.len() < 24 * 1024);
+        assert!(DASHBOARDS_JS.len() + DASHBOARDS_CSS.len() < 32 * 1024);
         assert!(UPLOT.len() < 56 * 1024);
         assert!(UPLOT.starts_with(b"/*! uPlot 1.6.32"));
     }

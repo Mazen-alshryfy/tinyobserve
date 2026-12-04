@@ -165,7 +165,6 @@
   grid-column: 1 / -1;
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
   gap: var(--space-3);
 }
 
@@ -221,7 +220,7 @@
 }
 
 :is(.tile-ok, .tile-warn, .tile-critical) {
-  box-shadow: inset var(--space-1) 0 0 var(--level);
+  background: linear-gradient(90deg, var(--level) var(--space-1), var(--color-surface) 0);
 }
 
 .tile-value {
