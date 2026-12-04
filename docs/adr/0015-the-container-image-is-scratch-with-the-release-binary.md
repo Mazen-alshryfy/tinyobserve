@@ -1,5 +1,7 @@
 # The container image is scratch with the release binary
 
+Note: ADR 0023 superseded the 0444 copy of ADR 0012 that point 3 compares with. The container config is unchanged.
+
 The image holds the static musl binary and nothing else. It runs as a fixed unprivileged user, reads its config from a mounted file, and stops cleanly on a container stop. `deploy/compose.example.yaml` is the supported way to run it.
 
 1. **Base and binary.** `FROM scratch` with the static musl binary. The image is under 10 MB. CI builds the image from the binaries of the release job through the `prebuilt` stage (`BINARY=prebuilt`), so the image runs the exact bytes the release ships. A local `docker build -t tinyobserve .` compiles in a pinned Rust Alpine stage. The multi-arch image (amd64 and arm64) is pushed to GHCR as `X.Y.Z` and `latest` only by the publish job on a tag, before the release is created. Pull requests build and run the image on each architecture and push nothing.
