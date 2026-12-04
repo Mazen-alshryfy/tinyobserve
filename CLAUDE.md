@@ -1,0 +1,61 @@
+# tinyobserve
+
+Domain words are defined in CONTEXT.md. Use its capitalised terms in code, docs and commits. Decisions are in docs/adr/.
+
+## Gate
+
+These are the `check` job of .github/workflows/ci.yml, in order, plus the `shellcheck` job. ci.yml is the authority if they drift. Run all of them before handing off.
+
+```
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo clippy -p tinyobserve --no-default-features --all-targets --locked -- -D warnings
+cargo build -p tinyobserve --no-default-features --locked
+cargo test -p tinyobserve --no-default-features --locked
+cargo clippy -p tinyobserve --features fault-injection --all-targets --locked -- -D warnings
+cargo test -p tinyobserve --features fault-injection --locked --test ingest --test alerting
+cargo build -p tinyobserve --release --features fault-injection --locked
+shellcheck scripts/*.sh
+```
+
+`ui` is the default feature and serves the web UI. Cfg-gated code must pass with default features, `--no-default-features` and `fault-injection`.
+
+## CI-only jobs
+
+- ci.yml `e2e` runs Playwright Chromium against the `ui` build. It cannot run locally yet (#250 adds a Playwright container). Run its build step locally: `cargo build -p tinyobserve --locked --bin tinyobserve --example seed`. Tests live in e2e/tests/ (ADR 0020).
+- release.yml jobs run on pull requests that touch Dockerfile, deploy/, crates/, Cargo files or the workflow itself. They cannot run locally: `build` step "Smoke test under systemd", `smoke-deb` step "Install, upgrade, remove and purge", `image` step "Smoke test the container and the Compose example".
+
+## Reload and startup changes
+
+- A change to reload or startup behaviour needs a smoke test that proves the running service applied it: InvocationID unchanged (`systemctl show -p InvocationID --value tinyobserve`), the new content served, the journal line asserted. `--check` passing is not enough.
+- Add it to release.yml `smoke-deb`. Copy the block "Reload applies [alerting] without a restart", or for a rejected reload the block "A reload that fails the config check is refused and the old dashboards stay".
+- In-process coverage: crates/tinyobserve/tests/config.rs (for example `sighup_reloads_alerting_and_keeps_it_on_error`) and the `hangup`, `reload` and `signal` helpers in crates/tinyobserve/tests/alerting.rs.
+- release.yml and docs/install.md quote log lines exactly. Grep both when you change a log line's text.
+
+## Architecture
+
+- Domain crates (telemetry, alerting) do no network or disk I/O and only declare ports. Adapters never depend on each other. Only the tinyobserve binary wires adapters to ports (0003).
+- A context may use another context's domain, never its adapters (0003).
+- Port futures are `+ Send`. Use cases are generic over ports, with no `dyn` (0003).
+- Domain and adapter crates use typed `thiserror` errors. Only the binary uses `anyhow` (0003).
+- OTLP and prost types stay in telemetry-otlp (0003).
+- telemetry-api never depends on telemetry-ui or alerting. The binary injects them (0004, 0008).
+- A Batch gets 200 only after its transaction commits. A dead storage thread ends the process (0010). A retried Batch is stored once (0016).
+- Alert changes reach Connectors only through the notifications outbox (0013).
+- Self-metrics go straight to the MetricStore (0014).
+- Retention deletes whole day files (0011).
+- Reload applies only `[alerting]` and `[[dashboards]]`. An invalid file keeps the running config (0002, 0024).
+- A new decision is the next numbered ADR. Amend an old one with a line "Amended by ADR NNNN: ..." under its title.
+
+## Web UI
+
+- crates/telemetry-ui holds static HTML, CSS and JS: no build step, no third-party host.
+- `assets_stay_within_budget` enforces size caps and `assets_use_no_inline_style` forbids `style=`. Run them with `cargo test -p tinyobserve-telemetry-ui`.
+- uplot.js is vendored with hashes in crates/telemetry-ui/VENDORED.md. Leave it unedited.
+
+## Commits
+
+- Conventional Commits: `type(scope): lowercase imperative summary`, with types feat, fix, test, docs, refactor, ci, chore.
+- PR bodies have the sections `## Problem`, `## Behaviour` and `## Validation`.
