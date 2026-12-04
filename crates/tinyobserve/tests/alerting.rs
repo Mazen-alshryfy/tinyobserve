@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::Receiver;
@@ -28,18 +28,24 @@ const SEC: u64 = 1_000_000_000;
 
 struct Server {
     child: common::KillOnDrop,
-    dir: PathBuf,
     ingest: SocketAddr,
     api: SocketAddr,
     lines: Receiver<String>,
+    // Last, so the folder is removed only after the process is killed.
+    dir: common::Tree,
 }
 
 impl Server {
-    fn start(dir: &Path, ntfy: SocketAddr, no_data: bool) -> Self {
+    fn start(dir: common::Tree, ntfy: SocketAddr, no_data: bool) -> Self {
         Self::start_with_env(dir, ntfy, no_data, &[])
     }
 
-    fn start_with_env(dir: &Path, ntfy: SocketAddr, no_data: bool, env: &[(&str, &str)]) -> Self {
+    fn start_with_env(
+        dir: common::Tree,
+        ntfy: SocketAddr,
+        no_data: bool,
+        env: &[(&str, &str)],
+    ) -> Self {
         let connector = format!(
             "[[alerting.connectors]]\nname = \"phone\"\nserver = \"http://{ntfy}\"\ntopic = \"t\"\ntoken_env = \"NTFY_TOKEN\"\n"
         );
@@ -48,7 +54,7 @@ impl Server {
 
     /// `connector` must define a connector named `phone`; `by` is the inside of the TOML `by` array.
     fn start_connector(
-        dir: &Path,
+        dir: common::Tree,
         connector: &str,
         by: &str,
         no_data: bool,
@@ -75,11 +81,24 @@ impl Server {
         let (ingest, api) = common::listening(&mut child, &lines, true);
         Self {
             child,
-            dir: dir.to_path_buf(),
             ingest,
             api: api.unwrap(),
             lines,
+            dir,
         }
+    }
+
+    /// Kills the server as a crash would and hands back its folder for a restart.
+    fn kill(self) -> common::Tree {
+        let Self { mut child, dir, .. } = self;
+        let _ = child.kill();
+        let _ = child.wait();
+        dir
+    }
+
+    /// Stops the server and hands back its folder, so the database can be read afterwards.
+    fn stop(self) -> common::Tree {
+        self.dir
     }
 
     /// Returns the first line `pick` accepts, or `None` once `timeout` passes.
@@ -276,10 +295,8 @@ fn fired(host: &str) -> impl Fn(&str) -> Option<()> {
 
 #[test]
 fn a_hot_host_fires_once_and_survives_a_restart() {
-    let dir = common::tmp("alerting_restart");
-
     let ntfy = FakeNtfy::start(200);
-    let server = Server::start(&dir, ntfy.addr, false);
+    let server = Server::start(common::tmp("alerting_restart"), ntfy.addr, false);
     let start = now_nanos() - 3 * SEC;
     let points: Vec<(u64, &str, i64)> = (0..630u64)
         .flat_map(|n| {
@@ -302,9 +319,9 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     });
     assert!(a_fired.is_some(), "host a never fired");
     assert!(!b_fired, "host b fired");
-    drop(server);
+    let dir = server.kill();
 
-    let server = Server::start(&dir, ntfy.addr, false);
+    let server = Server::start(dir, ntfy.addr, false);
     feed(&server, "b", 90, now_nanos() - SEC, 60);
     // b firing proves the evaluator ran after the restart, so a stayed quiet on purpose.
     let mut a_again = false;
@@ -314,7 +331,7 @@ fn a_hot_host_fires_once_and_survives_a_restart() {
     });
     assert!(b_fired.is_some(), "host b never fired after the restart");
     assert!(!a_again, "the restored alert fired again");
-    drop(server);
+    let dir = server.stop();
 
     let conn = rusqlite::Connection::open(dir.join("data").join("alerting.sqlite")).unwrap();
     let changes: i64 = conn
@@ -446,13 +463,13 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     let db = dir.join("data").join("alerting.sqlite");
     let ntfy = FakeNtfy::start(500);
 
-    let server = Server::start(&dir, ntfy.addr, false);
+    let server = Server::start(dir, ntfy.addr, false);
     hot(&server, "a");
     let retrying = server.wait_for(common::TIMEOUT, |line| {
         (line.starts_with("notification 1 to phone failed, retrying")).then_some(())
     });
     assert!(retrying.is_some(), "the failed send was never logged");
-    drop(server);
+    let dir = server.kill();
     let rows = |sql: &str| -> i64 {
         rusqlite::Connection::open(&db)
             .unwrap()
@@ -467,21 +484,21 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
         .execute("UPDATE notifications SET next_at = 0", [])
         .unwrap();
     ntfy.status.store(200, Ordering::SeqCst);
-    let server = Server::start(&dir, ntfy.addr, false);
+    let server = Server::start(dir, ntfy.addr, false);
     assert!(
         server
             .wait_for(common::TIMEOUT, delivered_title("hot firing: host=a"))
             .is_some(),
         "the notification was never delivered"
     );
-    drop(server);
+    let dir = server.kill();
     assert_eq!(rows("SELECT COUNT(*) FROM notifications"), 0);
     let sent = ntfy.accepted("hot firing: host=a");
     assert_eq!(sent.len(), 1);
     assert!(sent[0].contains("priority: high"));
     assert!(sent[0].contains("authorization: bearer secret"));
 
-    let server = Server::start(&dir, ntfy.addr, false);
+    let server = Server::start(dir, ntfy.addr, false);
     hot(&server, "b");
     assert!(
         server
@@ -492,19 +509,18 @@ fn a_firing_alert_is_notified_after_ntfy_comes_back_and_only_once() {
     assert_eq!(ntfy.accepted("hot firing: host=a").len(), 1);
 }
 
-fn start_firing(name: &str) -> (common::Tree, Server) {
-    let dir = common::tmp(name);
-    let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
+fn start_firing(name: &str) -> Server {
+    let server = Server::start(common::tmp(name), FakeNtfy::start(200).addr, false);
     // The evaluator reads only the last complete second, so the points reach into the future.
     feed(&server, "a", 90, now_nanos(), 60);
     let fired = server.wait_for(common::TIMEOUT, fired("a"));
     assert!(fired.is_some(), "host a never fired");
-    (dir, server)
+    server
 }
 
 #[test]
 fn alert_states_are_listed_for_a_read_token_or_cookie() {
-    let (_dir, server) = start_firing("alerting_list");
+    let server = start_firing("alerting_list");
     let cookie = "tinyobserve_session=726561646572";
     for headers in [("authorization", "Bearer reader"), ("cookie", cookie)] {
         let (status, body) = server.alerts(&[headers]);
@@ -520,16 +536,15 @@ fn alert_states_are_listed_for_a_read_token_or_cookie() {
 
 #[test]
 fn alert_states_are_refused_with_the_ingest_token_or_no_token() {
-    let (_dir, server) = start_firing("alerting_refused");
+    let server = start_firing("alerting_refused");
     assert_eq!(server.alerts(&[("authorization", "Bearer secret")]).0, 401);
     assert_eq!(server.alerts(&[]).0, 401);
 }
 
 #[test]
 fn a_silent_host_goes_no_data_and_recovers() {
-    let dir = common::tmp("alerting_no_data");
     let ntfy = FakeNtfy::start(200);
-    let server = Server::start(&dir, ntfy.addr, true);
+    let server = Server::start(common::tmp("alerting_no_data"), ntfy.addr, true);
 
     until_seen(&server, || cold(&server, "a"), group_created);
     let no_data = server.wait_for(common::TIMEOUT, delivered_title("hot no data: host=a"));
@@ -551,9 +566,8 @@ fn a_silent_host_goes_no_data_and_recovers() {
 
 #[test]
 fn with_no_data_off_a_silent_host_sends_nothing() {
-    let dir = common::tmp("alerting_no_data_off");
     let ntfy = FakeNtfy::start(200);
-    let server = Server::start(&dir, ntfy.addr, false);
+    let server = Server::start(common::tmp("alerting_no_data_off"), ntfy.addr, false);
 
     until_seen(&server, || cold(&server, "a"), group_created);
 
@@ -571,9 +585,8 @@ fn with_no_data_off_a_silent_host_sends_nothing() {
 
 #[test]
 fn a_monitor_added_on_sighup_waits_a_full_step_before_no_data() {
-    let dir = common::tmp("alerting_added_monitor");
     let ntfy = FakeNtfy::start(200);
-    let server = Server::start(&dir, ntfy.addr, false);
+    let server = Server::start(common::tmp("alerting_added_monitor"), ntfy.addr, false);
 
     let sent = Instant::now();
     let line = server.reload(|config| {
@@ -609,7 +622,7 @@ fn count(db: &Path, sql: &str) -> i64 {
 
 #[test]
 fn a_query_changed_on_sighup_forgets_the_firing_alert() {
-    let (_dir, server) = start_firing("alerting_query_change");
+    let server = start_firing("alerting_query_change");
     let reader = [("authorization", "Bearer reader")];
     let (_, body) = server.alerts(&reader);
     assert_eq!(body["monitors"][0]["alerts"][0]["state"], "firing");
@@ -633,8 +646,11 @@ fn a_query_changed_on_sighup_forgets_the_firing_alert() {
 
 #[test]
 fn a_dashboard_edited_on_sighup_is_served_and_a_broken_one_keeps_the_old() {
-    let dir = common::tmp("alerting_dashboards");
-    let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
+    let server = Server::start(
+        common::tmp("alerting_dashboards"),
+        FakeNtfy::start(200).addr,
+        false,
+    );
     assert_eq!(
         server.dashboards(),
         (200, serde_json::json!({"dashboards": []}))
@@ -672,8 +688,11 @@ fn a_dashboard_edited_on_sighup_is_served_and_a_broken_one_keeps_the_old() {
 
 #[test]
 fn dashboard_files_are_added_changed_and_removed_on_sighup() {
-    let dir = common::tmp("alerting_dashboard_files");
-    let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
+    let server = Server::start(
+        common::tmp("alerting_dashboard_files"),
+        FakeNtfy::start(200).addr,
+        false,
+    );
     let none = (200, serde_json::json!({"dashboards": []}));
     assert_eq!(server.dashboards(), none);
 
@@ -682,7 +701,7 @@ fn dashboard_files_are_added_changed_and_removed_on_sighup() {
             "title = \"{title}\"\nrange = \"1h\"\n[[panels]]\nkind = \"timeseries\"\n[panels.query]\nmetric = \"{metric}\"\naggregation = \"sum\"\n"
         )
     };
-    let files = dir.join("dashboards");
+    let files = server.dir.join("dashboards");
     fs::create_dir(&files).unwrap();
     fs::write(files.join("a.toml"), file("A", "m")).unwrap();
     assert_eq!(
@@ -721,16 +740,15 @@ fn dashboard_files_are_added_changed_and_removed_on_sighup() {
 
 #[test]
 fn a_notification_failing_for_24_hours_is_marked_failed() {
-    let dir = common::tmp("alerting_gave_up");
     let ntfy = FakeNtfy::start(500);
-    let server = Server::start(&dir, ntfy.addr, false);
+    let server = Server::start(common::tmp("alerting_gave_up"), ntfy.addr, false);
     hot(&server, "a");
     let retrying = server.wait_for(common::TIMEOUT, |line| {
         line.starts_with("notification 1 to phone failed, retrying")
             .then_some(())
     });
     assert!(retrying.is_some(), "the failed send was never logged");
-    drop(server);
+    let dir = server.kill();
 
     // Age the notification and its alert together so the join on created = since still matches.
     let db = dir.join("data").join("alerting.sqlite");
@@ -749,13 +767,13 @@ fn a_notification_failing_for_24_hours_is_marked_failed() {
     assert_eq!(alerts, 1);
     drop(conn);
 
-    let server = Server::start(&dir, ntfy.addr, false);
+    let server = Server::start(dir, ntfy.addr, false);
     let body = eventually(|| {
         let (_, body) = server.alerts(&[("authorization", "Bearer reader")]);
         (body["monitors"][0]["alerts"][0]["notification_failed"] == true).then_some(body)
     });
     assert_eq!(body["monitors"][0]["alerts"][0]["state"], "firing");
-    drop(server);
+    let _dir = server.stop();
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM notifications WHERE failed = 1"),
         1
@@ -766,10 +784,9 @@ fn a_notification_failing_for_24_hours_is_marked_failed() {
 #[test]
 fn the_periodic_cleanup_drops_month_old_history() {
     const DAY: i64 = 86_400 * SEC.cast_signed();
-    let dir = common::tmp("alerting_prune");
     let ntfy = FakeNtfy::start(200);
     let server = Server::start_with_env(
-        &dir,
+        common::tmp("alerting_prune"),
         ntfy.addr,
         false,
         &[("TINYOBSERVE_FAULT_TICK_MS", "100")],
@@ -831,10 +848,9 @@ fn body_of(request: &str) -> Value {
 
 #[test]
 fn a_webhook_receives_a_firing_and_a_recovery_with_the_documented_body() {
-    let dir = common::tmp("alerting_webhook");
     let hook = FakeNtfy::start(200);
     let server = Server::start_connector(
-        &dir,
+        common::tmp("alerting_webhook"),
         &webhook_connector(hook.addr),
         "\"host\", \"zone\"",
         false,
@@ -894,9 +910,8 @@ fn a_webhook_receives_a_firing_and_a_recovery_with_the_documented_body() {
 #[test]
 fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
     const TOKEN: &str = "hook-token-value";
-    let dir = common::tmp("alerting_webhook_gave_up");
     let hook = FakeNtfy::start(500);
-    let start = |dir: &Path| {
+    let start = |dir: common::Tree| {
         Server::start_connector(
             dir,
             &webhook_connector(hook.addr),
@@ -906,7 +921,7 @@ fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
         )
     };
     let mut logged: Vec<String> = Vec::new();
-    let server = start(&dir);
+    let server = start(common::tmp("alerting_webhook_gave_up"));
     hot(&server, "a");
     let retrying = server.wait_for(common::TIMEOUT, |line| {
         logged.push(line.to_string());
@@ -915,7 +930,7 @@ fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
     });
     assert!(retrying.is_some(), "the failed send was never logged");
     logged.extend(server.lines.try_iter());
-    drop(server);
+    let dir = server.kill();
 
     let db = dir.join("data").join("alerting.sqlite");
     let conn = rusqlite::Connection::open(&db).unwrap();
@@ -929,7 +944,7 @@ fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
         .unwrap();
     drop(conn);
 
-    let server = start(&dir);
+    let server = start(dir);
     let gave_up = server.wait_for(common::TIMEOUT, |line| {
         logged.push(line.to_string());
         line.contains("failed for 24 hours, giving up")
@@ -941,7 +956,7 @@ fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
         (body["monitors"][0]["alerts"][0]["notification_failed"] == true).then_some(())
     });
     logged.extend(server.lines.try_iter());
-    drop(server);
+    let _dir = server.stop();
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM notifications WHERE failed = 1"),
         1
@@ -960,8 +975,11 @@ fn a_failing_webhook_is_retried_then_given_up_without_logging_its_token() {
 
 #[test]
 fn a_log_monitor_fires_on_errors_and_recovers_when_they_stop() {
-    let dir = common::tmp("alerting_logs");
-    let server = Server::start(&dir, FakeNtfy::start(200).addr, false);
+    let server = Server::start(
+        common::tmp("alerting_logs"),
+        FakeNtfy::start(200).addr,
+        false,
+    );
     server.reload(|config| {
         format!(
             "{config}\n[[alerting.monitors]]\nname = \"errors\"\ninterval_secs = 1\ncondition = {{ comparison = \">=\", threshold = 1 }}\nquery = {{ signal = \"logs\", service = \"api\", min_severity = \"error\", by = [\"service.name\"], step_secs = 1 }}\n"
