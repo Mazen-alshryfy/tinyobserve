@@ -1660,14 +1660,14 @@ fn mcp_metric_tools_match_the_metrics_api() {
     );
     assert_eq!(
         required("get_metric_tags"),
-        json!(["name", "start_unix_nano", "end_unix_nano"])
+        json!(["start_unix_nano", "end_unix_nano", "name"])
     );
     assert_eq!(
         required("query_metrics"),
         json!([
-            "name",
             "start_unix_nano",
             "end_unix_nano",
+            "name",
             "step_nanos",
             "aggregation"
         ])
