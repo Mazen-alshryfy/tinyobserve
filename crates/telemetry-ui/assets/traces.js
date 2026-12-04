@@ -74,6 +74,8 @@ window.routeTraces = (() => {
     errors.append(check);
 
     const search = Object.assign(el("button", "button-primary", "Search"), { id: "traces-search", type: "submit" });
+    $("attributes-hint").textContent =
+      "One key=value per line, matched on one span. Put a value in quotes to match it as text. Quote a key that contains =, for example \"flag=checkout.v2\"=on.";
     form.append(
       $("range-field"),
       service,
@@ -84,8 +86,6 @@ window.routeTraces = (() => {
       $("more-filters"),
       search,
     );
-    $("attributes-hint").textContent =
-      "One key=value per line, matched on one span. Put a value in quotes to match it as text. Quote a key that contains =, for example \"flag=checkout.v2\"=on.";
 
     const notice = Object.assign(el("div", "notice"), { id: "traces-empty", hidden: true });
     notice.append(el("h2", "", "No traces found"), Object.assign(el("p"), { id: "traces-empty-text" }));
