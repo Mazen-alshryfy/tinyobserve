@@ -58,7 +58,11 @@ fn main() -> ExitCode {
         }
         [_, check, flag, path] if check == "--check" && flag == "--config" => {
             Config::load(Path::new(path)).map(|config| {
-                eprintln!("config ok ({})", counts(&config.alerting));
+                eprintln!(
+                    "config ok ({}, dashboards: {})",
+                    counts(&config.alerting),
+                    config.dashboards.len()
+                );
             })
         }
         _ => return usage(),
@@ -96,7 +100,11 @@ fn run(path: &str, config: Config) -> anyhow::Result<()> {
             match loaded {
                 Ok(new) => {
                     let alerts = Arc::new(new.alerting);
-                    eprintln!("config reloaded ({})", counts(&alerts));
+                    eprintln!(
+                        "config reloaded ({}, dashboards: {})",
+                        counts(&alerts),
+                        new.dashboards.len()
+                    );
                     alerting.send_replace(alerts);
                     dashboards.send_replace(new.dashboards);
                 }

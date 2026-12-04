@@ -424,7 +424,10 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
             + &monitor("n", "c"),
     );
     hangup();
-    next_line_containing(&lines, "config reloaded (monitors: 2, connectors: 1)");
+    next_line_containing(
+        &lines,
+        "config reloaded (monitors: 2, connectors: 1, dashboards: 0)",
+    );
 
     for bad in ["extra = 1", "type = \"slack\""] {
         write(connector(bad) + &monitor("m", "c"));
@@ -567,7 +570,7 @@ fn check_rejects_what_a_reload_rejects() {
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     assert!(
         out.stderr
-            .contains("config ok (monitors: 0, connectors: 0)"),
+            .contains("config ok (monitors: 0, connectors: 0, dashboards: 0)"),
         "{}",
         out.stderr
     );
