@@ -279,11 +279,11 @@ window.routeMetrics = (() => {
     thead.append(head);
     for (const { value, series } of tag.values) {
       const row = el("tr");
-      const text = typeof value === "string" ? value : JSON.stringify(value);
+      const text = typeof value === "string" ? value : value === null || typeof value === "object" ? JSON.stringify(value) : scalarText(value);
       const cell = el("td", "", text);
       const line = `${keyText(tag.key)}=${typeof value === "string" ? `"${value}"` : text}`;
       const parsed = parseAttrs(line).attrs;
-      const safe = typeof value !== "number" || !Number.isInteger(value) || Number.isSafeInteger(value);
+      const safe = SOURCE_TEXT || typeof value !== "bigint" || Number.isSafeInteger(Number(value));
       const keys = parsed && Object.keys(parsed);
       if (value === "") cell.replaceChildren(el("span", "hint", "(empty)"));
       if (safe && keys?.length === 1 && keys[0] === tag.key && parsed[tag.key] === value) {
@@ -358,7 +358,8 @@ window.routeMetrics = (() => {
         return fail("This metric has too many Series or tag values to list over this range. Pick a shorter range.");
       }
       if (!response.ok) return fail(await failure(response, "query"));
-      const data = await response.json();
+      const data = parseExact(await response.text());
+      for (const t of data.tags) for (const v of t.values) exact(v, "value");
       if (!controller.signal.aborted) renderTags(data, name);
     } catch (err) {
       if (!controller.signal.aborted) fail(NETWORK_ERROR);

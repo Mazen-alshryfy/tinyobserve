@@ -130,3 +130,56 @@ test("a saved p95 URL still charts", async ({ page }) => {
   await expect(page.getByLabel("Quantile", { exact: true })).toBeHidden();
   await expect(page.getByText("0.004 s").first()).toBeVisible();
 });
+
+async function showChart(page, metric, by) {
+  await signIn(page, "/metrics");
+  await page.getByLabel("Metric", { exact: true }).fill(metric);
+  await page.getByLabel("Group by").fill(by);
+  await page.getByRole("button", { name: "Show chart" }).click();
+  const tags = page.getByRole("region", { name: "Tags" });
+  await expect(tags).toContainText(`Series of ${metric}`);
+  return tags;
+}
+
+test("numeric Tags keep Int and Double apart", async ({ page }) => {
+  const tags = await showChart(page, "checkout.ratio", "deployment.environment");
+  const status = page.getByRole("status").first();
+  await expect(status).toContainText("2 lines,");
+  await tags.getByText("ratio", { exact: true }).click();
+  const double = tags.getByRole("button", { name: "Show only ratio=1.0", exact: true });
+  const int = tags.getByRole("button", { name: "Show only ratio=1", exact: true });
+
+  await double.click();
+  await expect(status).toContainText("1 line,");
+  await expect(page.getByRole("checkbox", { name: /deployment\.environment=production/ })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /deployment\.environment=staging/ })).toHaveCount(0);
+
+  await double.click();
+  await expect(status).toContainText("2 lines,");
+  await int.click();
+  await expect(status).toContainText("1 line,");
+  await expect(page.getByRole("checkbox", { name: /deployment\.environment=staging/ })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /deployment\.environment=production/ })).toHaveCount(0);
+});
+
+test("a Tag value above 2^53 filters exactly", async ({ page }) => {
+  const tags = await showChart(page, "checkout.flagged", "flag=checkout.v2");
+  await tags.getByText("order.id", { exact: true }).click();
+  await tags.getByRole("button", { name: "Show only order.id=9007199254740993", exact: true }).click();
+  await expect(page.getByRole("status").first()).toContainText("1 line,");
+  await expect(page.getByRole("checkbox", { name: /flag=checkout\.v2=on/ })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /flag=checkout\.v2=off/ })).toHaveCount(0);
+});
+
+test("without JSON source text a rounded Tag value is not clickable", async ({ page }) => {
+  await page.addInitScript(() => {
+    const parse = JSON.parse;
+    JSON.parse = function (text, reviver) {
+      return parse.call(this, text, reviver && function (k, v) { return reviver.call(this, k, v); });
+    };
+  });
+  const tags = await showChart(page, "checkout.flagged", "flag=checkout.v2");
+  await tags.getByText("order.id", { exact: true }).click();
+  await expect(tags.getByRole("cell", { name: "9007199254740992" }).first()).toBeVisible();
+  await expect(tags.getByRole("button", { name: /Show only order\.id/ })).toHaveCount(0);
+});

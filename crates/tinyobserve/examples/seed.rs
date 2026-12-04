@@ -48,6 +48,9 @@ fn main() {
         records.extend((0..3).map(|n| error(env, n, "payment declined", " on ")));
         let mut expired = error(env, 3, "card expired", "on");
         expired.attributes.push(attr("\"tier\"", "gold"));
+        let id = 9_007_199_254_740_992 + i64::from(parity == 1);
+        expired.attributes.push(kv("order.id", Wire::IntValue(id)));
+        expired.attributes.push(kv("ratio", Wire::DoubleValue(1.0)));
         records.push(expired);
         ResourceLogs {
             resource: Some(resource(env)),
@@ -97,6 +100,30 @@ fn main() {
                 .collect(),
         )
     };
+    let tagged = |name: &str, attributes: Vec<KeyValue>| {
+        gauge(
+            name,
+            "1",
+            minutes()
+                .map(|t| NumberDataPoint {
+                    time_unix_nano: t,
+                    value: Some(number_data_point::Value::AsDouble(1.0)),
+                    attributes: attributes.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    };
+    let flagged = |flag: &str, id: i64| {
+        tagged(
+            "checkout.flagged",
+            vec![
+                attr("flag=checkout.v2", flag),
+                kv("order.id", Wire::IntValue(id)),
+            ],
+        )
+    };
+    let ratio = |value: Wire| tagged("checkout.ratio", vec![kv("ratio", value)]);
     let depth = gauge(
         "queue.depth",
         "1",
@@ -131,8 +158,24 @@ fn main() {
         "/v1/metrics",
         ExportMetricsServiceRequest {
             resource_metrics: vec![
-                metrics_for("production", vec![latency("/pay", 0.2), depth, gc]),
-                metrics_for("staging", vec![latency("/cart", 0.8)]),
+                metrics_for(
+                    "production",
+                    vec![
+                        latency("/pay", 0.2),
+                        depth,
+                        gc,
+                        flagged("on", 9_007_199_254_740_993),
+                        ratio(Wire::DoubleValue(1.0)),
+                    ],
+                ),
+                metrics_for(
+                    "staging",
+                    vec![
+                        latency("/cart", 0.8),
+                        flagged("off", 9_007_199_254_740_992),
+                        ratio(Wire::IntValue(1)),
+                    ],
+                ),
             ],
         }
         .encode_to_vec(),
@@ -146,9 +189,13 @@ fn string(value: &str) -> Option<AnyValue> {
 }
 
 fn attr(key: &str, value: &str) -> KeyValue {
+    kv(key, Wire::StringValue(value.into()))
+}
+
+fn kv(key: &str, value: Wire) -> KeyValue {
     KeyValue {
         key: key.into(),
-        value: string(value),
+        value: Some(AnyValue { value: Some(value) }),
     }
 }
 
