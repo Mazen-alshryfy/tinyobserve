@@ -719,7 +719,7 @@ A Monitor is evaluated every `interval_secs`. Each evaluation reads one Step: th
 - A line that arrives after its Step was evaluated is not counted, so keep `step_secs` above the export interval for logs too.
 - Points that arrive late can cause a false `no_data` followed by a recovery. Keep `step_secs` above the interval at which your sources export.
 - Alert states are stored in `alerting.sqlite` in `storage.data_dir`. Retention and the disk cap never delete this file, so include it in your backups. The count of matching Steps is kept in memory only, so after a restart a firing Alert stays firing, and an Alert that was about to fire can fire up to `for` minus 1 Steps later.
-- Removing or renaming a Monitor deletes its Alerts without notice. Changing its `query` does the same. Changing only the `condition`, `for`, `interval_secs` or `connectors` keeps the Alerts and restarts the count. A change of `query` made together with a restart is not detected, and the old Alerts stay.
+- Removing or renaming a Monitor deletes its Alerts without notice. Changing its `query` does the same. Changing only the `condition`, `for`, `interval_secs`, `no_data` or `connectors` keeps the Alerts and restarts the count. A change of `query` made together with a restart is not detected, and the old Alerts stay.
 - A failed query or store write leaves the Alert unchanged and is retried at the next interval.
 - Evaluations queue behind searches, and a metric query or a log count that runs longer than 10 seconds is stopped.
 
@@ -842,6 +842,8 @@ sudo systemctl reload tinyobserve
 This first checks the config and every Dashboard file as the service user, and then sends SIGHUP. tinyobserve rereads `/etc/tinyobserve/config.toml` and the dashboards directory and applies the new `[alerting]` section and the new Dashboards. If the check finds an error, `systemctl reload` exits non-zero and sends no SIGHUP, so the service keeps its Monitors, Connectors and Dashboards. `systemctl` only says that the job failed. The reason is `error: ` followed by the setting or the file, and it is in `systemctl status tinyobserve` and `journalctl -u tinyobserve`.
 
 A file can still change between the check and the signal, and `kill -HUP` without systemd has no check. In those cases the journal has the result. The line is `config reloaded (monitors: N, connectors: M, dashboards: K)`, or `config reload failed, keeping monitors: N, connectors: M, dashboards: K: ` followed by the error. After a failure, the previous Monitors, Connectors and Dashboards stay in place.
+
+A reload that changes a Monitor's `query` forgets that Monitor's Alerts without a Notification. Alerts that the new Query produces notify as usual. "How Monitors are evaluated" lists which changes keep the Alerts.
 
 To check a change before you reload, run:
 
