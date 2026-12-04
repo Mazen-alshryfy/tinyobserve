@@ -522,6 +522,39 @@ fn sighup_reloads_alerting_and_keeps_it_on_error() {
     assert!(alive, "the process died on SIGHUP");
 }
 
+#[cfg(unix)]
+#[test]
+fn check_reports_an_unreadable_dashboard_and_passes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tmp("config_check_unreadable");
+    let data = dir.join("data");
+    let config = write_config(&dir, "127.0.0.1:0", &data, "");
+    let dashboards = dir.join("dashboards");
+    let locked = dashboards.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(
+        locked.join("x.toml"),
+        "title = \"A\"\nrange = \"1h\"\n[[panels]]\nkind = \"timeseries\"\n[panels.query]\nmetric = \"m\"\naggregation = \"sum\"\n",
+    )
+    .unwrap();
+    symlink(dashboards.join("missing"), dashboards.join("gone.toml")).unwrap();
+    let link = dashboards.join("locked.toml");
+    symlink(locked.join("x.toml"), &link).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read(&link).is_err();
+
+    let out = exec(&["--check".as_ref(), "--config".as_ref(), config.as_os_str()]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stderr.contains("gone.toml"), "{}", out.stderr);
+    assert!(out.stderr.contains("error: "), "{}", out.stderr);
+    assert!(out.stderr.contains("config ok ("), "{}", out.stderr);
+    if denied {
+        assert!(out.stderr.contains("locked.toml"), "{}", out.stderr);
+    }
+}
+
 #[test]
 fn check_rejects_what_a_reload_rejects() {
     let dir = tmp("config_check");
