@@ -81,7 +81,7 @@ fn dashboard_files(
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            if let Err(err) = fs::metadata(&path) {
+            if let Err(err) = fs::File::open(&path) {
                 eprintln!(
                     "error: cannot read dashboard {}, skipping it: {err}",
                     path.display()
@@ -845,17 +845,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_unreadable_non_utf8_link_is_skipped() {
-        use std::os::unix::ffi::OsStrExt;
+    fn an_unreadable_non_utf8_file_is_skipped() {
+        use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
 
-        let path = setup("dash-non-utf8-link", &[]);
-        let name = std::ffi::OsStr::from_bytes(b"\xff.toml");
-        let link = path.with_file_name("dashboards").join(name);
-        // macOS refuses such names, so the test only checks anything on Linux.
-        if std::os::unix::fs::symlink("missing-target", link).is_err() {
+        let path = setup("dash-non-utf8-locked", &[]);
+        let file = path
+            .with_file_name("dashboards")
+            .join(std::ffi::OsStr::from_bytes(b"\xfe.toml"));
+        if fs::write(&file, FILE).is_err() {
             return;
         }
-        assert_eq!(Config::load(&path).unwrap().dashboards.len(), 1);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can still read the file, and its name is then an error.
+        if fs::File::open(&file).is_err() {
+            assert_eq!(Config::load(&path).unwrap().dashboards.len(), 1);
+        }
     }
 
     #[test]
