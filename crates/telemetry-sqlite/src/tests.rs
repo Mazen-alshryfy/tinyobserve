@@ -539,6 +539,82 @@ fn abandoned_scan_does_not_block_a_later_one() {
     assert_eq!(scan_all(&store).unwrap().records.len(), 1);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn an_abandoned_search_on_a_locked_day_frees_the_reader() {
+    use std::time::Instant;
+
+    let dir = temp_dir("scan_abandoned_locked");
+    let mut writer = SqliteStore::open(&dir).unwrap();
+    writer
+        .append(&[record(10, &attrs("svc")), record(DAY + 10, &attrs("svc"))])
+        .unwrap();
+    drop(writer);
+
+    let day0 = dir.join("logs/1970-01-01.sqlite");
+    // A WAL writer never blocks readers; a rollback-journal exclusive lock does.
+    let lock = Connection::open(&day0).unwrap();
+    let mode: String = lock
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let day0 = day0.canonicalize().unwrap();
+    let opened = || {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| *target == day0)
+            .count()
+    };
+    let before = opened();
+
+    let started = Instant::now();
+    let mut abandoned = Box::pin(telemetry::LogStore::scan(&store, query(0, 100), 10, None));
+    assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+    // The reader opens the day file only after its last cancellation check, then blocks
+    // in prepare on the lock, so a new descriptor means it sits in the busy wait.
+    while opened() <= before {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the reader never opened the locked day"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        abandoned.as_mut().poll(&mut cx).is_pending(),
+        "the locked search finished before it was abandoned"
+    );
+    drop(abandoned);
+
+    let mut next = Box::pin(telemetry::LogStore::scan(
+        &store,
+        query(DAY, DAY + 100),
+        10,
+        None,
+    ));
+    // With a 1 s busy wait the reader is free about 1 s after the first poll, so a stall can
+    // only fail this test; a 5 s wait can never answer within 2 s.
+    let page = loop {
+        let polled = next.as_mut().poll(&mut cx);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the reader is still held"
+        );
+        if let std::task::Poll::Ready(page) = polled {
+            break page.unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].time_unix_nano, DAY + 10);
+    drop(lock);
+}
+
 #[test]
 fn write_error_is_reported() {
     let dir = temp_dir("write_error");
@@ -1867,6 +1943,80 @@ fn attribute_order_does_not_split_a_series() {
     second.attributes = vec![kv("b", None), kv("a", None)];
     write_points(&store, vec![first, second]);
     assert_eq!(metrics_count(&dir, "1970-01-01", "series"), 1);
+}
+
+#[test]
+fn read_back_metric_attributes_are_sorted_by_key() {
+    let dir = temp_dir("metric_attr_sorted");
+    let store = SqliteLogStore::start(&dir).unwrap();
+    let resource: Arc<[KeyValue]> = vec![
+        kv("z", None),
+        kv("service.name", Some(AnyValue::String("svc".into()))),
+        kv("a", None),
+    ]
+    .into();
+    let mut point = gauge("m", 10, &resource);
+    point.attributes = vec![
+        kv("c", Some(AnyValue::Int(3))),
+        kv("a", Some(AnyValue::Int(1))),
+        kv("b", Some(AnyValue::Int(2))),
+    ];
+    write_points(&store, vec![point]);
+    let points = read_points(&dir, 100);
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        points[0].attributes,
+        [
+            kv("a", Some(AnyValue::Int(1))),
+            kv("b", Some(AnyValue::Int(2))),
+            kv("c", Some(AnyValue::Int(3))),
+        ]
+    );
+    assert_eq!(
+        *points[0].resource_attributes,
+        [
+            kv("a", None),
+            kv("service.name", Some(AnyValue::String("svc".into()))),
+            kv("z", None),
+        ]
+    );
+}
+
+#[test]
+fn corrupt_histogram_buckets_fail_the_read() {
+    let point = metric(
+        "m",
+        10,
+        &attrs("svc"),
+        PointValue::Histogram {
+            histogram: telemetry::Histogram {
+                count: 3,
+                sum: None,
+                min: None,
+                max: None,
+                bucket_counts: vec![1, 2, 0],
+                explicit_bounds: vec![0.5, 1.5],
+            },
+            temporality: Temporality::Delta,
+        },
+    );
+    let dir = stored("metric_hist_corrupt", vec![point]);
+    // The blob declares a 3-byte packed bucket_counts, which cannot hold one fixed64 count.
+    let changed = Connection::open(dir.join("metrics").join("1970-01-01.sqlite"))
+        .unwrap()
+        .execute("UPDATE points SET value = x'3203010203'", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+    let err = SqliteStore::open(&dir)
+        .unwrap()
+        .scan_metrics(0..100)
+        .unwrap_err();
+    assert!(matches!(err, Error::Decode(_)), "{err}");
+    assert!(err.to_string().contains("bucket_counts"), "{err}");
+    let query = metric_query(0, 100, 100, telemetry::Aggregation::P95);
+    let err = aggregate(&dir, &query, 100).unwrap_err();
+    assert!(matches!(err, Error::Decode(_)), "{err}");
+    assert!(err.to_string().contains("bucket_counts"), "{err}");
 }
 
 #[test]

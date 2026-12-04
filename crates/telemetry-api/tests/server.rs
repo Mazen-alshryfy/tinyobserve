@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,6 +54,16 @@ fn page() -> Page {
     }
 }
 
+static DROPPED_SLOW_SCANS: AtomicUsize = AtomicUsize::new(0);
+
+struct CountDrop;
+
+impl Drop for CountDrop {
+    fn drop(&mut self) {
+        DROPPED_SLOW_SCANS.fetch_add(1, SeqCst);
+    }
+}
+
 impl LogStore for Fake {
     fn append(&self, _: Vec<LogRecord>) -> impl Future<Output = Result<(), Error>> + Send {
         std::future::ready(Ok(()))
@@ -61,6 +72,7 @@ impl LogStore for Fake {
     async fn scan(&self, query: Query, _: usize, _: Option<Cursor>) -> Result<Page, QueryError> {
         match query.service.as_deref() {
             Some("slow") => {
+                let _dropped = CountDrop;
                 std::future::pending::<()>().await;
                 unreachable!()
             }
@@ -664,6 +676,8 @@ fn slow_searches_time_out_and_free_their_permits() {
         assert_eq!(response.header("retry-after"), Some("1"));
     }
     assert_eq!(search(addr, slow).error(), "search timed out");
+    // Each timed-out search dropped its storage future.
+    assert_eq!(DROPPED_SLOW_SCANS.load(SeqCst), 5);
     assert_eq!(search(addr, VALID).status, 200);
 }
 

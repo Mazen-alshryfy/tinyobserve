@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ const NTFY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SEC: u64 = 1_000_000_000;
 
 struct Server {
-    child: Child,
+    child: common::KillOnDrop,
     dir: PathBuf,
     ingest: SocketAddr,
     api: SocketAddr,
@@ -196,13 +196,6 @@ impl Server {
         ];
         let (status, body) = exchange(self.api, "/api/dashboards", &headers, b"");
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

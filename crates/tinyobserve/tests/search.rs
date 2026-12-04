@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
@@ -23,30 +23,27 @@ const INGEST_AUTH: (&str, &str) = ("authorization", "Bearer secret");
 const READER_AUTH: (&str, &str) = ("authorization", "Bearer reader");
 
 struct Server {
-    child: Child,
+    child: common::KillOnDrop,
     ingest: SocketAddr,
     api: SocketAddr,
+    // Last, so the folder is removed only after the process is killed.
     _dir: common::Tree,
 }
 
 impl Server {
     fn start(test: &str) -> Self {
-        let _ = fs::remove_dir_all(common::tmp_path(test));
-        Self::launch(test)
+        Self::launch(common::tmp(test))
     }
 
-    fn restart(mut self, test: &str) -> Self {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        let next = Self::launch(test);
-        // The relaunched server owns the same folder.
-        std::mem::forget(self);
-        next
+    fn restart(self) -> Self {
+        let Self {
+            child, _dir: dir, ..
+        } = self;
+        drop(child);
+        Self::launch(dir)
     }
 
-    fn launch(test: &str) -> Self {
-        let dir = common::Tree(common::tmp_path(test));
-        fs::create_dir_all(&*dir).unwrap();
+    fn launch(dir: common::Tree) -> Self {
         let config = dir.join("config.toml");
         fs::write(
             &config,
@@ -120,13 +117,6 @@ impl Server {
         let response = self.search_with(&[READER_AUTH], &body);
         assert_eq!(response.status, 200, "{}", response.text());
         response
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -1152,7 +1142,7 @@ fn acknowledged_metric_point_survives_kill_and_restart() {
             vec![number(base + 30 * SEC, base, 7, Vec::new())],
         )],
     );
-    let server = server.restart("metrics_restart");
+    let server = server.restart();
     let result = server.metric_query(query_body("m", base, base + 60 * SEC, 60 * SEC, "sum"));
     assert_values(&single_group(&result), &[Some(7.0)]);
 }
@@ -1242,7 +1232,7 @@ fn acknowledged_span_survives_kill_and_restart() {
         "svc",
         vec![trace_span(1, 1, 0, "root", base + SEC, base + 2 * SEC)],
     );
-    let server = server.restart("traces_restart");
+    let server = server.restart();
     let response = server.trace_get(&trace_hex(1));
     assert_eq!(response.status, 200, "{}", response.text());
     let trace: Value = serde_json::from_slice(&response.body).unwrap();
