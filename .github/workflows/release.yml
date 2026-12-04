@@ -87,12 +87,12 @@ jobs:
 
           wait_ready() {
             curl --silent --show-error --fail --output /dev/null \
-              --retry 30 --retry-delay 1 --retry-connrefused \
+              --retry 30 --retry-delay 1 --retry-connrefused --max-time 5 \
               http://127.0.0.1:8080/
           }
           post_record() {
             curl --silent --show-error --fail --output /dev/null \
-              --retry 10 --retry-delay 1 --retry-connrefused \
+              --retry 10 --retry-delay 1 --retry-connrefused --max-time 10 \
               --header "Authorization: Bearer $ingest" \
               --header 'Content-Type: application/x-protobuf' \
               --data-binary @rec.bin \
@@ -112,7 +112,8 @@ jobs:
           done
           post_record
           test -n "$(sudo find /var/lib/tinyobserve -name '*.sqlite')"
-          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/)" = 200
+          code="$(curl --silent --max-time 5 --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/)"
+          test "$code" = 200
 
           sudo systemctl kill -s KILL tinyobserve
           for _ in $(seq 20); do
@@ -255,18 +256,19 @@ jobs:
         shell: bash
         run: |
           set -eu
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then systemctl status tinyobserve --no-pager --full || true; sudo journalctl -u tinyobserve --no-pager || true; fi' EXIT
           export DEBIAN_FRONTEND=noninteractive
           conf=/etc/tinyobserve/config.toml
           dash=/etc/tinyobserve/dashboards
 
           wait_ready() {
             curl --silent --show-error --fail --output /dev/null \
-              --retry 30 --retry-delay 1 --retry-connrefused \
+              --retry 30 --retry-delay 1 --retry-connrefused --max-time 5 \
               http://127.0.0.1:8080/
           }
           post_record() {
             curl --silent --show-error --fail --output /dev/null \
-              --retry 10 --retry-delay 1 --retry-connrefused \
+              --retry 10 --retry-delay 1 --retry-connrefused --max-time 10 \
               --header "Authorization: Bearer $1" \
               --header 'Content-Type: application/x-protobuf' \
               --data-binary @rec.bin \
@@ -377,13 +379,15 @@ jobs:
           case "$ingest$api" in *replace-with*) exit 1 ;; esac
           post_record "$ingest"
           check_state
-          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/)" = 200
+          code="$(curl --silent --max-time 5 --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/)"
+          test "$code" = 200
           now="$(date +%s)"
-          test "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+          code="$(curl --silent --max-time 5 --output /dev/null --write-out '%{http_code}' \
             --request POST http://127.0.0.1:8080/api/logs/search \
             --header "Authorization: Bearer $api" \
             --header 'Content-Type: application/json' \
-            --data "{\"start_unix_nano\": \"$(( (now - 3600) * 1000000000 ))\", \"end_unix_nano\": \"$(( (now + 60) * 1000000000 ))\", \"limit\": 5}")" = 200
+            --data "{\"start_unix_nano\": \"$(( (now - 3600) * 1000000000 ))\", \"end_unix_nano\": \"$(( (now + 60) * 1000000000 ))\", \"limit\": 5}")"
+          test "$code" = 200
 
           # A dashboard present at start is loaded, and an edit is reread on reload
           printf 'title = "Smoke"\nrange = "1h"\n' | sudo install -o root -g tinyobserve -m0640 /dev/stdin "$dash/smoke.toml"
@@ -490,9 +494,6 @@ jobs:
           fi
         env:
           ARCH: ${{ matrix.arch }}
-      - name: Service log
-        if: failure()
-        run: sudo journalctl -u tinyobserve --no-pager
 
   image:
     name: image (${{ matrix.arch }})
@@ -546,7 +547,7 @@ jobs:
           }
           count() {
             now="$(date +%s)"
-            curl --silent --show-error --fail \
+            curl --silent --show-error --fail --max-time 5 \
               --request POST http://127.0.0.1:8080/api/logs/search \
               --header "Authorization: Bearer $api" \
               --header 'Content-Type: application/json' \
