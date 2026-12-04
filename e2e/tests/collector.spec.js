@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
-// The Collector retries until tinyobserve listens, so allow up to 90s.
+// Each Signal gets 90s to be read back: the Collector's first export can
+// land after a few retries while tinyobserve starts.
 test.describe.configure({ timeout: 120_000 });
 
 function lastHour() {
