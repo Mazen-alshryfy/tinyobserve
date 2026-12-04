@@ -409,6 +409,31 @@ jobs:
           sudo systemctl reload tinyobserve
           wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke 2"]'
 
+          # A dashboard the service cannot read is logged and skipped
+          sudo install -d -o root -g root -m0700 /etc/tinyobserve/private
+          printf 'title = "Private"\nrange = "1h"\n' | sudo tee /etc/tinyobserve/private/p.toml > /dev/null
+          sudo ln -s /etc/tinyobserve/private/p.toml "$dash/private.toml"
+          cursor="$(sudo journalctl -b -n 0 --show-cursor --no-pager | sed -n 's/^-- cursor: //p')"
+          test -n "$cursor"
+          sudo systemctl reload tinyobserve
+          wait_dashboards '[.dashboards[] | select(.name == "smoke") | .title] == ["Smoke 2"]'
+          named=
+          for _ in $(seq 10); do
+            if sudo journalctl -b -t tinyobserve --after-cursor "$cursor" --no-pager \
+              | grep -F 'private.toml' | grep -qF 'error: '; then
+              named=yes
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$named" ]; then
+            echo "the reload did not name private.toml" >&2
+            sudo journalctl -b -t tinyobserve --after-cursor "$cursor" --no-pager >&2
+            exit 1
+          fi
+          sudo rm "$dash/private.toml"
+          sudo rm -r /etc/tinyobserve/private
+
           # Reload applies [alerting] without a restart
           id="$(systemctl show -p InvocationID --value tinyobserve)"
           since="$(date '+%F %T')"

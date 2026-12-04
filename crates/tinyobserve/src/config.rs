@@ -58,7 +58,7 @@ impl Config {
 }
 
 /// Reads `dashboards/*.toml` next to the config file, in file name order.
-/// The file stem is the Dashboard name.
+/// The file stem is the Dashboard name. A file that cannot be read is logged and skipped.
 fn dashboard_files(
     config_path: &Path,
     existing: &[tinyobserve_telemetry::Dashboard],
@@ -74,7 +74,10 @@ fn dashboard_files(
         let path = entry
             .map_err(|err| anyhow::anyhow!("cannot read {}: {err}", dir.display()))?
             .path();
-        if path.extension().is_none_or(|ext| ext != "toml") || !path.is_file() {
+        // An entry that cannot be stat'ed is kept so the read below reports it.
+        if path.extension().is_none_or(|ext| ext != "toml")
+            || fs::metadata(&path).is_ok_and(|meta| !meta.is_file())
+        {
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -88,8 +91,14 @@ fn dashboard_files(
     let mut found: Vec<tinyobserve_telemetry::Dashboard> = Vec::new();
     for path in paths {
         let shown = path.display();
-        let text = fs::read_to_string(&path)
-            .map_err(|err| anyhow::anyhow!("cannot read {shown}: {err}"))?;
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() != std::io::ErrorKind::InvalidData => {
+                eprintln!("error: cannot read dashboard {shown}, skipping it: {err}");
+                continue;
+            }
+            Err(err) => anyhow::bail!("cannot read {shown}: {err}"),
+        };
         let file: tinyobserve_telemetry::DashboardFile = toml::from_str(&text)
             .map_err(|err| anyhow::anyhow!("{shown}: {}", parse_error(&text, err)))?;
         let stem = path.file_stem().and_then(|stem| stem.to_str());
@@ -784,6 +793,33 @@ mod tests {
             .map(|d| d.name)
             .collect();
         assert_eq!(names, ["cfg", "a", "b"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_skipped_and_the_others_load() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let path = setup(
+            "dash-unreadable",
+            &[("a.toml", FILE), ("b.toml", FILE), ("c.toml", FILE)],
+        );
+        let dir = path.with_file_name("dashboards");
+        symlink(dir.join("missing-target"), dir.join("gone.toml")).unwrap();
+        let b = dir.join("b.toml");
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read(&b).is_ok();
+        let names: Vec<_> = Config::load(&path)
+            .unwrap()
+            .dashboards
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        if readable {
+            assert_eq!(names, ["cfg", "a", "b", "c"]);
+        } else {
+            assert_eq!(names, ["cfg", "a", "c"]);
+        }
     }
 
     #[cfg(unix)]

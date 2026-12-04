@@ -941,7 +941,7 @@ by = ["http.route"]
 
 The name of the Dashboard is the file name without `.toml`, here `timonier`. A file has no `name` and no `[[dashboards]]` wrapper, and tinyobserve refuses either. Only files that end in `.toml` are read. Other files, files whose name starts with a dot and subdirectories are ignored. The Dashboards of `config.toml` come first, then the files in order of file name. A name used in both places is refused, and the message names both.
 
-The service must be able to read each file, and the target of a symlink as well. A file it cannot read stops startup, and a reload keeps the previous Dashboards. A symlink into a directory that the service cannot enter is skipped without an error.
+The service must be able to read each file, and the target of a symlink as well. If the service cannot read a file, or cannot follow a symlink, it logs `error: cannot read dashboard <path>, skipping it: <reason>` and loads the other Dashboards. `tinyobserve --check` logs the same line and still passes.
 
 An invalid Dashboard, in the config file or in a file, stops startup, and the message names the setting, for example `dashboards[0].panels[0] unknown field` or, for a file, `panels[0] unknown field`. An invalid Dashboard in a reload keeps the previous Dashboards and logs the same message. To apply a change to a Dashboard, run `sudo systemctl reload tinyobserve`.
 
